@@ -71,7 +71,7 @@ fi
 auth=$(block "$SERVER_TEMPLATE" auth)
 has "$auth" '^    trustedProxies:$' "qa-server.yml's auth block has no trustedProxies"
 has "$auth" '^\{\{- range \$config\.reverseProxy\.trustedProxies \}\}$' "qa-server.yml does not render the trusted proxies from config.yml"
-if grep -v '^ *#' <<<"$auth" | grep -qE 'default|hasKey|coalesce|else'; then
+if grep -qE 'default|hasKey|coalesce|else' <(grep -v '^ *#' <<<"$auth"); then
     fail "qa-server.yml gives the trusted proxies a default"
 fi
 has "$auth" '^    allowBroadTrustedProxies: \{\{ eq \$config\.routing "local" \}\}$' \
@@ -100,7 +100,7 @@ grep -qE "^ +script-src 'self';" "$WEB_TEMPLATE" || fail "qa-web.yml's CSP no lo
 grep -qE "^ +form-action 'none'; *$" "$WEB_TEMPLATE" || fail "qa-web.yml's CSP no longer has form-action 'none'"
 pass "qa-web.yml: passkeys for the site itself, every other permission as before, CSP kept"
 
-connect=$(grep 'CSP_CONNECT_SRC' "$COMPOSE_TEMPLATE" | head -n 1)
+connect=$(grep -m 1 'CSP_CONNECT_SRC' "$COMPOSE_TEMPLATE")
 has "$connect" 'ternary "https://" "http://".*\{\{ ?\$qaServerHostname ?\}\}' "connect-src lost the API"
 has "$connect" 'ternary "wss://" "ws://".*\{\{ ?\$qaServerHostname ?\}\}' "connect-src lost the API's socket"
 router=$(block "$COMPOSE_TEMPLATE" qa-accounts-redirect 0)
@@ -180,7 +180,7 @@ no_admin_emails "$server" production
 compose=$(json "$work/production/docker-compose.yml")
 labels() { jq -r --arg s "$1" '.services[$s].labels | to_entries[] | "\(.key)=\(.value)"' <<<"$compose"; }
 expect_label() { # <service> <label=value>
-    labels "$1" | grep -qxF -- "$2" || fail "$1 lacks the label $2"
+    grep -qxF -- "$2" <<<"$(labels "$1")" || fail "$1 lacks the label $2"
 }
 expect_label qa-web 'traefik.http.routers.qa-accounts-redirect.rule=Host(`accounts.queer-augsburg.de`)'
 expect_label qa-web 'traefik.http.routers.qa-accounts-redirect.priority=1'
@@ -196,10 +196,10 @@ expect_label qa-server 'traefik.http.routers.qa-accounts-server-legacy.service=q
 # Interossea's own routers for the same hosts stay, without a priority: they win while it runs.
 expect_label qa-interossea-web 'traefik.http.routers.qa-interossea-web.rule=Host(`accounts.queer-augsburg.de`)'
 expect_label qa-interossea-server 'traefik.http.routers.qa-interossea-server.rule=Host(`accounts-server.queer-augsburg.de`)'
-if labels qa-interossea-web | grep -q 'priority'; then fail "qa-interossea-web got a priority"; fi
-if labels qa-interossea-server | grep -q 'priority'; then fail "qa-interossea-server got a priority"; fi
+if grep -q 'priority' <<<"$(labels qa-interossea-web)"; then fail "qa-interossea-web got a priority"; fi
+if grep -q 'priority' <<<"$(labels qa-interossea-server)"; then fail "qa-interossea-server got a priority"; fi
 # No `$` in the new labels: compose would read it as a variable.
-if labels qa-web | grep 'qa-accounts' | grep -qF '$'; then fail "a \$ in the redirect labels"; fi
+if grep -qF '$' <<<"$(labels qa-web | grep 'qa-accounts')"; then fail "a \$ in the redirect labels"; fi
 pass "production-like render: traefik as the one trusted proxy, no broad prefixes, Interossea's hosts to /login and qa-server with priority 1"
 
 # The rendered permissions: every one but the passkey API as rendered before the own login.
@@ -254,10 +254,10 @@ h=$work/server-hunks
 h=$work/web-hunks
 [ "$(hunks "$work/before/config/qa-web.yml" "$work/production/config/qa-web.yml" "$h")" = 2 ] ||
     fail "qa-web.yml differs from 1f60178's in other places than style-src and permissions-policy ($O2_LIST): $(cat "$h"/*)"
-removed "$h/1" | grep -qE "^ *style-src 'self' 'sha256-" &&
+grep -qE "^ *style-src 'self' 'sha256-" <<<"$(removed "$h/1")" &&
     [ "$(added "$h/1")" = "$(removed "$h/1" | sed -E "s# 'sha256-[A-Za-z0-9+/=]+' 'sha256-[A-Za-z0-9+/=]+'##")" ] ||
     fail "qa-web.yml's first difference is not style-src losing its two hashes ($O2_LIST): $(cat "$h/1")"
-removed "$h/2" | grep -q '^ *permissions-policy: ' &&
+grep -q '^ *permissions-policy: ' <<<"$(removed "$h/2")" &&
     [ "$(added "$h/2")" = "$(removed "$h/2" | sed 's/publickey-credentials-get=()/publickey-credentials-create=(self), publickey-credentials-get=(self)/')" ] ||
     fail "qa-web.yml's second difference is not the passkey API in permissions-policy ($O2_LIST): $(cat "$h/2")"
 for dir in email-templates data; do

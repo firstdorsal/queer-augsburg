@@ -175,7 +175,7 @@ pass "control: untagged, a pull of every service and an up swap qa-server for th
 if pin >"$work/out" 2>&1; then fail "P1 accepted a swapped server"; fi
 grep -q 'STOP: ' "$work/out" || fail "P1 output for a swapped server: $(cat "$work/out")"
 no_way_back_saved
-pass "P1 refuses a server already swapped for the Postgres build, saves and tags nothing ($(grep 'STOP: ' "$work/out" | head -n 1 | cut -c 7-60)…)"
+pass "P1 refuses a server already swapped for the Postgres build, saves and tags nothing ($(grep -m 1 'STOP: ' "$work/out" | cut -c 7-60)…)"
 
 # A server that answers, but not on Mongo.
 publish_latest postgres

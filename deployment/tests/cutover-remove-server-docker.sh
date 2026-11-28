@@ -987,7 +987,7 @@ r2_went_on() { # <scenario>
     [ "$(state qa-pg)" = running ] || fail "$1: qa-pg is $(state qa-pg)"
     K=$(marker rollback-checked)
     [[ $K =~ ^rollback-[0-9]{8}-[0-9]{6}$ ]] || fail "$1: R2 recorded no dump ('$K'): $(out)"
-    rollback_dumps | grep -qxF "$K.pgdump" || fail "$1: dumps '$(rollback_dumps)', recorded '$K': $(out)"
+    grep -qxF "$K.pgdump" <<<"$(rollback_dumps)" || fail "$1: dumps '$(rollback_dumps)', recorded '$K': $(out)"
     grep -qx 'RESTORE CHECK PASSED: the dump restores and equals the live database' "$work/out" ||
         fail "$1: the restore check did not pass: $(out)"
     [ -f "$work/W/$K.verify.txt" ] || fail "$1: no $K.verify.txt: $(out)"

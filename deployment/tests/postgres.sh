@@ -196,7 +196,7 @@ app_sql -d "$POSTGRES_DB" -c "$LATER_MIGRATION" >/dev/null ||
     fail "qa_app cannot apply a later migration to the schema it created"
 pass "qa_app applies a later migration (ALTER TYPE, ALTER TABLE, CREATE INDEX, REFERENCES)"
 
-owner_sql -d "$POSTGRES_DB" -f "$DEPLOYMENT/pg-owner-check.sql" 2>&1 | grep -q 'owner check passed' ||
+grep -q 'owner check passed' <<<"$(owner_sql -d "$POSTGRES_DB" -f "$DEPLOYMENT/pg-owner-check.sql" 2>&1)" ||
     fail "pg-owner-check.sql fails on the schema qa_app created"
 pass "pg-owner-check.sql passes"
 
@@ -277,7 +277,7 @@ pass "a truncated dump fails the restore check"
 # README "Database": the restore into the running database.
 pg_restore --clean --if-exists -U qa_owner -d "$POSTGRES_DB" /backup/queer-augsburg.pgdump
 [ "$(owner_sql -d "$POSTGRES_DB" -c 'SELECT count(*) FROM users')" = 2 ] || fail "restore into the live database"
-owner_sql -d "$POSTGRES_DB" -f "$DEPLOYMENT/pg-owner-check.sql" 2>&1 | grep -q 'owner check passed' ||
+grep -q 'owner check passed' <<<"$(owner_sql -d "$POSTGRES_DB" -f "$DEPLOYMENT/pg-owner-check.sql" 2>&1)" ||
     fail "after pg_restore --clean qa_app no longer owns the schema"
 app_sql -d "$POSTGRES_DB" -c "$LATER_MIGRATION" >/dev/null || fail "later migration after a restore"
 [ "$(app_sql -d "$POSTGRES_DB" -c "INSERT INTO users (_id) VALUES ('user-4') RETURNING _id")" = user-4 ] ||

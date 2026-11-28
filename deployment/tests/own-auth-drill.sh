@@ -29,7 +29,7 @@ pass() {
 . "$DEPLOYMENT/tests/stand-ins.sh"
 
 # The steps run with GNU coreutils, as on turing (CI's alpine image installs them).
-command -v sha384sum >/dev/null && sha256sum --quiet --help >/dev/null 2>&1 && date +%N | grep -qE '^[0-9]{9}$' ||
+command -v sha384sum >/dev/null && sha256sum --quiet --help >/dev/null 2>&1 && [[ $(date +%N) =~ ^[0-9]{9}$ ]] ||
     fail "needs GNU coreutils (sha384sum, sha256sum --quiet, date +%N), as turing has them"
 
 # --- Stand-ins --------------------------------------------------------------------------------
@@ -325,7 +325,7 @@ refused() { # <what> <STOP regex> [NAME=value…] <step> [argument…]: stops an
     if drill "$@"; then fail "$what went on: $(out)"; fi
     grep -qE -- "$regex" "$D/out" || fail "$what did not say why: $(out)"
 }
-line_of() { grep -nE -- "$1" "$D/log" | head -1 | cut -d: -f1; }
+line_of() { grep -nE -m 1 -- "$1" "$D/log" | cut -d: -f1; }
 logged() { grep -qE -- "$1" "$D/log"; }
 
 # --- The runner -------------------------------------------------------------------------------

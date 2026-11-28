@@ -15,6 +15,7 @@
 # - test-server's rules cover every file outside server/ that the server's code or tests read,
 #   and test-deployment's every file outside deployment/ that deployment/tests read;
 # - test-deployment runs every test of deployment/tests that needs neither docker nor mows-cli;
+# - no deployment script under pipefail pipes into a reader that stops early (`grep -q`, `head`);
 # - the server image ships change-login-email where the login support step runs it;
 # - deployment/, .gitlab-ci.yml and the server's Dockerfiles point to nothing outside the
 #   repository: no plan file (untracked, so an operator on turing has none) and no review ID.
@@ -95,7 +96,7 @@ for image in server web; do
     [ "$(sed -n 1p <<<"$rules")" = ".$image-image-rules: &$image-image-rules" ] || fail ".$image-image-rules is no anchor"
     [ "$(sed -n '2,3p' <<<"$rules")" = "$(printf '    - if: $CI_PIPELINE_SOURCE != "push"\n      when: never')" ] ||
         fail ".$image-image-rules does not start by refusing every pipeline that is not a push"
-    sed -n 4p <<<"$rules" | grep -qxF '    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH' ||
+    [ "$(sed -n 4p <<<"$rules")" = '    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH' ] ||
         fail ".$image-image-rules builds on something else than the default branch"
     if grep -qE '^ +- (when|if):' <(sed -n '5,$p' <<<"$rules"); then fail ".$image-image-rules has a rule after the default branch's"; fi
     tag_job=$(top "docker-tag-$image")
@@ -190,7 +191,7 @@ deployment_job=$(top test-deployment)
 for test in "$ROOT"/deployment/tests/*.sh; do
     name=$(basename "$test")
     # Sourced helpers say so in their header.
-    if sed -n '1,4p' "$test" | grep -q 'not a test of its own'; then continue; fi
+    if grep -q 'not a test of its own' <(sed -n '1,4p' "$test"); then continue; fi
     case "$name" in
         # A real docker daemon: run by hand (README).
         cutover-remove-server-docker.sh | pin-mongo-server-docker.sh) continue ;;
@@ -198,6 +199,16 @@ for test in "$ROOT"/deployment/tests/*.sh; do
     grep -qx "        - bash deployment/tests/$name" <<<"$deployment_job" || fail "test-deployment does not run deployment/tests/$name"
 done
 pass "test-deployment runs every test of deployment/tests but the helpers and the two that need a docker daemon"
+
+# --- No reader that stops early behind a pipe -------------------------------------------------
+# `… | grep -q` and `… | head` end at their first match or line while the writer may still
+# write. It then dies of SIGPIPE, and under pipefail the pipeline fails by chance: busybox, in
+# CI's image, writes line by line, GNU tools mostly in one piece, so it passes at home.
+# `grep -m 1`, a here-string or a process substitution read the output whole.
+mapfile -t scripts < <(grep -l 'pipefail' "$ROOT"/deployment/*.sh "$ROOT"/deployment/*/*.sh)
+early=$(grep -nE '\|[[:space:]]*(grep -[a-zA-Z]*q|head)\b' "${scripts[@]}" | grep -vE ':[0-9]+:[[:space:]]*#|\|\| true' || true)
+[ -z "$early" ] || fail "a pipeline whose reader stops early fails by chance under pipefail (SIGPIPE): $early"
+pass "no deployment script under pipefail pipes into grep -q or head (${#scripts[@]} scripts)"
 
 # --- change-login-email in the server image ---------------------------------------------------
 dockerfile=$ROOT/server/Dockerfile

@@ -67,7 +67,7 @@ upstream 's/^tls: false$/tls: maybe/'
 if run; then fail "update went on over a conflict: $(cat "$work/out")"; fi
 grep -q '^STOP: the local edits of deployment/config.yml conflict' "$work/out" || fail "update did not say why: $(cat "$work/out")"
 [ "$(stashes)" = 1 ] || fail "the edits are not in the stash any more"
-git -C "$work/turing" stash show -p | grep -q '^+    trustedProxies' || fail "the stash does not hold the edits"
+grep -q '^+    trustedProxies' <<<"$(git -C "$work/turing" stash show -p)" || fail "the stash does not hold the edits"
 grep -q '^<<<<<<<' "$work/turing/deployment/config.yml" || fail "the file shows no conflict"
 pass "a conflict stops the update with the edits still in the stash"
 
@@ -79,7 +79,7 @@ git -C "$work/turing" stash push -q -m older -- README.md
 upstream 's/^routing: local$/routing: public/'
 run || fail "update without edits: $(cat "$work/out")"
 grep -q 'deployment/config.yml had no local changes' "$work/out" || fail "update without edits did not say so: $(cat "$work/out")"
-[ "$(stashes)" = 1 ] && git -C "$work/turing" stash list | grep -q 'older' || fail "update popped a stash it did not push"
+[ "$(stashes)" = 1 ] && grep -q 'older' <<<"$(git -C "$work/turing" stash list)" || fail "update popped a stash it did not push"
 grep -qx 'one' "$work/turing/README.md" && ! grep -q note "$work/turing/README.md" || fail "the older stash was applied"
 pass "without edits, no stash is popped"
 
