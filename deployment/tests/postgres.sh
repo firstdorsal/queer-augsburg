@@ -176,14 +176,16 @@ apply_schema() {
     done
 }
 
-# What a later migration of the auth half does (research-postgres §2.2): every statement
-# needs the owner of users, meetings or user_capability. Rolled back, so it can run twice.
+# What a later migration does, on top of every file of server/migrations-sql/ (the own login's
+# 0002 among them): every statement needs the owner of users, meetings, sessions or
+# user_capability. Rolled back, so it can run twice; its names are ones no migration uses.
 LATER_MIGRATION="BEGIN;
 ALTER TYPE user_capability ADD VALUE 'LaterCapability';
-ALTER TABLE users ADD COLUMN email text;
+ALTER TABLE users ADD COLUMN later_email text;
 ALTER TABLE meetings ADD COLUMN later integer;
-CREATE INDEX users_email ON users (email);
-CREATE TABLE sessions (_id text PRIMARY KEY, user_id text COLLATE \"C\" NOT NULL REFERENCES users (_id));
+CREATE INDEX users_later_email ON users (later_email);
+CREATE TABLE later_sessions (_id text PRIMARY KEY, user_id text COLLATE \"C\" NOT NULL REFERENCES users (_id));
+ALTER TABLE sessions ADD COLUMN later integer;
 ALTER TABLE places ADD CONSTRAINT places_later CHECK (lat >= -90);
 ROLLBACK;"
 

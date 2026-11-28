@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM webauthn_ceremonies\n            WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3\n            RETURNING kind AS \"kind: CeremonyKind\", user_id, state, created_at\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind: CeremonyKind",
+        "type_info": {
+          "Custom": {
+            "name": "webauthn_ceremony_kind",
+            "kind": {
+              "Enum": [
+                "Registration",
+                "Authentication",
+                "DiscoverableAuthentication"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "webauthn_ceremonies",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "webauthn_ceremonies",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "webauthn_ceremonies",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "webauthn_ceremonies",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "bdb4f858ca9b215b9ab5693ea2891157c9fe32cb0058150bbed5adc017d4fff4"
+}

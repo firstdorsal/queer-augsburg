@@ -1,5 +1,5 @@
-//! The MongoDB → Postgres migrator (research-postgres §4) and the dump anonymizer. The
-//! source is always a mongodump directory: the cutover runbook makes one as the rollback
+//! The MongoDB → Postgres migrator, the dump anonymizer and the login-email import of the own
+//! login (`login_emails`). The source is always a mongodump directory: the cutover runbook makes one as the rollback
 //! artefact anyway, and reading that very dump means the audit copy and the migrated input
 //! are the same bytes, with no driver and no network to `qa-db`.
 //!
@@ -11,6 +11,7 @@ pub mod canon;
 pub mod config;
 pub mod convert;
 pub mod doc;
+pub mod login_emails;
 pub mod reader;
 pub mod report;
 pub mod source;

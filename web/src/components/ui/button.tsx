@@ -107,7 +107,9 @@ export const Button = ({
     );
     const content = (
         <>
-            {loading ? <span className="invisible">{children}</span> : children}
+            {/* Transparent, not hidden: a hidden label would leave a busy button without a name
+                for screen readers. Opacity also hides the label's icons and coloured parts. */}
+            {loading ? <span className="opacity-0">{children}</span> : children}
             {loading && <Spinner className="absolute left-1/2 top-1/2 -ml-[9px] -mt-[9px]" />}
         </>
     );

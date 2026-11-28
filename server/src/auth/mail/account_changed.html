@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="de">
+<head><meta charset="utf-8"><title>Dein Konto bei Queer Augsburg wurde geändert</title></head>
+<body style="font-family: sans-serif; line-height: 1.5; color: #222;">
+<p>Hallo,</p>
+<p>an deinem Konto bei Queer Augsburg wurde Folgendes geändert:</p>
+<ul>{% for change in changes %}<li>{% include "change.html" %}</li>{% endfor %}</ul>
+<p>Warst du das nicht? Melde dich unter <a href="{{ ui_origin }}/login">{{ ui_origin }}/login</a> an, lösche unter <a href="{{ ui_origin }}/ich">{{ ui_origin }}/ich</a> jeden Passkey, den du nicht kennst, und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.</p>
+<p>Mehrere Änderungen kurz nacheinander nennen wir dir in einer E-Mail.</p>
+<p>Queer Augsburg e.V.</p>
+</body>
+</html>

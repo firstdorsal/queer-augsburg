@@ -1,6 +1,9 @@
-//! A schema of its own per test, in the database `TEST_DATABASE_URL` names, for the tests of
-//! `database.rs`, `db_behaviour.rs` and `document_search_load.rs`. CI always sets the variable
-//! (a `postgres` service); the user needs only the right to create schemas there.
+//! A schema of its own per test, in the database `TEST_DATABASE_URL` names, for every test of
+//! the server's database: those of `database.rs`, `db_behaviour.rs`, `auth_schema.rs` and
+//! `document_search_load.rs`, and through `auth_support` those of the login. CI always sets the
+//! variable (a `postgres` service); the user needs only the right to create schemas there.
+//! Also the parts of the server's state that need no database: the login's settings and
+//! context, the mail transport, a member as the website submits one.
 //!
 //! Not a database per test: on a slow disk a run of them failed its own setup. Postgres 18
 //! makes both ends of a database expensive for every other session of the server (REL_18_6,
@@ -37,11 +40,76 @@
 #![allow(dead_code)]
 
 use crate::drop_guard::remove_after_test;
+use backend::auth::mail::RecordingMailer;
+use backend::auth::{AuthContext, AuthSettings};
+use backend::config::{MailConfig, RateLimitConfig, WebOrigin};
 use backend::db::DB;
+use backend::types::SubmittedMember;
+use backend::utils::SmtpMail;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection};
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
+
+/// The website the tests run against.
+pub const UI_ORIGIN: &str = "https://queer-augsburg.de";
+
+/// The login's settings of the tests: the production website as relying party and only
+/// origin, no proxy, the config's default limits.
+pub fn settings() -> AuthSettings {
+    AuthSettings {
+        ui_origin: Url::parse(UI_ORIGIN).unwrap(),
+        allowed_origins: vec![WebOrigin::parse(UI_ORIGIN).unwrap()],
+        trusted_proxies: vec![],
+        dev_enabled: false,
+        legacy_routes: false,
+        limits: RateLimitConfig::default(),
+    }
+}
+
+/// The login part of `AppState` for tests that do not log in: [`settings`], mails kept in
+/// memory.
+pub fn auth_context() -> Arc<AuthContext> {
+    Arc::new(
+        AuthContext::builder(settings(), Arc::new(RecordingMailer::default()))
+            .build([0; 32])
+            .unwrap(),
+    )
+}
+
+/// The mail transport of `AppState`, to a relay that is never reached: the tests send no mail
+/// outside the login, whose mails go to a recording mailer.
+pub fn smtp_mail() -> Arc<SmtpMail> {
+    Arc::new(
+        SmtpMail::new(&MailConfig {
+            username: "no-reply@example.invalid".to_string(),
+            password: "unused".to_string(),
+            smtp_server: "mail.example.invalid".to_string(),
+            from_name: "Queer Augsburg".to_string(),
+            from_address: "no-reply@example.invalid".to_string(),
+            user_agent: "qa-test".to_string(),
+            reply_to: "no-reply@example.invalid".to_string(),
+            timeout_seconds: 5,
+            concurrent_sends: std::num::NonZeroU32::new(1).unwrap(),
+        })
+        .unwrap(),
+    )
+}
+
+/// A membership as the website submits it, with the contact address `email`.
+pub fn submitted_member(email: &str) -> SubmittedMember {
+    serde_json::from_value(serde_json::json!({
+        "type": "Supporting", "natural_person": true,
+        "name": { "passport": "Anna Muster", "first_name": "Anna", "last_name": "Muster" },
+        "institution": null, "pronouns": "sie",
+        "address": { "street": "Weg", "number": "2a", "addition": null, "zip": "86150",
+                     "city": "Augsburg", "country": "DE" },
+        "email": email, "phone": "+49 821 1", "user_notes": "Hallo", "reference": "Flyer",
+        "approved_charter": true, "approved_privacy": true, "above_18": true
+    }))
+    .unwrap()
+}
 
 /// How long a test waits for a login, in setup and later, on every connection of this module:
 /// sqlx's default for a pool, now also for the test's own connections, which had no limit. It

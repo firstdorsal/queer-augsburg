@@ -8,47 +8,31 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use std::collections::HashMap;
 use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::{interval, timeout, Instant};
 
 use crate::{
-    config::SERVER_CONFIG,
+    auth::{now_ms, store::EditorSession, Revocation, SessionRef, SessionUser},
     document_rooms::{
         Connection, JoinError, Outbound, CLOSE_BUSY, CLOSE_DELETED, CLOSE_NO_PERMISSION,
         CLOSE_RESTART, CLOSE_ROOM_FAILED, CLOSE_SESSION, MAX_SOCKET_MESSAGE_BYTES,
         MAX_SOCKET_WRITE_BUFFER_BYTES,
     },
     extractors::AuthExtractor,
-    interossea::UserAssertion,
     state::AppState,
     types::{User, UserCapabilities},
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const PEER_TIMEOUT: Duration = Duration::from_secs(70);
-/// Capabilities change by hand in the database, which cannot push: the one deliberate poll.
-const PERMISSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// A stuck peer or database must not stop the rest of the loop.
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The cookie is SameSite=None and CORS does not cover WebSockets, so without this check any
-/// website could open a socket with a member's session.
-pub fn origin_is_allowed(origin: Option<&str>, ui_origin: &url::Url) -> bool {
-    origin == Some(ui_origin.origin().ascii_serialization().as_str())
-}
-
-/// Renewing the session adds a new entry, so the socket does not depend on the one it began with.
-pub fn has_live_session(
-    sessions: &HashMap<String, UserAssertion>,
-    user_id: &str,
-    now_ms: i64,
-    validity_seconds: i64,
-) -> bool {
-    sessions.values().any(|assertion| {
-        assertion.user_id == user_id && assertion.iat + validity_seconds * 1000 >= now_ms
-    })
-}
+/// Session checks in a row that get no answer from the database (an error or no answer within
+/// [`STEP_TIMEOUT`]) before the socket is closed: a session that cannot be confirmed for this
+/// long is not kept open. The editor then checks its session and reconnects once the server
+/// answers again.
+pub const MAX_UNANSWERED_SESSION_CHECKS: u32 = 3;
 
 /// How the others see this person in the editor. From the record, never from the client.
 pub fn display_name(user: &User) -> String {
@@ -72,22 +56,45 @@ pub async fn document_sync(
     if state.document_rooms.is_shutting_down() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let origin = headers
+    // The cookie is SameSite=Lax, but sibling hosts of the website are the same site and CORS
+    // does not cover WebSockets, so without this check a page on such a host could open a
+    // socket with a member's session. The origins are the ones of the origin guard and CORS.
+    let origin_allowed = headers
         .get(header::ORIGIN)
-        .and_then(|origin| origin.to_str().ok());
-    if !origin_is_allowed(origin, &SERVER_CONFIG.ui_origin) {
+        .and_then(|origin| origin.to_str().ok())
+        .is_some_and(|origin| state.auth.origin_allowed(origin));
+    if !origin_allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(user_id) = auth.authenticated_user else {
+    let Some(SessionUser { user_id, session }) = auth.into_user() else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // Before the upgrade, so a logout between the two cannot be missed.
+    let revocations = state.auth.subscribe_revocations();
     let tasks = state.document_rooms.tasks().clone();
     upgrade
         .max_message_size(MAX_SOCKET_MESSAGE_BYTES)
         .max_frame_size(MAX_SOCKET_MESSAGE_BYTES)
         .max_write_buffer_size(MAX_SOCKET_WRITE_BUFFER_BYTES)
-        .on_upgrade(move |socket| tasks.track_future(serve(socket, state, document_id, user_id)))
+        .on_upgrade(move |socket| {
+            let editor = Editor {
+                user_id,
+                session,
+                revocations,
+            };
+            tasks.track_future(serve(socket, state, document_id, editor))
+        })
 }
+
+/// Who holds the socket, and the channel that tells it of logouts.
+struct Editor {
+    user_id: String,
+    session: SessionRef,
+    revocations: broadcast::Receiver<Revocation>,
+}
+
+const SESSION_ENDED: &str = "Die Sitzung ist abgelaufen.";
+const NO_PERMISSION: &str = "Keine Berechtigung zum Bearbeiten.";
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
     let frame = CloseFrame {
@@ -104,33 +111,104 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
     )
 }
 
-async fn may_stay(state: &AppState, user_id: &str) -> Result<(), (u16, &'static str)> {
-    let assertion_validity = SERVER_CONFIG.interossea.assertion_validity_seconds as i64;
-    if !SERVER_CONFIG.dev.insecure_skip_interossea {
-        let now = chrono::offset::Utc::now().timestamp_millis();
-        let sessions = state.session_map.read().await;
-        if !has_live_session(&sessions, user_id, now, assertion_validity) {
-            return Err((CLOSE_SESSION, "Die Sitzung ist abgelaufen."));
+/// What a session check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCheck {
+    Live,
+    /// Close with this code and reason.
+    Ended(u16, &'static str),
+    /// The database gave no answer (an error, or none within [`STEP_TIMEOUT`]).
+    Unanswered,
+}
+
+/// The session is still live (it slides, so an open editor keeps it) and its user may still
+/// edit: one query.
+pub async fn may_stay(state: &AppState, session: SessionRef, user_id: &str) -> SessionCheck {
+    match timeout(
+        STEP_TIMEOUT,
+        state.db.editor_session(session, user_id, now_ms()),
+    )
+    .await
+    {
+        Ok(Ok(EditorSession::Live)) => SessionCheck::Live,
+        Ok(Ok(EditorSession::Gone)) => SessionCheck::Ended(CLOSE_SESSION, SESSION_ENDED),
+        Ok(Ok(EditorSession::NoPermission)) => {
+            SessionCheck::Ended(CLOSE_NO_PERMISSION, NO_PERMISSION)
         }
-    }
-    match timeout(STEP_TIMEOUT, state.db.get_user(user_id)).await {
-        Ok(Ok(Some(user))) if user.has_capability(&UserCapabilities::UpdateDocuments) => Ok(()),
-        Ok(Ok(_)) => Err((CLOSE_NO_PERMISSION, "Keine Berechtigung zum Bearbeiten.")),
-        // Not a reason to throw an editor out: the next check decides.
         Ok(Err(e)) => {
-            eprintln!("document_sync: user {user_id} lookup failed: {e:#}");
-            Ok(())
+            eprintln!("document_sync: session {} check failed: {e:#}", session.id);
+            SessionCheck::Unanswered
         }
-        Err(_) => Ok(()),
+        Err(_) => {
+            eprintln!("document_sync: session {} check got no answer", session.id);
+            SessionCheck::Unanswered
+        }
     }
 }
 
-async fn serve(mut socket: WebSocket, state: AppState, document_id: String, user_id: String) {
+const SESSION_UNCONFIRMED: &str = "Die Sitzung konnte nicht geprüft werden.";
+
+/// The session checks of one socket: an unanswered check is no reason to throw an editor out
+/// at once (the next one decides), but [`MAX_UNANSWERED_SESSION_CHECKS`] in a row are.
+#[derive(Debug, Default)]
+struct SessionChecks {
+    unanswered_in_a_row: u32,
+}
+
+impl SessionChecks {
+    /// `Some((code, reason))` when the socket must close after `check`.
+    fn after(&mut self, check: SessionCheck) -> Option<(u16, &'static str)> {
+        match check {
+            SessionCheck::Live => {
+                self.unanswered_in_a_row = 0;
+                None
+            }
+            SessionCheck::Ended(code, reason) => Some((code, reason)),
+            SessionCheck::Unanswered => {
+                self.unanswered_in_a_row += 1;
+                (self.unanswered_in_a_row >= MAX_UNANSWERED_SESSION_CHECKS)
+                    .then_some((CLOSE_SESSION, SESSION_UNCONFIRMED))
+            }
+        }
+    }
+}
+
+/// What a message of the revocation channel means for a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pushed {
+    /// A logout of this socket's session or user.
+    EndsThis,
+    /// Somebody else's.
+    Other,
+    /// Some were missed: the database knows.
+    Missed,
+    /// The channel is gone, which happens only when the server's state is: the socket ends.
+    ChannelGone,
+}
+
+fn pushed(received: Result<Revocation, RecvError>, editor: &Editor) -> Pushed {
+    match received {
+        Ok(revocation) if ends(&revocation, editor) => Pushed::EndsThis,
+        Ok(_) => Pushed::Other,
+        Err(RecvError::Lagged(_)) => Pushed::Missed,
+        Err(RecvError::Closed) => Pushed::ChannelGone,
+    }
+}
+
+/// Whether a pushed logout ends this socket.
+fn ends(revocation: &Revocation, editor: &Editor) -> bool {
+    match revocation {
+        Revocation::Session(id) => *id == editor.session.id,
+        Revocation::User(user_id) => *user_id == editor.user_id,
+    }
+}
+
+async fn serve(mut socket: WebSocket, state: AppState, document_id: String, editor: Editor) {
+    let user_id = editor.user_id.clone();
     let user = match state.db.get_user(&user_id).await {
         Ok(Some(user)) if user.has_capability(&UserCapabilities::UpdateDocuments) => user,
         Ok(_) => {
-            let reason = "Keine Berechtigung zum Bearbeiten.";
-            return close(&mut socket, CLOSE_NO_PERMISSION, reason).await;
+            return close(&mut socket, CLOSE_NO_PERMISSION, NO_PERMISSION).await;
         }
         Err(e) => {
             eprintln!("document_sync: user {user_id} lookup failed: {e:#}");
@@ -157,15 +235,22 @@ async fn serve(mut socket: WebSocket, state: AppState, document_id: String, user
         Err(JoinError::ShuttingDown) => return close(&mut socket, CLOSE_RESTART, "Neustart").await,
         Err(e) => return close(&mut socket, CLOSE_BUSY, &e.to_string()).await,
     };
-    relay(socket, connection, &state, &user_id).await;
+    relay(socket, connection, &state, editor).await;
 }
 
-/// Passes frames between the socket and the room until one of them ends.
-async fn relay(mut socket: WebSocket, mut connection: Connection, state: &AppState, user_id: &str) {
+/// Passes frames between the socket and the room until one of them ends, or the session does.
+async fn relay(
+    mut socket: WebSocket,
+    mut connection: Connection,
+    state: &AppState,
+    mut editor: Editor,
+) {
     let token = state.document_rooms.shutdown_token();
     let mut ping = interval(PING_INTERVAL);
-    let mut permission_check = interval(PERMISSION_CHECK_INTERVAL);
+    // `auth::EDITOR_CHECK_INTERVAL`: the one deliberate poll.
+    let mut permission_check = interval(state.auth.editor_check_interval());
     permission_check.reset();
+    let mut checks = SessionChecks::default();
     let mut last_seen = Instant::now();
     loop {
         tokio::select! {
@@ -207,10 +292,26 @@ async fn relay(mut socket: WebSocket, mut connection: Connection, state: &AppSta
                 }
             }
             _ = permission_check.tick() => {
-                if let Err((code, reason)) = may_stay(state, user_id).await {
+                let check = may_stay(state, editor.session, &editor.user_id).await;
+                if let Some((code, reason)) = checks.after(check) {
                     return close(&mut socket, code, reason).await;
                 }
             }
+            received = editor.revocations.recv() => match pushed(received, &editor) {
+                Pushed::EndsThis => {
+                    return close(&mut socket, CLOSE_SESSION, SESSION_ENDED).await;
+                }
+                Pushed::Other => {}
+                Pushed::Missed => {
+                    let check = may_stay(state, editor.session, &editor.user_id).await;
+                    if let Some((code, reason)) = checks.after(check) {
+                        return close(&mut socket, code, reason).await;
+                    }
+                }
+                Pushed::ChannelGone => {
+                    return close(&mut socket, CLOSE_RESTART, "Neustart").await;
+                }
+            },
         }
     }
 }
@@ -219,48 +320,69 @@ async fn relay(mut socket: WebSocket, mut connection: Connection, state: &AppSta
 mod tests {
     use super::*;
 
-    fn assertion(user_id: &str, iat: i64) -> UserAssertion {
-        UserAssertion {
-            iat,
-            exp: 0,
-            user_id: user_id.to_string(),
-            service_id: "qa".to_string(),
-            client_ip: String::new(),
-            service_origin: String::new(),
-            ir_admin: false,
-        }
+    #[test]
+    fn three_unanswered_checks_in_a_row_close_the_socket() {
+        let mut checks = SessionChecks::default();
+        assert_eq!(checks.after(SessionCheck::Unanswered), None);
+        assert_eq!(checks.after(SessionCheck::Unanswered), None);
+        // An answer in between starts the count again.
+        assert_eq!(checks.after(SessionCheck::Live), None);
+        assert_eq!(checks.after(SessionCheck::Unanswered), None);
+        assert_eq!(checks.after(SessionCheck::Unanswered), None);
+        assert_eq!(
+            checks.after(SessionCheck::Unanswered),
+            Some((CLOSE_SESSION, SESSION_UNCONFIRMED))
+        );
+        let mut checks = SessionChecks::default();
+        assert_eq!(
+            checks.after(SessionCheck::Ended(CLOSE_NO_PERMISSION, NO_PERMISSION)),
+            Some((CLOSE_NO_PERMISSION, NO_PERMISSION))
+        );
+        assert_eq!(MAX_UNANSWERED_SESSION_CHECKS, 3);
+    }
+
+    /// Every message of the revocation channel has its meaning; a closed channel ends the
+    /// socket instead of being subscribed to again.
+    #[test]
+    fn what_the_revocation_channel_says_to_a_socket() {
+        let (_sender, revocations) = broadcast::channel(1);
+        let editor = Editor {
+            user_id: "a".to_string(),
+            session: SessionRef {
+                id: 7,
+                created_at: 0,
+                method: crate::types::SessionMethod::MagicLink,
+                expires_at: 1,
+            },
+            revocations,
+        };
+        assert_eq!(
+            pushed(Ok(Revocation::Session(7)), &editor),
+            Pushed::EndsThis
+        );
+        assert_eq!(pushed(Ok(Revocation::Session(8)), &editor), Pushed::Other);
+        assert_eq!(pushed(Err(RecvError::Lagged(3)), &editor), Pushed::Missed);
+        assert_eq!(pushed(Err(RecvError::Closed), &editor), Pushed::ChannelGone);
     }
 
     #[test]
-    fn only_the_exact_origin_of_the_website_passes() {
-        let ui_origin = url::Url::parse("https://queer-augsburg.de").unwrap();
-        assert!(origin_is_allowed(
-            Some("https://queer-augsburg.de"),
-            &ui_origin
-        ));
-        for other in [
-            "https://evil.example",
-            "http://queer-augsburg.de",
-            "https://queer-augsburg.de:443",
-            "https://queer-augsburg.de.evil.example",
-            "null",
-            "",
-        ] {
-            assert!(!origin_is_allowed(Some(other), &ui_origin), "{other}");
-        }
-        assert!(!origin_is_allowed(None, &ui_origin));
-    }
-
-    #[test]
-    fn a_renewed_session_keeps_the_socket() {
-        let sessions = HashMap::from([
-            ("old".to_string(), assertion("a", 0)),
-            ("new".to_string(), assertion("a", 500_000)),
-            ("other".to_string(), assertion("b", 900_000)),
-        ]);
-        assert!(has_live_session(&sessions, "a", 1_000_000, 600));
-        assert!(!has_live_session(&sessions, "a", 1_100_001, 600));
-        assert!(!has_live_session(&sessions, "c", 1_000_000, 600));
+    fn a_logout_ends_the_sockets_of_its_session_or_user_only() {
+        let (sender, revocations) = broadcast::channel(1);
+        drop(sender);
+        let editor = Editor {
+            user_id: "a".to_string(),
+            session: SessionRef {
+                id: 7,
+                created_at: 0,
+                method: crate::types::SessionMethod::MagicLink,
+                expires_at: 1,
+            },
+            revocations,
+        };
+        assert!(ends(&Revocation::Session(7), &editor));
+        assert!(!ends(&Revocation::Session(8), &editor));
+        assert!(ends(&Revocation::User("a".to_string()), &editor));
+        assert!(!ends(&Revocation::User("b".to_string()), &editor));
     }
 
     #[test]

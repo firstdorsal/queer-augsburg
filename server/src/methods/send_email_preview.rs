@@ -14,7 +14,7 @@ use crate::{
         DraftStatus, EmailDraft, SendEmailPreviewRequestBody, SendEmailPreviewResponseBody,
         UserCapabilities,
     },
-    utils::{generate_id, send_mail_with_attachments},
+    utils::generate_id,
 };
 
 const MAX_ATTACHMENT_SIZE: usize = 10 * 1024 * 1024; // 10MB
@@ -95,7 +95,7 @@ pub async fn send_email_preview(
     }
 
     // Get sender info
-    let user_id = match auth.authenticated_user.as_ref() {
+    let user_id = match auth.user_id() {
         Some(id) => id,
         None => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
     };
@@ -128,7 +128,7 @@ pub async fn send_email_preview(
     // Create draft
     let draft = EmailDraft {
         _id: draft_id.clone(),
-        sender_id: user_id.clone(),
+        sender_id: user_id.to_string(),
         sender_email: sender_email.clone(),
         subject: request.subject.clone(),
         body: request.body.clone(),
@@ -153,14 +153,16 @@ pub async fn send_email_preview(
         verification_code
     );
 
-    if let Err(e) = send_mail_with_attachments(
-        &sender_email,
-        &format!("[Vorschau] {}", request.subject),
-        preview_body,
-        &request.attachments,
-        request.reply_to.as_deref(),
-    )
-    .await
+    if let Err(e) = state
+        .smtp
+        .send_with_attachments(
+            &sender_email,
+            &format!("[Vorschau] {}", request.subject),
+            preview_body,
+            &request.attachments,
+            request.reply_to.as_deref(),
+        )
+        .await
     {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }

@@ -101,18 +101,15 @@ export default class Nav extends Component<NavProps, NavState> {
                         } else {
                             return (
                                 <li>
-                                    <button
+                                    <Link
                                         draggable={false}
-                                        onClick={() => {
-                                            if (this.props.g.uiConfig) {
-                                                window.location.href =
-                                                    this.props.g.uiConfig.interosseaWebAddress +
-                                                    "/login?rid=qa_ich";
-                                            }
-                                        }}
+                                        activeClassName="active"
+                                        // @ts-ignore
+                                        href={"/login"}
+                                        path="/login/:rest*"
                                     >
                                         Login
-                                    </button>
+                                    </Link>
                                 </li>
                             );
                         }

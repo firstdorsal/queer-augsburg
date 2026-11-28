@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE webauthn_credentials SET passkey = $2, last_used_at = $3 WHERE _id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "137506ba9d6109aea4ae80cf0b0fe40b9e07ea078cd48966c034db18f0aa32b2"
+}

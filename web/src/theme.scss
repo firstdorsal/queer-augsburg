@@ -196,16 +196,18 @@
         --ui-error-tip-border: #f04f43;
         --ui-error-tip-text: #fff;
 
+        // rsuite's #1499ef, #58b15b and #f04f43 gave white text 3.07, 2.67 and 3.56:1; the
+        // first two are darker in the same hue, error is rsuite's red-700. theme.test.ts checks.
         --ui-message-heading: #fff;
         --ui-message-text: #fff;
-        --ui-message-info: #1499ef;
+        --ui-message-info: #0d75b9; // 4.93:1
         --ui-message-info-icon: #fff;
-        --ui-message-success: #58b15b;
+        --ui-message-success: #3b7e3d; // 4.96:1
         --ui-message-success-icon: #fff;
-        --ui-message-warning: #ffc757;
+        --ui-message-warning: #ffc757; // 12.02:1 with its dark text
         --ui-message-warning-icon: #0f131a;
         --ui-message-warning-text: #0f131a;
-        --ui-message-error: #f04f43;
+        --ui-message-error: #d62915; // 5.02:1
         --ui-message-error-icon: #fff;
 
         --ui-status-error-text: #f58884; // 5.76:1

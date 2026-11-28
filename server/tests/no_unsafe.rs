@@ -32,7 +32,8 @@
 //! A second test checks what else the build reads: every target of the package, as
 //! `cargo metadata` reads Cargo.toml, is one of the scanned files; there is no build script;
 //! every dependency comes from crates.io; and the package's `.cargo/` holds only `config.toml`
-//! with the one setting in [`CARGO_CONFIG`].
+//! with the one setting in [`CARGO_CONFIG`], and `audit.toml`, which Cargo never reads (it is
+//! cargo-audit's; Cargo reads `config.toml` and the old name `config` there).
 //!
 //! What it cannot see:
 //! - code that macros and build scripts of dependencies generate, which is trusted as their own
@@ -913,8 +914,12 @@ fn build_findings(root: &Path, locked: bool) -> (Vec<String>, usize) {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         entries.sort();
+        // cargo-audit's ignores; Cargo itself reads only `config.toml` and `config` here.
+        entries.retain(|entry| entry != "audit.toml");
         if entries != ["config.toml"] {
-            found.push(format!(".cargo/ holds {entries:?}, not only config.toml"));
+            found.push(format!(
+                ".cargo/ holds {entries:?} besides audit.toml, not only config.toml"
+            ));
         } else {
             let text = std::fs::read_to_string(config.join("config.toml")).unwrap();
             let lines: Vec<&str> = text
@@ -1016,6 +1021,13 @@ fn the_build_check_finds_what_else_a_build_reads() {
         findings[0].starts_with(".cargo/config.toml sets "),
         "{findings:?}"
     );
+    // cargo-audit's file is no configuration of the build.
+    std::fs::write(
+        configured.join(".cargo/audit.toml"),
+        "[advisories]\nignore = []\n",
+    )
+    .unwrap();
+    assert_eq!(config(&known), Vec::<String>::new());
     std::fs::write(configured.join(".cargo/config"), "").unwrap();
     let findings = found(&configured);
     assert_eq!(findings.len(), 1, "{findings:?}");

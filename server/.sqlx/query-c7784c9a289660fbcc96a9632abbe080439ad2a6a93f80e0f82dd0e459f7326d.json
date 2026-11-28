@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO account_notices (user_id, kind, detail, to_email, changed_at)\n        VALUES ($1, $2, $3, $4, $5)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        {
+          "Custom": {
+            "name": "account_notice_kind",
+            "kind": {
+              "Enum": [
+                "PasskeyAdded",
+                "PasskeyRemoved",
+                "LoginEmailChanged"
+              ]
+            }
+          }
+        },
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7784c9a289660fbcc96a9632abbe080439ad2a6a93f80e0f82dd0e459f7326d"
+}

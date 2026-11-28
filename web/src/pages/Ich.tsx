@@ -1,37 +1,65 @@
 import { Component } from "preact";
-import { G } from "../types";
+import { route } from "preact-router";
+import type { AccountState } from "../api";
+import { loginPath } from "../auth";
+import LoginSecurity from "../components/LoginSecurity";
 import MyData from "../components/MyData";
+import { G } from "../types";
 
 interface IchProps {
     readonly g: G;
+    readonly onSessionLost: () => Promise<AccountState>;
+    readonly onLoggedOut: () => void;
+    /** The member saved their data: the account loads again. */
+    readonly onAccountChanged: () => Promise<void>;
 }
-interface IchState {}
-export default class Ich extends Component<IchProps, IchState> {
-    componentDidMount = () => {
-        console.log("Ich.componentDidMount");
+interface IchState {
+    /** The login email, once "Anmeldung" has loaded the session; null before or without one. */
+    readonly loginEmail: string | null;
+}
 
+/**
+ * /ich: "Anmeldung" and "Mitgliedschaft". The account comes from App and the session from
+ * "Anmeldung", which hands its login email on, so each is loaded once.
+ */
+export default class Ich extends Component<IchProps, IchState> {
+    state: IchState = { loginEmail: null };
+
+    componentDidMount = () => {
         this.redirectIfNotLoggedIn();
     };
 
     componentDidUpdate = () => {
-        console.log("Ich.componentDidUpdate");
-
         this.redirectIfNotLoggedIn();
     };
 
     redirectIfNotLoggedIn = () => {
-        if (this.props.g.uiConfig && this.props.g.loggedIn === false) {
-            window.location.href = this.props.g.uiConfig.interosseaWebAddress + "/login?rid=qa_ich";
+        if (this.props.g.loggedIn === false) {
+            route(loginPath("/ich"), true);
         }
     };
 
+    private sessionLoaded = (loginEmail: string | null) => this.setState({ loginEmail });
+
     render = () => {
-        if (this.props.g.qaClient === null) {
+        const { g } = this.props;
+        if (g.qaClient === null || !g.loggedIn || g.account === null) {
             return <div className="Ich"></div>;
         }
         return (
             <div className="Ich">
-                <MyData g={this.props.g} />
+                <LoginSecurity
+                    g={g}
+                    onSessionLost={this.props.onSessionLost}
+                    onLoggedOut={this.props.onLoggedOut}
+                    onSessionLoaded={this.sessionLoaded}
+                />
+                <MyData
+                    g={g}
+                    account={g.account}
+                    loginEmail={this.state.loginEmail}
+                    onSaved={this.props.onAccountChanged}
+                />
             </div>
         );
     };

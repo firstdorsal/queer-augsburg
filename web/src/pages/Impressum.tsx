@@ -182,11 +182,109 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                 <br />
                 <b>Technische Details</b>
                 <p>
-                    Deine Mitgliedsdaten sind an die von dir angegebene E-Mail-Adresse bzw. an den
-                    Zugang zu dieser geknüpft. Jeder mit Zugang zu deiner E-Mail-Adresse hat Zugang
-                    zu deinen Daten (Das unterscheidet sich nicht zu den allermeisten anderen Online
-                    Services). Sobald du in einem Browser angemeldet bist bleibst du bis zur
-                    Löschung deiner Cookies angemeldet.
+                    Deine Mitgliedsdaten sind an deine Anmelde-E-Mail-Adresse bzw. an den Zugang zu
+                    dieser geknüpft. Jeder mit Zugang zu deiner E-Mail-Adresse hat Zugang zu deinen
+                    Daten (Das unterscheidet sich nicht zu den allermeisten anderen Online
+                    Services). Die Bestätigung, dass du deine Mitgliedsdaten gespeichert hast,
+                    schicken wir an deine Anmelde-E-Mail-Adresse, nicht an die E-Mail-Adresse im
+                    Formular. Die Anmeldung läuft über unseren eigenen Server. Dafür speichern wir:
+                </p>
+                <ul>
+                    <li>
+                        deine Anmelde-E-Mail-Adresse, wann sie bestätigt wurde, wann dein Konto
+                        angelegt wurde und wann du dich zuletzt angemeldet hast, und sobald du das
+                        erste Mal einen Passkey einrichten möchtest, eine zufällige Kennung, unter
+                        der deine Passkeys dein Konto kennen, solange dein Konto besteht;
+                    </li>
+                    <li>
+                        zu jedem Anmeldelink die E-Mail-Adresse, für die er angefordert wurde, die
+                        Seite, auf die er führt, wann er angefordert und benutzt wurde, und einen
+                        Hashwert der IP-Adresse, von der er angefordert wurde (bei IPv6 nur der
+                        ersten 48 Bit), gebildet mit einem Schlüssel, den nur der laufende Server
+                        kennt. Der Link gilt 10 Minuten und nur einmal; den Link selbst speichern
+                        wir nur als Hashwert. Der Eintrag wird einen Tag nach der Anforderung
+                        gelöscht;
+                    </li>
+                    <li>
+                        zu jeder Anmeldung eine Sitzung: ob du dich mit Link oder Passkey (und mit
+                        welchem) angemeldet hast, wann du dich angemeldet hast, wann die Sitzung
+                        zuletzt benutzt wurde und wann sie abläuft. Dein Browser erhält dafür das
+                        Cookie <code>__Host-qa_session</code>, von dem wir nur einen Hashwert
+                        speichern. Eine Sitzung endet 30 Tage nach ihrer letzten Benutzung,
+                        spätestens 90 Tage nach der Anmeldung, wenn du dich unter „Ich“ abmeldest
+                        („Abmelden“, „Überall abmelden“) oder wenn du den Passkey löschst, mit dem
+                        du dich angemeldet hast. 7 Tage nach ihrem Ende wird sie gelöscht;
+                    </li>
+                    <li>
+                        zu jedem Passkey seinen öffentlichen Schlüssel mit den technischen Angaben,
+                        die zur Prüfung einer Anmeldung nötig sind, den Namen, den du ihm gibst, und
+                        wann er eingerichtet und zuletzt benutzt wurde, bis du ihn löschst.
+                        Fingerabdruck, Gesicht oder PIN verlassen dein Gerät nie. Dein Gerät bzw.
+                        Passwort-Manager speichert deine Anmelde-E-Mail-Adresse als Namen des
+                        Passkeys; synchronisiert dein Anbieter Passkeys (z. B. Apple, Google,
+                        Microsoft), liegt sie auch dort;
+                    </li>
+                    <li>
+                        zu jedem Hinzufügen und Entfernen eines Passkeys seinen Namen und den
+                        Zeitpunkt, und wenn deine Anmelde-E-Mail-Adresse geändert wird, die
+                        bisherige Adresse und den Zeitpunkt, um dir darüber eine E-Mail zu schicken,
+                        bei einer geänderten Anmelde-E-Mail-Adresse an die bisherige: höchstens eine
+                        je Adresse alle 10 Minuten, was sich dazwischen ändert, steht gesammelt in
+                        der nächsten. Der Eintrag wird einen Tag nach dieser E-Mail gelöscht, auch
+                        wenn du den Passkey schon gelöscht hast. Lässt sich die E-Mail nicht
+                        verschicken, wird der Eintrag ohne E-Mail einen Tag nach der Änderung
+                        gelöscht;
+                    </li>
+                    <li>
+                        während einer Anmeldung mit Passkey und beim Einrichten eines Passkeys eine
+                        Prüfaufgabe, die nach 6 Minuten abläuft und spätestens eine Minute danach
+                        gelöscht wird.
+                    </li>
+                </ul>
+                <p>
+                    Wo oben steht, dass ein Eintrag nach einer Frist gelöscht wird, geschieht das
+                    spätestens eine Stunde nach ihrem Ende (bei den Prüfaufgaben wie angegeben); war
+                    der Server da nicht in Betrieb, sobald er wieder läuft.
+                </p>
+                <p>
+                    Ein Konto legt der Server an, sobald jemand zum ersten Mal einen Anmeldelink für
+                    eine E-Mail-Adresse benutzt, für die es noch keines gibt, auch ohne
+                    Mitgliedschaft. Rechtsgrundlage dafür ist die Nutzung unserer Webseite, um die
+                    du mit dem Anmeldelink bittest (Artikel 6 Absatz 1 b) DSGVO). Ein Konto ohne
+                    Mitgliedschaft löschen wir auf Anfrage an{" "}
+                    <a href="mailto:mail@queer-augsburg.de">mail@queer-augsburg.de</a>, mit allen
+                    oben genannten Einträgen zu diesem Konto und zu seiner Anmelde-E-Mail-Adresse.
+                </p>
+                <p>
+                    Um zu viele Anmeldeversuche abzuwehren, zählt der Server die Versuche jeder
+                    IP-Adresse (bei IPv6 nur der ersten 64 Bit) pro Minute im Arbeitsspeicher, nicht
+                    in der Datenbank. Ebenso zählt er beim Speichern deiner Mitgliedsdaten die
+                    Bestätigungs-E-Mails jeder IP-Adresse (bei IPv6 nur der ersten 64 Bit) und jedes
+                    Kontos pro Stunde. Eine Adresse oder ein Konto vergisst er spätestens eine
+                    Minute, nachdem die gezählten Versuche bzw. E-Mails wieder voll zur Verfügung
+                    stehen. Diese Begrenzungen und die Einträge zu Anmeldelinks dienen der Abwehr
+                    von Missbrauch, etwa dem massenhaften Versand von Anmeldelinks an fremde
+                    Adressen. Rechtsgrundlage dafür ist unser berechtigtes Interesse an einem
+                    sicheren Betrieb der Anmeldung und des Mitgliederbereichs (Artikel 6 Absatz 1
+                    Satz 1 f) DSGVO).
+                </p>
+                <p>
+                    Die E-Mails der Anmeldung (Anmeldelinks und Hinweise), die Bestätigungen zu
+                    deinen Mitgliedsdaten und alle weiteren E-Mails an Mitglieder verschickt unser
+                    Server über den Mailserver mx.vindelicum.eu, betrieben von Paul Colin Hennig
+                    (firstdorsal – IT-Dienstleistungen, Mundingstraße 2, 86159 Augsburg). Er erhält
+                    dafür die Empfängeradresse und den Inhalt der E-Mail.
+                </p>
+                <p>
+                    Eine Sicherungskopie der gesamten Datenbank, also auch aller oben genannten
+                    Einträge, wird einmal pro Woche verschlüsselt bei Amazon Web Services in
+                    Frankfurt am Main gespeichert. Weitere Sicherungskopien des Servers, die auch
+                    die Datenbank enthalten, liegen auf verschlüsselten Datenträgern der Person, die
+                    unseren Server betreibt. Die Löschfristen oben und Löschungen auf Anfrage gelten
+                    für die laufende Datenbank; in den Sicherungskopien bleiben gelöschte Daten
+                    weiter erhalten, eine feste Löschfrist gibt es für sie derzeit nicht.
+                    {/* No period until the owner sets one and every copy keeps to it
+                        (deployment/README.md "Backups off-host"). */}
                 </p>
                 <h3>Fotos bei Veranstaltungen</h3>
                 <p>

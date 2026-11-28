@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT u.webauthn_user_id AS \"webauthn_user_id!\", u.email,\n                (SELECT count(*) FROM webauthn_credentials c WHERE c.user_id = u._id)\n                    AS \"passkey_count!\",\n                ARRAY(SELECT c.credential_id FROM webauthn_credentials c\n                      WHERE c.user_id = u._id ORDER BY c.created_at, c._id)\n                    AS \"credential_ids!\"\n            FROM users u WHERE u._id = $1 AND u.webauthn_user_id IS NOT NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "webauthn_user_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "webauthn_user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "passkey_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "credential_ids!",
+        "type_info": "ByteaArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "7f0c5de2e4638e51513f0767c33bdf879d43b7724766ad5ad6cdecf603dacb15"
+}

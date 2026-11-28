@@ -1,0 +1,7 @@
+Hallo,
+
+die Anmelde-E-Mail-Adresse deines Kontos bei Queer Augsburg wurde am {{ date }} um {{ time }} Uhr geändert. Anmeldelinks und Hinweise zu deinem Konto gehen ab jetzt an die neue Adresse, nicht mehr an diese.
+
+Hast du das nicht beim Vorstand beantragt? Dann antworte bitte auf diese E-Mail. Mit dieser Adresse kommst du unter {{ ui_origin }} nicht mehr in dieses Konto: Ein Anmeldelink an sie würde ein neues, leeres Konto anlegen.
+
+Queer Augsburg e.V.

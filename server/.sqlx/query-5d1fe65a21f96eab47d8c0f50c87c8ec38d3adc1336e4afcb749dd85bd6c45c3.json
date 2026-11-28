@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT t.email, t.consumed_at, t.expires_at,\n                EXISTS (SELECT FROM users u WHERE u.email = t.email) AS \"account_exists!\",\n                login_needs_board(t.email) AS \"needs_board!\"\n            FROM magic_link_tokens t WHERE t.token_hash = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "consumed_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "consumed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "account_exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "needs_board!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "5d1fe65a21f96eab47d8c0f50c87c8ec38d3adc1336e4afcb749dd85bd6c45c3"
+}

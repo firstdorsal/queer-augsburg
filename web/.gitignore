@@ -12,6 +12,8 @@ dist
 dev-dist
 dist-ssr
 *.local
+# Written by `tsc -p tsconfig.node.json` (composite) on every run.
+*.tsbuildinfo
 
 # Editor directories and files
 .vscode/*

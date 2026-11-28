@@ -721,3 +721,84 @@ body,
     color: var(--text-color);
     background: var(--background-color);
 }
+
+// The login pages and "Anmeldung" on /ich (src/pages/Login*.tsx, LoginSecurity.tsx).
+.Login {
+    max-width: 560px;
+    margin: 0px auto;
+    box-sizing: border-box;
+}
+
+.Page .LoginSecurity {
+    // As .MyData below it.
+    padding: 0px 40px;
+}
+
+// A long email address (one word) breaks instead of widening a phone screen.
+.Login,
+.LoginSecurity {
+    overflow-wrap: anywhere;
+}
+
+.LoginForm {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 12px 0px;
+
+    input {
+        max-width: 420px;
+    }
+}
+
+.LoginActions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0px;
+
+    // Long labels ("Konto für … anlegen und anmelden") wrap instead of leaving a phone screen.
+    button {
+        white-space: normal;
+    }
+}
+
+.LoginOr {
+    margin: 24px 0px 8px;
+}
+
+.LoginPasskeys {
+    list-style: none;
+    margin: 0px 0px 12px;
+    padding: 0px;
+}
+
+.LoginPasskeyItem {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 12px 0px;
+    border-bottom: 1px solid var(--ui-border);
+
+    input {
+        max-width: 420px;
+    }
+}
+
+// The always-present live region of a page's passkey hints; empty, it takes no space.
+.LoginNotice > * {
+    margin: 8px 0px;
+}
+
+// The hint below "Mit Passkey anmelden".
+.LoginHint {
+    margin-top: 8px;
+    color: var(--ui-text-secondary);
+}
+
+// "Neu anmelden und Passkey hinzufügen" on /ich: set apart from the list above it.
+.LoginRelogin {
+    margin: 12px 0px 0px;
+}

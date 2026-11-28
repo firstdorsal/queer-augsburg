@@ -1,0 +1,11 @@
+Hallo,
+
+mit diesem Link meldest du dich bei Queer Augsburg an:
+
+{{ link }}
+
+Der Link gilt {{ minutes }} Minuten und nur einmal. Nach dem Öffnen bestätigst du die Anmeldung noch mit einem Klick.
+
+Du hast keinen Link angefordert? Dann kannst du diese E-Mail ignorieren. Ohne Zugriff auf dein Postfach kann sich niemand mit deiner Adresse anmelden.
+
+Queer Augsburg e.V.

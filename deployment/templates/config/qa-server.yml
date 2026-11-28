@@ -6,6 +6,9 @@ http:
 db:
     # qa_app is created by pg-init.sql; the password comes from the qa-server environment.
     url: postgres://qa_app:$POSTGRES_APP_PASSWORD@qa-pg:5432/queer-augsburg
+# The keys of the Interossea login, read only by a server image from before the own login
+# (a rollback reads this same file); they go in the cleanup release. `dev.enabled` and
+# `dev.logMail` are never rendered: the dev login must not exist in a deployment.
 dev:
     insecureSkipInterossea: false
     importOldMeetings: false
@@ -21,7 +24,7 @@ mail:
 
 services:
     - id: qa
-      allowedOrigins: [{{ ternary "https://" "http://" $config.tls true }}{{ $qaWebHostname}}, http://localhost:5173]
+      allowedOrigins: [{{ ternary "https://" "http://" $config.tls true }}{{ $qaWebHostname}}]
 
 
 serviceId: qa
@@ -29,5 +32,23 @@ serviceId: qa
 interossea:
     url: http://$INTEROSSEA_INTERNAL_URL
     assertionValiditySeconds: 600
+
+# The own login (server/src/auth, deployment/README.md "The own login").
+# Capabilities are set only by SQL or on the admin page, never by this file.
+auth:
+    # The reverse proxy, whose X-Forwarded-For names the client for the login's rate limits.
+    # Without it every request counts as traefik's. config.yml must name it: without the key
+    # the render fails (no default).
+    trustedProxies:
+{{- range $config.reverseProxy.trustedProxies }}
+        - "{{ . }}"
+{{- end }}
+    # A prefix broader than /24 (IPv4) or /64 (IPv6) is refused by the server unless this is
+    # true: only for the local stack (routing: local), whose proxy has no fixed address.
+    allowBroadTrustedProxies: {{ eq $config.routing "local" }}
+    # The Interossea login's endpoints that cached web bundles from before the own login still
+    # call: answered, they show "logged out"; a 404 makes them renew without pause, forever. The
+    # cleanup release after the window removes this key with the routes.
+    interosseaLegacyRoutes: true
 
 uiOrigin: {{ ternary "https://" "http://" $config.tls true }}{{ $qaWebHostname}}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE users SET email = fold_login_email($2)\n        WHERE _id = $1 AND email IS NULL\n            AND NOT EXISTS (\n                SELECT FROM users other WHERE other.email = fold_login_email($2) COLLATE \"C\"\n            )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "34b94ae1f30da7f96c1a999cfd2b07a2e884ffb13ab157040fff8f694cd2be3e"
+}

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE users SET email = fold_login_email($2), email_verified_at = NULL\n            WHERE _id = $1 AND email IS DISTINCT FROM fold_login_email($2) COLLATE \"C\"\n            RETURNING email AS \"email!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "email"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "4ca340275ad113c420e4ec29588994ddbf46540989b6072813b2634ad46ef35e"
+}

@@ -5,13 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+use backend::auth::{Auth, SessionRef, SessionUser};
 use backend::db::{CreateMeetingsError, GroupNameError, PgDocumentStore, DB};
 use backend::document_rooms::{
     text_of_state, DocumentStore, NewVersion, Outbound, Rooms, SaveOutcome, SavedState, TEXT_ROOT,
 };
 use backend::document_rules::arrange_documents;
-use backend::interossea::Auth;
-use backend::types::{DraftStatus, EmailDraft, GetDocumentsResponseBody, Meeting};
+use backend::types::{DraftStatus, EmailDraft, GetDocumentsResponseBody, Meeting, SessionMethod};
 use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{AssertSqlSafe, Connection};
@@ -123,11 +123,14 @@ async fn the_migrations_can_be_run_again_on_every_start() {
         return;
     };
     test.db.migrate().await.unwrap();
-    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
-        .fetch_one(&test.db.pool)
-        .await
-        .unwrap();
-    assert_eq!(applied, 1);
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&test.db.pool)
+            .await
+            .unwrap();
+    // 0001_initial.sql and 0002_own_auth.sql, each once.
+    assert_eq!(applied, [1, 2]);
+    assert_eq!(applied.len(), backend::db::MIGRATOR.iter().count());
     test.drop().await;
 }
 
@@ -980,14 +983,6 @@ async fn only_existing_groups_count() {
     test.drop().await;
 }
 
-fn editor() -> Auth {
-    Auth {
-        authenticated_user: Some("editor".to_string()),
-        token: None,
-        user_assertion: None,
-    }
-}
-
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -1019,11 +1014,11 @@ async fn a_change_is_stamped_after_the_wait_for_its_row() {
         let write = tokio::spawn(async move {
             let mut meeting = meeting;
             if delete {
-                db.delete_meeting(&meeting._id, &editor()).await.unwrap();
+                db.delete_meeting(&meeting._id, "editor").await.unwrap();
                 db.get_meeting(&meeting._id).await.unwrap().unwrap()
             } else {
                 meeting.title = "Neu".to_string();
-                db.update_meeting(&mut meeting, &editor()).await.unwrap();
+                db.update_meeting(&mut meeting, "editor").await.unwrap();
                 meeting
             }
         });
@@ -1355,7 +1350,11 @@ async fn handlers_refuse_text_with_a_nul_character_before_writing() {
     let Some(test) = TestDb::new().await else {
         return;
     };
-    let state = AppState::new(test.db.clone());
+    let state = AppState::new(
+        test.db.clone(),
+        db_support::auth_context(),
+        db_support::smtp_mail(),
+    );
     sqlx::query(
         "INSERT INTO users (_id, capabilities) VALUES ('editor', \
          '{UpdateMeetings,CreateMember,SendMassEmail}'), ('member', '{}')",
@@ -1364,11 +1363,15 @@ async fn handlers_refuse_text_with_a_nul_character_before_writing() {
     .await
     .unwrap();
     let as_user = |id: &str| {
-        AuthExtractor(Auth {
-            authenticated_user: Some(id.to_string()),
-            token: None,
-            user_assertion: None,
-        })
+        AuthExtractor(Auth::logged_in(SessionUser {
+            user_id: id.to_string(),
+            session: SessionRef {
+                id: 1,
+                created_at: 0,
+                method: SessionMethod::MagicLink,
+                expires_at: i64::MAX,
+            },
+        }))
     };
     async fn answer(response: Response) -> (StatusCode, String) {
         let status = response.status();
@@ -1434,19 +1437,13 @@ async fn handlers_refuse_text_with_a_nul_character_before_writing() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(count("meetings").await, 2);
 
-    let member: backend::types::SubmittedMember = serde_json::from_value(serde_json::json!({
-        "type": "Active", "natural_person": true,
-        "name": { "passport": "Kim Muster", "first_name": "Kim", "last_name": "Muster" },
-        "institution": null, "pronouns": null,
-        "address": { "street": "Weg", "number": "2", "addition": null, "zip": "86150",
-                     "city": "Augsburg", "country": "DE" },
-        "email": "kim@example.org", "phone": null, "user_notes": "Hallo\u{0}",
-        "reference": null, "approved_charter": true, "approved_privacy": true, "above_18": true
-    }))
-    .unwrap();
+    let mut member = db_support::submitted_member("kim@example.org");
+    member.user_notes = Some("Hallo\u{0}".to_string());
     let (status, body) = answer(
         update_own_member_data(
             State(state.clone()),
+            axum::extract::ConnectInfo("[2001:db8::1]:1".parse().unwrap()),
+            axum::http::HeaderMap::new(),
             as_user("member"),
             Json(SetOwnMemberDataRequestBody {
                 member: member.clone(),

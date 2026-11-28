@@ -19,15 +19,26 @@ name = "anonymize-dump"
 path = "src/bin/anonymize-dump.rs"
 required-features = ["mongo-source"]
 
+# The one-shot import of the login emails from Interossea's dump, run once at the rollout of
+# the own login. Must stay until that ran in production.
+[[bin]]
+name = "import-login-emails"
+path = "src/bin/import-login-emails.rs"
+required-features = ["mongo-source"]
+
 [features]
-# Reading mongodump directories (`src/migrate`): the migrator and the dump anonymizer.
-mongo-source = ["dep:bson", "dep:sha2"]
+# Reading mongodump directories (`src/migrate`): the migrator, the dump anonymizer and the
+# login-email import of the own login.
+mongo-source = ["dep:bson"]
+# The test doubles of the login (a mailer that records, a rate-limit clock that stands still,
+# the test-only settings of `AuthContextBuilder`), for this package's own tests only: the
+# dev-dependency on this package below turns it on for them, no build of the server has it.
+test-support = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "ws"] }
-axum-extra = { version = "0.10", features = ["cookie"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tokio = { version = "1.47.1", default-features = false, features = [
     "rt-multi-thread",
@@ -43,8 +54,9 @@ http = "1.0"
 serde_valid = "0.25"
 utoipa = { version = "5", features = ["axum_extras"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
-lettre = { version = "0.11.10", default-features = false, features = [
-    "rustls-tls",
+# The async SMTP transport on tokio, with rustls and the webpki roots (`utils::SmtpMail`).
+lettre = { version = "0.11.24", default-features = false, features = [
+    "tokio1-rustls-tls",
     "smtp-transport",
     "hostname",
     "builder",
@@ -63,6 +75,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "macros",
     "migrate",
     "json",
+    "uuid",
 ] }
 # Only `BoxFuture`, `BoxStream` and `TryStreamExt`; the `futures` meta crate was for the
 # MongoDB driver.
@@ -80,13 +93,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 anyhow = "1"
 lazy_static = "1.3.0"
 
-# Newer majors need a crypto backend of their own: aws-lc (C, in the static musl build) or
-# `rsa`, which has an open advisory. Stay here while `cargo audit` is clean.
-jsonwebtoken = "9"
-# No TLS feature: only fetches the login service's key inside the Docker network, so
-# `interossea.url` must stay http://.
-reqwest = { version = "0.13.5", default-features = false }
-once_cell = "1"
 cookie = "0.18.0"
 chrono = "0.4.22"
 rand = "0.8.5"
@@ -101,17 +107,53 @@ yrs = { version = "=0.28.1", features = ["sync"] }
 chrono-tz = { version = "0.10.4", features = ["filter-by-regex"] }
 
 # Only with `mongo-source`: the BSON of mongodump files (no driver, the migrator reads a dump
-# directory) and the digests of the migration report.
+# directory).
 bson = { version = "3.1.0", optional = true, features = [
     "serde",
     "serde_json-1",
 ] }
-sha2 = { version = "0.11.1", optional = true }
+
+# The own login's passkeys. The ceremony state is kept in Postgres between the two requests
+# of a ceremony, hence `danger-allow-state-serialisation`; it never leaves the server.
+# `danger-credential-internals` reads a stored passkey's signature counter, which an
+# email-first login checks against the row locked at its end, not against the copy in the
+# ceremony state: a cloned authenticator must not log in with a counter another login moved
+# on meanwhile.
+webauthn-rs = { version = "0.6.2", features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+    "danger-credential-internals",
+] }
+uuid = { version = "1.29.2", features = ["v4"] }
+# The typed options of a ceremony (`auth::webauthn`); the version webauthn-rs locks.
+webauthn-rs-proto = "0.6.2"
+# `auth.trustedProxies`.
+ipnet = { version = "2.12.2", features = ["serde"] }
+# Token digests, the decoy credential ids, and the digests of the migration report.
+sha2 = "0.11.1"
+hmac = "0.13.0"
+# The mail templates of the login (`auth/mail/`), checked at compile time, HTML escaped.
+askama = { version = "0.16.1", default-features = false, features = ["config", "derive", "std"] }
 
 [dev-dependencies]
+# This package with its test doubles, for the integration tests (`test-support` above).
+backend = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
-# The slow-login proxy of tests/migrator.rs.
-tokio = { version = "1.47.1", default-features = false, features = ["io-util"] }
+# A software authenticator for the passkey tests (tests/auth_passkeys.rs).
+webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
+# Rewrites the software authenticator's attestation object into a crafted one (fmt "none",
+# another credential id) in tests/auth_passkeys.rs; the version webauthn-rs already locks.
+serde_cbor_2 = "0.13.0"
+# `oneshot` on the real router in the auth tests.
+tower = { version = "0.5.3", features = ["util"] }
+# The client of the WebSocket test (tests/auth_ws.rs); 0.29 is the version axum already locks.
+tokio-tungstenite = "0.29.0"
+# `io-util`: the slow-login proxy of tests/migrator.rs. `test-util`: a clock that the test
+# moves, for the test of a mail's wait for a free connection (`utils.rs`).
+tokio = { version = "1.47.1", default-features = false, features = ["io-util", "test-util"] }
+# The test CA and the TLS side of the SMTP server in the mail transport's tests (`utils.rs`).
+rcgen = "0.14.10"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 
 # `SIOCOUTQ` for the row-holding proxy of tests/document_search_load.rs, a Linux-only test.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

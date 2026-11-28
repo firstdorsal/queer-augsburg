@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT login_needs_board(fold_login_email($1)) AS \"needs_board!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "needs_board!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d9fbef91083a8133823a5c975b8d246febd4e5eb5654a1f9b1591f26cd121e92"
+}

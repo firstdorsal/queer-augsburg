@@ -1,0 +1,31 @@
+{
+    "_comment": "The name of a passkey as the server stores it (auth::passkey_name): trimmed of Unicode White_Space, 1 to max_chars characters (Unicode scalar values), no control character (Cc). stored is null where the server answers 400 invalid_name with message. Run by server/src/auth/mod.rs and web/src/auth.test.ts.",
+    "max_chars": 64,
+    "message": "Der Name muss 1 bis 64 Zeichen lang sein.",
+    "cases": [
+        { "name": "plain", "value": "iPhone", "stored": "iPhone" },
+        { "name": "spaces around", "value": "  Laptop  ", "stored": "Laptop" },
+        { "name": "tab and line break around", "value": "\tLaptop\n", "stored": "Laptop" },
+        { "name": "no-break and ideographic space around", "value": "\u00a0Laptop\u3000", "stored": "Laptop" },
+        { "name": "line separator around", "value": "\u2028Laptop\u2029", "stored": "Laptop" },
+        { "name": "next line around is white space", "value": "\u0085Laptop\u0085", "stored": "Laptop" },
+        { "name": "byte order mark is no white space", "value": "\ufeffLaptop", "stored": "\ufeffLaptop" },
+        { "name": "zero width space is no white space", "value": "Laptop\u200b", "stored": "Laptop\u200b" },
+        { "name": "space inside", "value": "Mein Laptop", "stored": "Mein Laptop" },
+        { "name": "umlauts", "value": "Schlüssel", "stored": "Schlüssel" },
+        { "name": "emoji", "value": "🌈", "stored": "🌈" },
+        { "name": "empty", "value": "", "stored": null },
+        { "name": "only spaces", "value": "   ", "stored": null },
+        { "name": "only white space of every kind", "value": " \t\u00a0\u2028\u3000", "stored": null },
+        { "name": "tab inside", "value": "Lap\ttop", "stored": null },
+        { "name": "line break inside", "value": "a\nb", "stored": null },
+        { "name": "nul", "value": "a\u0000", "stored": null },
+        { "name": "delete", "value": "\u007f", "stored": null },
+        { "name": "next line inside", "value": "Lap\u0085top", "stored": null },
+        { "name": "64 chars", "value": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü", "stored": "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü" },
+        { "name": "65 chars", "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "stored": null },
+        { "name": "64 emoji chars", "value": "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑", "stored": "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑" },
+        { "name": "65 emoji chars", "value": "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑", "stored": null },
+        { "name": "64 chars with spaces around", "value": "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ", "stored": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    ]
+}

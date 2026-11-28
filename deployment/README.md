@@ -4,9 +4,14 @@ Production runs the rendered compose project in `deployment/results/` (project n
 `results`) on turing, in `/mnt/alpha/manifest/server/public/queer-augsburg`. CI builds
 `qa-server` and `qa-web` from `main` and pushes them as `:latest` and `:<short sha>` (the
 first 8 characters of the commit). `qa-web` runs `:latest`; `qa-server` runs one fixed build,
-never `:latest` ("Server image"). root's login shell on turing is fish, so every block for
-turing here goes through `ssh root@turing 'bash -s' <<'EOF'` (or `'bash -s' <script`), which
-runs it in bash; the few blocks for your own machine say so.
+never `:latest` ("Server image"). **Exception: from O0 of "The own login" until the release of
+its "After the window", `qa-web` is pinned too**, first to O0's digest, from day step 6 on to
+the release's `:<short sha>`; a pull then fetches the pinned image again and deploys nothing,
+and a web update goes out only by "Web updates until After the window" there. root's login
+shell on turing is fish, so every block for turing here goes through
+`ssh root@turing 'bash -s' <<'EOF'` (or `'bash -s' <script`), which runs it in bash, and the
+own login's steps through `deployment/own-auth/on-turing.sh`, which does the same; the few
+blocks for your own machine say so.
 
 ## Order of updates
 
@@ -21,7 +26,13 @@ runs it in bash; the few blocks for your own machine say so.
     -   Hybrid meetings (2026-10): the old server drops the place of a hybrid meeting saved
         in the editor, without an error, and refuses hybrid bulk imports (422).
 -   Tag the running web image before pulling (e.g. `:pre-<feature>`) to be able to go back;
-    the server goes back by its tag ("Server image").
+    the server goes back by its tag ("Server image"). The own login's way back needs no tag
+    (O0 pins the running web by its digest).
+-   **While the own login pins `qa-web`** (from its O0 until the release of its "After the
+    window"), a web update is not a pull: "The own login" → "Web updates until After the
+    window" sets the new commit's short sha and checks the `NEW WEB RUNNING` line. Between
+    the merge of the own login and its day step 6 there is no web update at all: every web
+    build of `main` then has the new login, which fails against the old server.
 
 ## Server image
 
@@ -30,7 +41,7 @@ server on `:latest` a pull of every service (`update-containers.sh`, a web deplo
 without a service name) followed by any `up` recreates the server from whatever `main` built
 last. How the build is fixed, by time:
 
--   **Before step P1 of the Postgres cutover** (production up to the cutover commit): the
+-   **Before step P1 of the Postgres cutover** (production up to the cutover, 2026-11-15): the
     untagged image, which is `:latest`. Harmless while every build on `main` reads MongoDB,
     and the reason P1 comes **before** the cutover commit is merged.
 -   **From P1 to day step 3**: `results/docker-compose.yml` names the running Mongo build by
@@ -41,7 +52,8 @@ last. How the build is fixed, by time:
     pin, none with it). In this time the next server update is the cutover itself. Do not edit
     the server's image line and do not render templates into `results/` (`start.sh`); day
     step 3 is the one step that replaces the compose file.
--   **From day step 3 on**: `firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}`, and
+-   **From day step 3 on** (production since the cutover on 2026-11-15, first with
+    `1f601785`): `firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}`, and
     compose refuses `config`, `pull`, `create` and `up` of the project while that line is
     missing from `results/.env`. `ps`, `stop`, `restart`, `rm`, `logs`, `exec` and `down`
     still work: called with `-p results` and without `-f`, compose does not read the compose
@@ -67,13 +79,20 @@ docker compose -p results up -d --no-deps qa-server
 EOF
 ```
 
-`set-server-image.sh` prints the tag it replaced; going back is the same with that tag. `S` is
+`set-server-image.sh` prints the tag it replaced; going back is the same with that tag, as long
+as that tag knows every migration the database has (since the own login: a tag from its
+release commit on; further back is "The own login" → "Going back"). `S` is
 the deployment directory of a checkout of the Postgres cutover commit or a later one: turing's
 own checkout is older and carries local edits (`update-deployment.sh` would reset them), so the
 cutover makes one in `/root/qa-cutover/src`. A server older than the cutover reads MongoDB, so
 after the cutover only tags from the cutover commit on run ("Rolling back the server").
 
 ## After a web update
+
+From O0 of "The own login" until the release of its "After the window", `qa-web` is pinned, and
+`update-containers.sh` or `pull qa-web` with `up -d qa-web` deploy nothing (the script prints
+the web image it pulled, which then shows the pin): the update goes out by "The own login" →
+"Web updates until After the window".
 
 Open pages keep the old bundle until the service worker has loaded the new one, which can
 take two reloads. Editors reload until the editor shows the new controls (for hybrid
@@ -259,35 +278,42 @@ The server stops at startup if it cannot reach the database or apply a schema mi
     `must be owner of …` means an object belongs to another role than `qa_app`:
     `pg-owner-check.sql` ("Database") names it.
 -   `https://api.queer-augsburg.de/api/meetings_overview/` and `/api/ical_feed/` answer 200.
--   Logging in works and `/ich` shows your data: this fetches the login service's key over
-    plain HTTP (`interossea.url` must stay `http://`, the server has no TLS client for it).
+-   Logging in by a mailed link works and `/ich` shows your data. The mail goes out through
+    `mail:` of `qa-server.yml`; a failed send is logged as `auth: login mail failed (<kind>)`,
+    never with the address. Sessions live in `qa-pg`, so an update logs nobody out.
 -   Saving an existing meeting unchanged works.
 
 ## Documents
 
-`UpdateDocuments` lets a person create, edit, sort and delete documents; no page assigns it. The
-user must have logged in once and submitted member data (that is where the email is). Grant
-by email and check; granting twice changes nothing:
+`UpdateDocuments` lets a person create, edit, sort and delete documents; no page assigns it.
+Grant it by the person's login email ("The own login") and check; granting twice changes
+nothing:
 
 ```sh
 ssh root@turing 'bash -s' <<'EOF'
 docker exec qa-pg psql -U qa_owner -d queer-augsburg -c "
 UPDATE users SET capabilities = array_append(capabilities, 'UpdateDocuments')
-WHERE _id = (SELECT user_id FROM members WHERE email = 'name@example.org')
+WHERE email = fold_login_email('name@example.org')
   AND NOT ('UpdateDocuments' = ANY(capabilities));
 SELECT _id FROM users WHERE 'UpdateDocuments' = ANY(capabilities)"
 EOF
 ```
 
-`UPDATE 0` means the email is unknown or the person already had it. To take it away, use
-`SET capabilities = array_remove(capabilities, 'UpdateDocuments')` with the same `WHERE _id`.
+`UPDATE 0` means no account has that login email or the person already had it. (Before the
+own login there was no login email: the grant went by `members.email` of a person who had
+logged in once and submitted member data, as in the git history of this file.) To take it away, use
+`SET capabilities = array_remove(capabilities, 'UpdateDocuments')` with the same
+`WHERE email = fold_login_email('name@example.org')` (without the `AND NOT …`
+line).
 An open editor then closes within 30 seconds; verified members and meeting editors can still
 read. Leaving the association does not remove it, so take it away when someone leaves.
 
 A deploy of the server disconnects editors for a few seconds (2.2 s measured). Nothing is lost:
 the server saves on SIGTERM (`STOPSIGNAL SIGTERM`, `stop_grace_period: 20s`), and browsers push
-back what it has not seen. Sessions live in memory, so every editor renews its session
-afterwards. There must only ever be one server process, as rooms live in its memory.
+back what it has not seen. Sessions live in `qa-pg`, so the editors reconnect with the same
+session. A logout, or "Überall abmelden" on another device, closes the person's open editors
+at once (close code 4401). There must only ever be one server process, as rooms live in its
+memory.
 
 Backups are the jobs in `config/ofelia.conf`, `@weekly` on turing; they cover the whole
 database ("Database" above). So `document_versions` is what helps with a mistake in one
@@ -1207,23 +1233,865 @@ Then P6 (and P3, P4, P5 for a new commit) and the day from step 1.
 `qa-db` stays 14 days, connected to nothing, its weekly dump job still running. Then one
 commit removes from the template the service `qa-db`, its volume and network, `qa-db` from
 `depends_on` of `qa-ofelia`, the `backup-qa-db` job of `config/ofelia.conf` and the `qa-db-uri`
-of `admin.yml`, and with them the `migration_hashes` table (a migration), the `mongo-source`
-feature with `server/Dockerfile.migrate` and the feature's CI steps. `mongodb/` stays: it also
-builds `qa-interossea-db`. On turing, as in P4: render, compare, copy, then
-`docker compose -p results up -d --no-deps --force-recreate qa-ofelia` **before** removing
-the container, `docker rm -f qa-db`, and only once the S3 archive of step 8 is confirmed,
-`docker volume rm qa-db` and `docker exec qa-backup rm -rf /backup/queer-augsburg`.
-`/root/qa-cutover` can go once turing's checkout is at the cutover commit or later; with it
-goes P1's digest pin (`pre-postgres`), which only R1 used, and the tag `:pre-postgres` can be
-removed. The server stays pinned by `QA_SERVER_IMAGE_TAG` as since day step 3 ("Server
-image"), and `update-containers.sh` keeps refusing an untagged server.
+of `admin.yml`. `mongodb/` stays: it also builds `qa-interossea-db`.
+
+**Not in this release: the `migration_hashes` table (a migration), the `mongo-source` feature
+with `server/Dockerfile.migrate` and the feature's CI steps.** They go with the release of the
+own login's "After the window" ("The own login"): the own login's "Going back" parks migration
+2 alone and its O1 refuses a release with any migration but `0001` and `0002`, so a migration
+before then leaves the own login without a way back, and its `import-login-emails`, which
+brings the login emails over from Interossea, is a binary of the feature, built from
+`server/Dockerfile.migrate`. Only if the owner gives the own login up before its O0 do they go
+in this release (giving it up later needs a plan of its own: the blocks below follow the own
+login's state on turing).
+
+**When, against the own login** (whose blocks keep their state in `/root/qa-own-auth`): this
+release runs on turing before the own login's O0 or after its day step 1, never in between. A
+render from the template names `qa-web` by the plain line `firstdorsal/queer-augsburg-web`
+(`:latest`), and a commit without the own login renders neither the `auth:` block of
+`qa-server.yml`, nor its passkey `permissions-policy` in `qa-web.yml`, nor its two priority-1
+routers. From O0 on `qa-web` is pinned (O0's digest, from day step 6 on the release's
+`:<short sha>` or a web update's), and from day step 1 on the live files have those three.
+Copied over them, such a render unpins `qa-web`, and the next `update-containers.sh` (pull
+every service, then `up`) brings whatever `main` built last: from the own login's merge until
+day step 6 a bundle that fails every login against the old server, after it web builds nobody
+deployed on purpose. It would also take away the new server's `auth:` (it refuses to start
+without it at its next restart) and block passkeys by the header. Between O0 and day step 1, O1
+renders the own login's release from its own commit, O2 records checksums of the live files,
+and day step 1 copies the release's files over them: a release in between comes back undone
+(`qa-db` back in the compose file, when the own login's release commit is the older one) or
+stops day step 1. So the blocks below refuse while `/root/qa-own-auth/web-image` (O0) exists
+without `/root/qa-own-auth/pre-own-auth` (day step 1); from day step 1 on they refuse a commit
+without the own login (render from its release commit or a later one); and they carry the live
+`qa-web` image line, whichever it is, into the staged compose file and refuse to copy one that
+would change `qa-web`'s image. From this release on, every release the own login checks out
+(O1, also for a new release commit) must contain it, or O2 shows `qa-db` back.
+
+On turing, a checkout of the release commit (`<short sha>`, the first 8 characters, as CI tags
+the images) and its files rendered with production's `config.yml` (as P3), with `qa-web`'s
+live image line in the staged compose file:
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+set -euo pipefail
+SHA=<short sha>
+REPO=/mnt/alpha/manifest/server/public/queer-augsburg
+A=/root/qa-cutover/after-window
+OA=/root/qa-own-auth
+cd /mnt/alpha/manifest/server/public/queer-augsburg/deployment/results
+if [ -e "$A" ]; then
+    echo "STOP: $A exists from an earlier run; to render again, remove the checkout (git -C $REPO worktree remove $A/src) and $A; nothing was changed"
+    exit 1
+fi
+if [ -e "$OA/web-image" ] && [ ! -e "$OA/pre-own-auth" ]; then
+    echo "STOP: the own login is between its O0 and its day step 1 ($OA/web-image, no $OA/pre-own-auth): this release waits until day step 1 has run; nothing was changed"
+    exit 1
+fi
+# qa-web's image as it runs: the plain name, a short-sha tag or O0's digest, at any indentation.
+LINES=$(grep -cE '^ *image: firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?$' docker-compose.yml || true)
+if [ "$LINES" != 1 ]; then
+    echo "STOP: docker-compose.yml has $LINES image lines of qa-web, not 1; nothing was changed"
+    exit 1
+fi
+WEB=$(sed -n -E 's#^ *image: (firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?)$#\1#p' docker-compose.yml)
+git -C "$REPO" fetch origin
+mkdir -p "$A"
+git -C "$REPO" worktree add --detach "$A/src" "$SHA"
+[ "$(git -C "$A/src" rev-parse --short=8 HEAD)" = "$SHA" ]
+bash "$A/src/deployment/render.sh" "$A/staged" "$REPO/deployment/config.yml"
+if [ -e "$OA/pre-own-auth" ] && ! { grep -q '^auth:' "$A/staged/config/qa-server.yml" &&
+    grep -qF 'publickey-credentials-create=(self)' "$A/staged/config/qa-web.yml" &&
+    grep -q 'qa-accounts-server-legacy' "$A/staged/docker-compose.yml"; }; then
+    echo "STOP: the own login is live and commit $SHA does not have it: render from its release commit or a later one; nothing was changed"
+    exit 1
+fi
+LINES=$(grep -cE '^ *image: firstdorsal/queer-augsburg-web$' "$A/staged/docker-compose.yml" || true)
+if [ "$LINES" != 1 ]; then
+    echo "STOP: the staged compose file has $LINES image lines 'firstdorsal/queer-augsburg-web', not 1; nothing was changed"
+    exit 1
+fi
+sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$WEB#" "$A/staged/docker-compose.yml"
+LIVE_WEB=$(docker compose -p results config --images qa-web)
+STAGED_WEB=$(docker compose -p results -f "$A/staged/docker-compose.yml" --project-directory . config --images qa-web)
+if [ "$LIVE_WEB" != "$WEB" ] || [ "$STAGED_WEB" != "$WEB" ]; then
+    echo "STOP: compose names qa-web '$LIVE_WEB' live and '$STAGED_WEB' staged, not '$WEB'; nothing was changed"
+    exit 1
+fi
+echo "$SHA" >"$A/sha"
+echo "AFTER THE WINDOW $SHA RENDERED, QA-WEB STAYS ON $WEB"
+EOF
+```
+
+A `STOP` before the checkout changes nothing. One after it (a commit without the own login,
+a staged compose file without one plain web line, compose naming another web) leaves the
+checkout and `staged` in `/root/qa-cutover/after-window`, nothing in `results/`: the next run
+stops on that directory and says how to remove it.
+
+The compare, as P4 (it prints every `diff`, so it does not stop at the first one), and what it
+compared, for the copy:
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+D=/mnt/alpha/manifest/server/public/queer-augsburg/deployment
+A=/root/qa-cutover/after-window
+cd "$D/results" || exit 1
+diff -ru config "$A/staged/config"
+diff -r email-templates "$A/staged/email-templates"
+diff -r data "$A/staged/data"
+diff -u <(docker compose -p results config --no-interpolate) \
+    <(docker compose -p results -f "$A/staged/docker-compose.yml" --project-directory . config --no-interpolate)
+find "$D/results/docker-compose.yml" "$D/results/config" "$A/staged/docker-compose.yml" "$A/staged/config" \
+    -type f -exec sha256sum {} + | sort -k 2 >"$A/compared.sha256" &&
+    echo "COMPARED: read every diff above"
+EOF
+```
+
+The expected differences, and nothing else: the compose file loses the service `qa-db`, its
+volume and network, and `qa-db` from `depends_on` of `qa-ofelia`; `config/ofelia.conf` loses
+the `backup-qa-db` job; `qa-web.yml`'s `style-src` is `'self'` alone if the live copy still has
+the two `sha256-…` hashes (rendered from `1f60178`; `824cc4e` dropped them from the template).
+`qa-web`'s image line is the same on both sides, and after the own login's day step 1 its
+`auth:` block, `permissions-policy` and routers are too. Anything else was edited on turing by
+hand: make the same edit in `/root/qa-cutover/after-window/staged/` and compare again.
+
+The copy, only while every file, live and staged, is still what the compare recorded, and
+never one that changes `qa-web`'s image:
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+set -euo pipefail
+D=/mnt/alpha/manifest/server/public/queer-augsburg/deployment
+A=/root/qa-cutover/after-window
+OA=/root/qa-own-auth
+cd "$D/results"
+if [ -e "$OA/web-image" ] && [ ! -e "$OA/pre-own-auth" ]; then
+    echo "STOP: the own login is between its O0 and its day step 1 ($OA/web-image, no $OA/pre-own-auth): this release waits until day step 1 has run; nothing was changed"
+    exit 1
+fi
+find "$D/results/docker-compose.yml" "$D/results/config" "$A/staged/docker-compose.yml" "$A/staged/config" \
+    -type f -exec sha256sum {} + | sort -k 2 >"$A/copy-compared.sha256"
+if ! diff "$A/compared.sha256" "$A/copy-compared.sha256"; then
+    echo "STOP: the live or the staged files are not the ones the compare compared (checksums above): compare again; nothing was changed"
+    exit 1
+fi
+LIVE_WEB=$(docker compose -p results config --images qa-web)
+STAGED_WEB=$(docker compose -p results -f "$A/staged/docker-compose.yml" --project-directory . config --images qa-web)
+if [ "$STAGED_WEB" != "$LIVE_WEB" ]; then
+    echo "STOP: the staged compose file would change qa-web's image from '$LIVE_WEB' to '$STAGED_WEB'; nothing was changed"
+    exit 1
+fi
+cp "$A/staged/docker-compose.yml" docker-compose.yml
+cp -a "$A/staged/config/." config/
+docker compose -p results config -q
+[ "$(docker compose -p results config --images qa-web)" = "$LIVE_WEB" ]
+echo "AFTER THE WINDOW FILES IN PLACE, QA-WEB ON $LIVE_WEB"
+EOF
+```
+
+Then `docker compose -p results up -d --no-deps --force-recreate qa-ofelia` **before**
+removing the container, `docker rm -f qa-db`, and only once the S3 archive of step 8 is
+confirmed, `docker volume rm qa-db` and `docker exec qa-backup rm -rf /backup/queer-augsburg`.
+`/root/qa-cutover` can go once turing's checkout is at the cutover commit or later, after
+`git -C /mnt/alpha/manifest/server/public/queer-augsburg worktree remove /root/qa-cutover/after-window/src`;
+with it goes P1's digest pin (`pre-postgres`), which only R1 used, and the tag
+`:pre-postgres` can be removed. The server stays pinned by `QA_SERVER_IMAGE_TAG` as since day
+step 3 ("Server image"), and `update-containers.sh` keeps refusing an untagged server.
+
+`deployment/tests/cutover-after-window.sh` runs the three blocks against stand-ins for docker
+and git: before O0 (plain web line), after the own login's day step 1 with each web line it
+can have (O0's digest after its "Going back", a short-sha tag), at two- and four-space
+indentation; refused between O0 and day step 1, for a commit without the own login after day
+step 1, on a file changed since the compare, and on a staged compose file that would change
+`qa-web`'s image, each with nothing copied.
+
+## The own login
+
+The server logs members in itself (`server/src/auth`): a link to the login email (10 minutes,
+one use), or a passkey. Sessions are rows of `sessions` in `qa-pg`, named by the cookie
+`__Host-qa_session`; a deploy logs nobody out. Interossea (`qa-interossea-web`,
+`qa-interossea-server`) is stopped at the rollout and removed 30 days later ("After the
+window").
+
+The rollout and every way back are the scripts in `deployment/own-auth/`, one per step; this
+section is their index and says what to read between them. Each script's header says what it
+does, every STOP it can end on, and its success line.
+
+**Where production starts from** (2026-11-16): the Postgres cutover is done. `qa-server` runs
+the cutover commit's build, `firstdorsal/queer-augsburg-server:1f601785`, named by
+`QA_SERVER_IMAGE_TAG` in `results/.env` ("Server image"); `qa-pg` holds the data, with
+migration 1 alone (and the migrator's own table `migration_hashes`, which no migration
+made); `qa-db` stays, connected to nothing, until the cutover's "After the window" (which runs
+before O0 or after day step 1, never in between, and keeps `qa-web`'s live image line, see
+there); `qa-web` runs the build of `48025df`, and O0 expects it under the plain image line the
+template renders, `firstdorsal/queer-augsburg-web` (`:latest`), and stops on any other;
+Interossea runs as before. So:
+
+-   **O0 only once the owner has decided to stay on Postgres** (the cutover's day step 6
+    checks passed). From day step 1 on, the cutover's R1 and R2 are no way back any more: R1
+    puts the compose file and config from before the cutover back whole, over the own login's,
+    and the Mongo server knows neither the login emails nor the sessions. The way back from
+    the own login is its own "Going back", to the Postgres server that runs now.
+-   **While the `mongo-source` feature still exists**: `import-login-emails`, which brings the
+    login emails over from Interossea, is one of its binaries (O1 builds it from
+    `server/Dockerfile.migrate`).
+-   **Its migration is migration 2, and no other comes until this rollout's "After the
+    window"**: "Going back" parks version 2 alone, and O1 refuses a release with any migration
+    but `0001` and `0002` (`deployment/tests/turing-blocks.sh` fails on a third file in
+    `server/migrations-sql/`). The cutover's "After the window" therefore leaves its
+    `migration_hashes` migration and the `mongo-source` feature to this rollout's "After the
+    window" (see there).
+
+The way back of both images is a reference the registry never moves, so nothing is tagged on
+turing (no `:pre-own-auth`, unlike the cutover's `:pre-postgres`, which named an untagged
+build), and every step checks the image ID it expects, not only the name. The server's way
+back is its short-sha tag (`1f601785` today), which day step 1 notes in
+`pre-own-auth/server-tag` together with the image ID `qa-server` runs (`server-image`); the
+web's is its Docker Hub digest, which O0 reads off the running container and notes with its
+image ID in `web-image` (`:latest` moves with every web build, and which `:<short sha>` the
+running web is, is recorded nowhere). O1 notes the image IDs of the release it pulls in
+`release-images`; day steps 4 and 6 start nothing when the release's tag names another build
+by then, and "Going back" checks the old tag and digest against the noted IDs before it stops
+anything. CI pushes a `:<short sha>` only from a push to `main` and never over one Docker Hub
+already has (`deployment/ci/registry-tag-free.sh`, jobs `docker-tag-*`), so these checks only
+fail when something outside CI pushed.
+
+**Login emails.** `users.email` is the login identity, `members.email` stays the contact
+address. Nobody has a login email before the rollout: `import-login-emails` sets them once from
+a dump of Interossea's `users`, by the rules below. It prints names and counts, never an id or an
+address:
+
+-   rule 1: the user has an Interossea account (same id) with a usable address: that one,
+    verified. `login differs from contact email` counts those whose member data names another
+    address; nothing to do, they log in as before.
+-   rule 2: no Interossea account, but member data with a usable address (members the board
+    entered): that one, unverified; the first link to it verifies it.
+-   rule 3 `no source`, rule 4 (two users with one address, or an address another account
+    already has) and rule 5 (`unusable email`): nothing. These users cannot log in until the
+    owner sets their address (day step 8). Nothing is guessed. A link to the contact
+    address of such a member makes no new account: the page says "Für diese Adresse gibt es ein
+    Mitgliedskonto ohne Anmeldeadresse. Bitte wende dich an den Vorstand." (`account_needs_board`),
+    and the same link works once the address is set.
+-   `kept existing (differs)`: a user who already has another login email keeps it.
+-   `users without login email … (with capabilities N, approved members M)`: who day step 8 is
+    for.
+
+`check` writes nothing; `import` writes in one transaction, reads back and ends with
+`LOGIN EMAILS VERIFIED written=<n>`, or exits 1. A second `import` writes 0. Its tests are
+`server/tests/login_emails.rs` (`--features mongo-source`). Addresses are compared as the
+server compares them: `fold_login_email()` of migration 2 (trimmed, lower case, NFC). Every
+recipe here uses it; `lower(btrim(…))` alone does not normalise, and the table's CHECK refuses
+what it leaves.
+
+**Capabilities** are set only by SQL ("Documents") or on the admin page; no login ever changes
+them. The configuration has no list of admins: a `qa-server.yml` that still has
+`auth.adminEmails` (any value) makes the server refuse to start.
+
+**Exactly one `qa-server` process serves the API.** The rate limits, the mail budget, the key
+that names a link's requester, the logouts pushed to open editors and the per-account limit of
+member-data mails live in its memory and nowhere else: a second instance (scaled, or a
+`docker run` of the server image against `qa-pg` to debug) gives every client and every account
+a second allowance and a second mail budget, does not see the other's per-client link limits,
+and leaves editors open after a logout the other answered, until their next session check. One-off containers run only
+`change-login-email` (server image) and `import-login-emails` (`qa-migrate`), never the server.
+
+**Rate limits** count the client behind traefik, read from `X-Forwarded-For` only when the
+peer is in `auth.trustedProxies`, rendered from `reverseProxy.trustedProxies` of turing's own
+`config.yml`: `["192.168.160.27/32"]`, traefik's pinned address on `rp`. The tracked
+`config.yml` has no such key on purpose: a config without it does not render, so a production
+copy that lost its line fails instead of trusting every Docker bridge (`update-deployment.sh`
+keeps turing's edits of that file and stops when they do not merge). The server refuses a
+prefix broader than /24 (IPv4) or /64 (IPv6) unless `auth.allowBroadTrustedProxies` is true,
+which the template renders only for `routing: local` (the local stack's proxy has an address
+from Docker's pools, `deployment/local-config.sh`). A wrong list counts every request as
+traefik's: the whole site would share one allowance. Beyond the clients, the whole server
+has a budget of 30 link mails a minute and 200 an hour and starts at most 3000 passkey logins
+a minute. Every link takes from the mail budget while it lasts; past it a link to an address
+**without an account** still gets its 202 but no mail, and the log says `auth: mail budget
+used up` (at most once a minute): somebody floods the login with made-up addresses, look at
+the traefik access log. A link whose mail it held back is kept like a mailed one (it expires
+unused), so the next request for the address meets the same cooldown either way and its
+timing does not tell whether the address has an account. A link to an account's login address
+takes from the budget like any other, so the budget ends up the same whoever was asked for
+(anyone can watch it through a mailbox of their own), but it is never held back by it (a
+stranger must not be able to lock every member out with it); the account notices do not touch
+the budget. Both are bounded per account:
+links by the per-address caps (one link a minute and five an hour per address and client, an
+IPv6 /48 counting as one client, twenty an hour per address), notices by one mail per account
+and recipient every 10 minutes (changes in between go out together in the next, from the
+server's minute timer). Anyone can make accounts, so their number bounds nothing; what is left
+is the per-client limits, e.g. up to 600 link mails an hour from one IPv4 client into mailboxes
+it made accounts for. A budget of their own for account mails would stop that, but a stranger who
+knows members' addresses could use it up and lock them out; the owner keeps this trade-off.
+Saving member data ("Meine Daten") sends a confirmation to the account's **login email**, never
+to the contact address in the form, at most `auth.limits.memberMailsPerHour` (default 6) an
+hour per account and per client; past that the data is saved without a mail, so a member who
+saved often within the hour gets no further confirmation.
+
+**Mail connections.** `mail.concurrentSends` (default 4) applies twice: the login's mails
+(links, account notices) and all other mails (member data, the rest of the API) each have that
+many SMTPS connections of their own to mailcow, so up to 8 at once by default; a flood of
+member-data saves never keeps a link mail waiting.
+
+**Backups off-host.** The privacy notice's deletion times are those of the live database. Every
+copy outlives them. There are four kinds of copy, each with a bound of its own (the last two as
+the operator's NixOS configuration has them on 2026-11-17: `modules/backup-array.nix`,
+`docs/backup-array.md`):
+
+-   **The volume `qa-backup`** on turing: the weekly `backup-qa-pg` dump
+    (`queer-augsburg.pgdump`) and Interossea's weekly dump, each rewritten every week, and the
+    rollout's own dumps (`/backup/own-auth` from O3 on, the dumps of day step 2), which stay
+    until "After the window"; `abandon` removes `/backup/own-auth` earlier.
+-   **The S3 archives**: `backup_script.py` uploads the whole volume as one encrypted archive
+    per run (`[<time>]_QA-Backup.7z`, storage class `GLACIER_IR`) to the S3 bucket
+    `AWS_S3_BUCKET_NAME`, where nothing deletes it but the bucket's lifecycle rule below.
+-   **The operator's backup array**: encrypted drives at the operator's. A run by hand pulls
+    turing's `/etc`, `/root`, `/mnt/alpha` and `/mnt/beta` onto them and keeps 12 read-only
+    snapshots, **by count, not by age**: about six months when a run happens every two weeks,
+    longer whenever runs are skipped. `/mnt/alpha` is Docker's data root, so every snapshot
+    holds the volumes `qa-pg` (the files of the live database as they were that day),
+    `qa-backup` and `qa-interossea-db`; `/root` holds `/root/qa-own-auth`.
+-   **turing's mirror `/mnt/gamma`** (an encrypted disk in turing): a copy of `/mnt/alpha` and
+    `/root`, written by turing's own `/root/backup.sh`, by hand, without a timer. It is as old
+    as its last run; whether a run removes from the mirror what turing no longer has is in that
+    script, not in this repository.
+
+So a row the server deleted, an account deleted on request and a dump the cleanup removed are
+still in every archive uploaded before, in up to 12 snapshots of the array, and in the mirror
+at least until its next run.
+
+**The retention period is the owner's decision and is not set yet** (owner, 2026-11-28: the
+backups are settled after the rollout, as a topic of their own). Until it is set, the archives
+are kept for good, and the privacy notice promises no deletion of backups: it says that the
+copies keep deleted data and have no fixed period ("eine feste Löschfrist gibt es für sie
+derzeit nicht", held by `web/src/pages/Impressum.test.ts`). Once there is a period,
+`<RETENTION_MONTHS>` months, the notice names it for every copy, and only the archives have a
+rule that enforces it: the array's bound is a number of runs, and nothing in this repository
+bounds the mirror. So the period is at least the longest time any of the four keeps a copy, or
+the array's and the mirror's retention are changed to fit first. The rule for the archives,
+with an account that may change the bucket's lifecycle (not qa-backup's), from your own
+machine. S3 counts days from
+the upload and rounds the expiry up to the next midnight UTC, so `<RETENTION_DAYS>` is
+30 × <RETENTION_MONTHS> − 3, which ends within <RETENTION_MONTHS> calendar months whichever
+month the upload falls in; the removal itself runs asynchronously after that. The rule covers
+every key that starts with `[`, which is how the archives are named, and nothing else in the
+bucket:
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration '{"Rules": [{"ID": "qa-backup-archives", "Status": "Enabled", "Filter": {"Prefix": "["}, "Expiration": {"Days": <RETENTION_DAYS>}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}}]}'
+aws s3api get-bucket-lifecycle-configuration --bucket <bucket>
+```
+
+`GLACIER_IR` bills at least 90 days per object, so a period under three months saves nothing.
+`NoncurrentVersionExpiration` matters only if the bucket keeps versions: there an expiry only
+hides the archive behind a delete marker, and the old version goes a day later. The archives
+uploaded before the rule are covered too (S3 applies it by age). Once the rule is in place and
+the array and the mirror keep nothing longer, the privacy notice can name the period ("alle
+Sicherungskopien werden spätestens nach <RETENTION_MONTHS> Monaten gelöscht");
+`deployment/tests/turing-blocks.sh` checks the command's JSON.
+
+**Local development**: `server/dev/config.example.yml` runs a server with `dev.enabled`, which
+adds `POST /api/auth/dev_login/` (a session for any address, no mail) and prints the login
+mails with their links (`dev.logMail`). The template never renders `dev.enabled`.
+`deployment/tests/templates.sh` checks the templates of this section (its rendered part with
+mows-cli: `MPM=mows bash deployment/tests/templates.sh --render`).
+
+### How the steps run
+
+Every step runs from a checkout of the release commit (before the merge: of the branch) on
+your own machine:
+
+```sh
+bash deployment/own-auth/on-turing.sh <step> [argument…]
+```
+
+`on-turing.sh` sends `ssh root@turing 'bash -s'` the arguments (quoted for bash, so fish never
+reads them), `deployment/own-auth/lib.sh` and the step on standard input; root's login shell is
+fish, and nothing is copied to turing. With `--print` before the step it writes that stream to
+stdout instead (the tests feed it to `bash -s` against stand-ins). A step run as a file of its
+own refuses. Each step stops at its first failing command and **ends with its success line in
+capitals** (`WEB PINNED …`, `OLD SERVER LISTENING`, …): output that does not end with it did
+not finish, whatever the exit code says. A `STOP: …` line says why it stopped and whether
+anything changed. On turing everything happens in `/root/qa-own-auth` (mode 700, `$W` in the
+scripts): the checkout of the release commit (`src`, its short sha in `sha`), the files
+rendered from it (`staged`), the image IDs (`web-image`, `release-images`), the state to go back
+to (`pre-own-auth`), the dumps of day step 2 (`dumps`, `dumps-uploaded`) and the reports.
+
+### Before the day
+
+**The order is fixed: O0, then the merge, then O1 to O4.** Day step 4 runs the CI image of the
+release commit, which CI builds only from a push to `main`, so the release is merged before the
+day. From the merge on, `firstdorsal/queer-augsburg-web:latest` is the bundle of the own login,
+which fails every login against a server without `/api/auth/*`; the server is safe behind
+`QA_SERVER_IMAGE_TAG`, the web is not. So O0 pins the running web first, and from the merge
+until day step 6 `qa-web` is not pulled or recreated by hand.
+
+-   **O0.** `bash deployment/own-auth/on-turing.sh o0-pin-web` → `WEB PINNED <digest>`. Pins
+    `qa-web` to the build running now by its Docker Hub digest: pullable, so
+    `update-containers.sh` keeps working, and fixed, so a pull and `up` keep the old bundle.
+    Only the web's image line of the live compose file changes; nothing is recreated. Stops on
+    a second run, on a pin without its record (an earlier O0 that stopped halfway: the STOP
+    names the copy to restore), and when the compose file has not exactly one plain web line.
+-   **The merge.** Before it, on your own machine with mows-cli (it cannot run in CI):
+    `MPM=mows bash deployment/tests/templates.sh --render`, `MPM=mows bash
+    deployment/tests/own-auth-drill.sh` and `MPM=mows bash deployment/tests/cutover-after-window.sh`
+    pass (the templates rendered as production renders them, and the steps on that compose
+    file); CI runs the rest of every test. Also before it:
+    -   The privacy notice has none of the owner's placeholders left: `grep -F -e
+        '<MAIL_OPERATOR>' -e '<RETENTION_MONTHS>' web/src/pages/Impressum.tsx` prints nothing
+        (O1 stops on a release that still has one). It names the mail server's operator and
+        promises no period for the backups ("Backups off-host": the period is open with the
+        owner, and a notice that names one waits for the lifecycle rule, the array and the
+        mirror to keep to it).
+    -   The rehearsal on the dev domain has passed, on a build of the tree that is merged (not
+        of an earlier state of the branch): real mail, passkeys on a phone and on a security key
+        in Safari, Firefox and Chrome, an installed PWA across the change of image, "Going back" against the
+        migrated database, and the import on an anonymized dump. The owner notes the result
+        with the commit it ran on; until then this stays open, whatever ran before (a desktop
+        browser with a virtual authenticator proves none of the devices).
+
+    Then merge the release commit to `main` and wait until its image jobs are green. The release
+    commit (`<short sha>` below) is a commit on `main` whose `docker-build-server` **and**
+    `docker-build-web` jobs both ran green: CI pushes `:<short sha>` only for an image whose
+    files the push changed, so a later README or plan commit on `main`, or a merge whose server
+    and web changes came in separate pushes, has no tag for one of them. O1 pulls both and
+    stops on a missing one, days before the downtime instead of in it.
+-   **O1.** First, in turing's own `deployment/config.yml`, under `reverseProxy:`, the line
+    `    trustedProxies: ["192.168.160.27/32"]`. Then
+    `bash deployment/own-auth/on-turing.sh o1-checkout <short sha>` → `RELEASE <sha> PULLED,
+    CHECKED OUT, RENDERED AND BUILT`: both release images pulled and their IDs noted (the day
+    downloads nothing), a checkout of the release commit (its first 8 characters, as CI tags
+    the images), its files rendered with production's `config.yml`, and the image with the
+    import tool (`qa-migrate:<sha>`). Stops, with nothing checked out, before O0, without the
+    trusted proxy line, on a release whose `web/src/pages/Impressum.tsx` still has
+    `<MAIL_OPERATOR>` or `<RETENTION_MONTHS>`, on a release image CI never pushed, on any migration but `0001` and
+    `0002`, and on a `0002_own_auth.sql` that is not byte for byte the one whose row "Going
+    back" parked (its checksum is in that row). When the render or the build of the import image
+    fails after the checkout, it removes the checkout and `staged` again: O1 once more after
+    the cause is fixed. Only an O1 cut off before it could clean up leaves them; the next O1
+    then names the two commands that remove them.
+-   **O2.** `bash deployment/own-auth/on-turing.sh o2-compare` → `COMPARED: read every diff
+    above (<n> of 4 differ)`. Prints every diff of the rendered files against production and
+    notes a checksum of the six files day step 1 replaces and copies; day step 1 refuses to run
+    when one of them changed since (then O2 again). The expected differences, and nothing else:
+    `qa-server.yml` gains a comment above `dev:` (the keys of the Interossea login) and the
+    `auth:` block (`trustedProxies` with traefik's address, `allowBroadTrustedProxies: false`,
+    `interosseaLegacyRoutes: true`, and their comments), and `allowedOrigins` loses
+    `http://localhost:5173`; `qa-web.yml`'s `permissions-policy` has
+    `publickey-credentials-create=(self), publickey-credentials-get=(self)` instead of
+    `publickey-credentials-get=()`, and `style-src` is `'self'` alone if the live copy still has
+    the two `sha256-…` hashes (the cutover rendered it from `1f60178`; `824cc4e` dropped them
+    from the template, and the bundle of `48025df`, the web that runs, needs neither, so the old
+    web of "Going back" runs with the new copy too); the compose file gains the routers
+    `qa-accounts-redirect` (on `qa-web`, with its middleware) and `qa-accounts-server-legacy`
+    (on `qa-server`), both `priority: 1`, and names `qa-web` without O0's digest.
+    `email-templates/` and `data/`: none. Anything else was edited on turing by hand:
+    understand it before going on. (`templates.sh --render` holds this list against the two
+    trees rendered: "Tests".)
+-   **O3.** `bash deployment/own-auth/on-turing.sh o3-dry-run` → `DRY RUN DONE: read <W>/check.txt`.
+    A dry run of the import on production, days before: Interossea dumped into the backup
+    volume, `import-login-emails check` against the live database with the number of
+    Interossea users counted on the live Interossea database, never in the dump, so a wrong or
+    empty dump cannot pass. `check` works before migration 2 (the server from before the
+    rollout has no `users.email`, so nobody counts as having one). The owner reads the counts
+    and prepares day step 8 for the users who matter.
+-   **O4.** Only once the rehearsal on the dev domain has passed on the release's tree (a
+    precondition of the merge above): tell the members that everybody logs in once more, by a
+    link to the address they always used, and that editors close open documents at the
+    announced time.
+
+### The day
+
+1.  `bash deployment/own-auth/on-turing.sh day1-way-back-and-files` → `WAY BACK KEPT, NEW
+    FILES IN PLACE`. Notes the server's tag and the image ID `qa-server` runs, keeps the three
+    files the release changes in `pre-own-auth/` and copies the staged ones over them. Stops,
+    with nothing changed, on an earlier run's `pre-own-auth`, a `QA_SERVER_IMAGE_TAG` that is
+    no short sha, a `qa-server` that does not run the build its tag names, and a file changed
+    since O2.
+2.  `bash deployment/own-auth/on-turing.sh day2-dump` → `API DOWN, DUMP <name> CHECKED`. The
+    API goes down (nothing writes now), the database is dumped and the dump restored and
+    compared by `pg-restore-check.sh`. The dump is the state from before migration 2 and the
+    import, the one way to undo what they did to `users` if that shows only days later: so it
+    has a name of its own, `pre-own-auth-<UTC date>-<time>-<nanoseconds>.pgdump`, which the
+    weekly `backup-qa-pg` job (it rewrites `queer-augsburg.pgdump`) never touches, is never
+    written over (a taken name stops the step), is listed in `$W/dumps` once its check passed,
+    and goes to S3 in day step 9. Every attempt takes one ("Forward again" starts here too),
+    since members wrote in between. Stops with the API left running when day step 1 kept no
+    way back (`pre-own-auth`), and when `QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted:
+    the new server runs then, and a new attempt starts with "Going back".
+3.  `bash deployment/own-auth/on-turing.sh day3-import` → `LOGIN EMAILS IMPORTED`. The login
+    emails, from a fresh dump of Interossea (it still runs, but nobody can reach the app),
+    imported twice: the second run must write nothing. The import applies migration 2 first
+    (the new tables and columns); the server of step 4 finds it applied. Without day step 1's
+    way back, or on another tag than the one it noted, it stops with nothing changed (the
+    import belongs between day steps 2 and 4). Anything else but its success line → "Going
+    back". When it stops before the import wrote (a count that does not match, an unreadable
+    dump, a failed `mongodump`), migration 2 was never applied: "Going back" steps 1 and 2
+    still apply as written (day step 2 stopped the API, and step 1 finds nothing to park and
+    starts the old server), step 3 does not (no new server ran).
+4.  `bash deployment/own-auth/on-turing.sh day4-server` → `NEW SERVER LISTENING <image ID>`.
+    The new server, the build O1 pulled: `QA_SERVER_IMAGE_TAG` set to the release's short sha
+    (not without day step 1's way back: a STOP with nothing changed), pulled, and started only
+    while the tag still names the image ID O1 noted. Then the checks
+    of "After a server update", made by the step: `qa-server` runs that image and logs
+    `Listening on` within 60 s; its start line about the trusted proxies is exactly
+    `auth: trusted proxies: 192.168.160.27/32 (X-Forwarded-For is read from these peers only)`,
+    it logs exactly `auth: Interossea legacy routes ON (auth.interosseaLegacyRoutes), until the
+    cleanup release` (without the routes, a cached bundle from before the own login gets a 404
+    and renews without pause, forever, from every open tab) and nothing mentions a dev login; `_sqlx_migrations` lists version 2 with `success = t`;
+    `pg-owner-check.sql` passes. A STOP after the start leaves the new server running: "Going
+    back" (another trusted proxy: fix the line in turing's `config.yml` first).
+5.  `bash deployment/own-auth/on-turing.sh day5-stop-interossea` → `INTEROSSEA STOPPED`.
+    Interossea stops; its database keeps running (no writer is left, its weekly dump job stays
+    green, and it is the state to go back to). Both have `restart: always`, with which Docker
+    starts a stopped container again when the daemon starts (every reboot of turing), so their
+    restart policy goes too. **Until "After the window", `up` only with service names.** A
+    plain `docker compose -p results up -d` creates and starts every service of the file,
+    Interossea with its `restart: always` included: its routers then outrank the priority-1
+    ones, and `accounts.queer-augsburg.de` shows the old login and sends its mails again.
+6.  `bash deployment/own-auth/on-turing.sh day6-web` → `NEW WEB RUNNING <image>`. The new web:
+    the build of the release commit itself, by its tag (`:<short sha>`, which CI pushes with
+    `:latest`), not `:latest`, which may already be a later web commit merged since O1. It
+    pulls the tag first and goes on only while it still names the image ID O1 noted; then it
+    replaces whichever web line the compose file has (the staged one's plain name, or O0's
+    digest after "Forward again"), recreates `qa-web` (the header is cached with the document)
+    and asks the site for up to 30 s for the passkey `permissions-policy` (traefik routes the
+    new container only about 2 s after `up`). Every STOP ends with `"Going back"`: the new
+    server runs, and the old web cannot log anyone in. On a tag that cannot be pulled or was
+    pushed again the compose file and `qa-web` are unchanged; after a later STOP `qa-web` may
+    run the new web already, and "Going back" step 2 pins O0's digest again. `qa-web` stays on that tag until the release of "After the window" renders the
+    compose file anew (the cutover's "After the window" carries the live line over); until then
+    a web update goes out by "Web updates until After the window" below, never by a pull.
+7.  Smoke test, by the owner at a browser; everything must pass, else "Going back":
+    -   `https://api.queer-augsburg.de/api/meetings_overview/` and `/api/ical_feed/` → 200.
+    -   `curl -s -X POST https://api.queer-augsburg.de/api/auth/magic_link_request/ -H 'content-type: application/json' -d '{"email":"x@example.org"}'`
+        (no `Origin`) → 403 `origin_rejected`.
+    -   Log in by mail as a capability holder: the mail comes from `no-reply@queer-augsburg.de`,
+        the page asks "Als … anmelden", `/ich` shows the old member data, "Admin" is in the
+        navigation.
+    -   Add a passkey on a phone, then one on a desktop. The first gives a mail "Neuer Passkey
+        für dein Konto …" at once; an account gets at most one notice mail every 10 minutes,
+        so further changes within them come together up to about 11 minutes later (the
+        server's minute timer), one change as "Neuer Passkey …" or "Passkey … entfernt",
+        several as "Passkeys deines Kontos bei Queer Augsburg geändert" naming each. A second
+        mail that comes only then is no failure. Log out; log in with an empty field (the
+        browser offers the passkey) and with the address (also with a security key); in
+        Safari, Firefox and Chrome.
+    -   Open a document in one browser, "Überall abmelden" in another: the editor says
+        "Bitte melde dich neu an" within a second.
+    -   A browser still on the old bundle shows "logged out", and its "Login" lands on
+        `/login`. Its service worker answers that navigation itself until the new one has
+        installed its precache (about 2.2 MB): an empty page under the header there is the old
+        bundle, and a reload shows the login page. Members who report a blank login page on the
+        rollout day get the same answer: reload once.
+        `curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://accounts.queer-augsburg.de/x`
+        prints `302 https://queer-augsburg.de/login` (a GET: traefik answers the HEAD of
+        `curl -I` with 307).
+    -   Rate limit by the real client, from one machine, to your own address (the cooldown keeps
+        it to one mail):
+        `for i in $(seq 11); do curl -s -o /dev/null -w '%{http_code}\n' -X POST https://api.queer-augsburg.de/api/auth/magic_link_request/ -H 'Origin: https://queer-augsburg.de' -H 'content-type: application/json' -d '{"email":"<owner address>"}'; done`
+        prints ten `202` and one `429`. Right after, the same request once from another network
+        (a laptop on a phone's hotspot): `202`. A `429` there too means `trustedProxies` is
+        wrong and every request counts as traefik's.
+8.  Users who matter (capabilities, approved members) and have no login email:
+    `bash deployment/own-auth/on-turing.sh login-support without-login-email` lists them (id,
+    name, contact address, capabilities; to your terminal only). The owner sets each address
+    after checking with the person, by "Login support" → `change-login-email <user id>
+    <address>`. "another account has this login email" means the person logged in with that
+    address since and got a new, empty account (a member whose contact address it is gets
+    `account_needs_board` instead, so this happens only for an address no member record has).
+    Joining two accounts is the board's decision, done by hand (member row, capabilities), never
+    by a tool.
+9.  `bash deployment/own-auth/on-turing.sh day9-upload` → `DUMPS UPLOADED: <names>`. After
+    the downtime: the dumps of day step 2 to S3 now, not with the next weekly upload. Uploads
+    the whole backup volume as the weekly job does (`send_backup` of
+    `backup/src/backup_script.py`) and leaves its schedule alone. Every dump `$W/dumps` lists
+    must be in the volume first, and only an upload that exited 0 records them in
+    `$W/dumps-uploaded`. Exit 0 is an upload; check in the bucket that the archive holds the
+    newest `pre-own-auth-….pgdump`.
+
+### Web updates until After the window
+
+From day step 6 until the release of "After the window", `qa-web` runs the tag day step 6 set
+(and from O0 to day step 6 O0's digest): `update-containers.sh`, or `pull qa-web` and `up -d
+qa-web`, fetch that same image again and deploy nothing, without a word. A web fix goes out by
+its own commit's short sha (its `docker-build-web` job green), the same way as day step 6:
+`bash deployment/own-auth/on-turing.sh web-update <short sha>` → `NEW WEB RUNNING <image>
+(BEFORE: <image>)`. It pulls the image before it touches the compose file, so a sha CI pushed
+no web tag for stops with nothing changed, and it checks that `qa-web` runs the image it pulled.
+The tag in `BEFORE:` is the way back: the same step with that sha. It refuses while `qa-web` is
+not on a short-sha tag: between the merge of the release and day step 6, and after "Going back"
+step 2, there is no web update, since every web build of `main` has the new login.
+
+### Going back
+
+Inside the 30 days. No step touches `users` rows; the tables and columns of migration 2 stay,
+and the old server does not read them. The old server refuses a database with a migration it
+does not know (sqlx `VersionMissing`), so migration 2's row of `_sqlx_migrations` is parked
+first.
+
+Nor does the old server ever delete anything of the own login: only the new server's
+housekeeping does, and it is stopped. So step 1 deletes, while no server runs, what the privacy
+notice promises to delete within days, and what the way back has no use for: every session
+(each would be live again with the new server, also one whose member logged out or reacted to
+a lost device during the way back, since the old login knows nothing of them; everyone logs in
+again after the next rollout anyway), every link (they expire after 10 minutes; the cooldown and
+caps they count do not matter after the way back), every ceremony, the account notices that
+were mailed (kept only to count the 10 minutes to the next mail) and those not mailed whose
+change is older than a day (the privacy notice keeps an unsent notice a day; the new server
+would mail it however old). It prints the counts. What stays: passkeys, the `users` columns,
+`auth_keys` and the account notices of the last day not mailed yet, which go out at the new
+server's next minute if it comes back within the day, and are deleted by "Forward again"
+otherwise. If the own login is abandoned, they go with its tables.
+
+1.  `bash deployment/own-auth/on-turing.sh back1-old-server` → `OLD SERVER LISTENING`. The old
+    build must be at hand first: the tag day step 1 noted must name the image ID it noted
+    (pulled if absent; otherwise nothing is changed and the STOP says how to tag it again).
+    Then `qa-server` stops; migration 2's row is parked in `$W/sqlx-0002.row` (through a new
+    file, checked first, so a second run never overwrites the one copy "Forward again" needs);
+    the deletion above; Interossea starts again with its restart policy, and only when it
+    answers does the old server start (it reads Interossea's public key at its start and exits
+    without it); it must run the noted image ID and log `Listening on`.
+2.  `bash deployment/own-auth/on-turing.sh back2-old-web` → `OLD WEB RUNNING <digest>`. The old
+    web, pinned again to O0's digest until day step 6 of the next attempt, so that neither a
+    pull nor an `up` brings the new bundle back; `qa-web` must run the image ID O0 noted. The
+    other new files stay: the old server ignores `auth:`, the old web is not affected by the
+    permissions.
+3.  Tell the members: passkeys made in between work again after the next rollout, and everyone
+    logs in again then (step 1 deleted every session of the own login).
+
+**Forward again**, with the same release commit (with a fixed one, "Forward with a new
+release commit" below comes first): `bash deployment/own-auth/on-turing.sh forward-again` →
+`FORWARD READY: day step 2 next`. The server stops and exactly the parked row goes back if
+there is one (its checksum is that of the unchanged `0002_own_auth.sql`, which must never
+change after its first production run; without one, the import of day step 3 applies
+migration 2 itself), and account notices not mailed whose change is older than a day go. No
+session of the own login is left to end: "Going back" step 1 deleted them all, and the old
+server makes none. Then day step 2 again (a new checked dump: members wrote in between), day
+step 3 (only users without an address get one, the others count as `unchanged`), day steps 4
+to 7 and day step 9. The web keeps O0's digest until day step 6 replaces it with the release's
+tag. It refuses, with nothing changed and `qa-server` left running, once the own login was
+abandoned, before day step 1 (no way back kept) and while `QA_SERVER_IMAGE_TAG` is not the tag
+day step 1 noted (the new server runs: there is nothing to go forward to again before "Going
+back").
+
+**Forward with a new release commit**: the usual reason for going back is a bug, and the next
+attempt is then another commit. O1 refuses while a release is checked out, day step 1 while
+`pre-own-auth` exists, and O2's checksums are those of the old release's files. So, after
+"Going back" steps 1 and 2:
+
+1.  `bash deployment/own-auth/on-turing.sh new-release-set-aside` → `RELEASE <old sha> SET
+    ASIDE: O1 AND O2 FOR THE NEW COMMIT NEXT`. The old release goes aside into
+    `$W/release-<old sha>` (its rendered files, sha, image IDs, O2's checksums and the reports);
+    its checkout and import image are removed. `pre-own-auth` stays: it is the state from
+    before the own login, the way back of every attempt. Refuses before day step 1 (no
+    `pre-own-auth`) and while `qa-server` does not run the tag from before the own login.
+2.  O1 with the new commit's short sha. It stops when the commit changes `0002_own_auth.sql`
+    while a row is parked.
+3.  O2 again, and O3 for a new dry run if the import tool changed. The live files are now the
+    old release's, so O2 shows only what the new commit changes.
+4.  `bash deployment/own-auth/on-turing.sh new-release-files` → `NEW RELEASE FILES IN PLACE,
+    WEB ON O0'S DIGEST (<image ID>)`. The new release's files in place of the old one's, the
+    web kept on O0's digest; refuses a file changed since O2.
+5.  "Forward again" above, then day steps 2 to 7 and day step 9, as for the first attempt.
+
+### Abandoning the own login
+
+When the own login is not to come back, after "Going back" steps 1 and 2 (Interossea is the
+login again, `qa-server` runs the tag from before):
+`bash deployment/own-auth/on-turing.sh abandon --drop` → `OWN LOGIN DROPPED`. Drops, in one
+transaction and without `CASCADE`, everything migration 2 made: its tables (sessions, links,
+passkeys, account notices, ceremonies, the server's keys), its types, functions and index, and
+its columns of `users` (login email, verification, creation, last login, passkey handle);
+anything else that depends on them fails the whole transaction. It counts what it drops and
+notes `$W/abandoned` (after which "Forward again" and the cleanup of "After the window"
+refuse). Then it removes `/backup/own-auth` from the backup volume and says so: the dump of
+Interossea that O3 and day step 3 wrote for the rollout holds every Interossea login email,
+nothing refreshes it, and the cleanup, the one other step that removes it, refuses from here
+on; Interossea's weekly dump in `/backup/interossea` goes on. Last it names every dump that
+still holds the own login's tables: each dump of day step 2 and the weekly
+`queer-augsburg.pgdump` whose table of contents has them. Those in the volume go by hand
+(`docker run --rm -v qa-backup:/backup postgres:18.6-alpine rm /backup/<name>.pgdump`); the
+S3 archives uploaded since day step 2 (with `/backup/own-auth`: since O3) go only with the
+bucket's lifecycle rule, and what the operator's backup array and turing's mirror copied in
+that time with their own retention ("Backups off-host"). It refuses without `--drop`, while
+`qa-server` runs another tag than the one from before, and while migration 2's row is in
+`_sqlx_migrations`. Then the release that removes the own login's code and migration goes
+through as a release of its own; until it is deployed, no server image from the own login on
+may start (it would apply migration 2 again).
+
+What stays on turing after it, in `/root/qa-own-auth`: `abandoned` (the two refusals above
+read it) and `pre-own-auth/` (the tag, the image ID and the three files from before), the
+reports (`check.txt`, `import.txt`, `import-again.txt`: counts, no address), the parked row
+`sqlx-0002.row`, O0's records `web-image` and `docker-compose.before-web-pin.yml`, the lists
+`dumps` and `dumps-uploaded`, the release's records (`sha`, `release-images`,
+`o2-compared.sha256`), the rendered files (`staged`, any `release-<sha>/`) and the release's
+worktree `src`; outside it the import image `qa-migrate:<short sha>`. No step removes them (the
+cleanup refuses). Once the release that removes the own login is deployed they go by hand:
+`git -C /mnt/alpha/manifest/server/public/queer-augsburg worktree remove /root/qa-own-auth/src`,
+`docker image rm qa-migrate:<short sha>` (the sha is in `/root/qa-own-auth/sha`), then
+`rm -rf /root/qa-own-auth`.
+
+### Login support
+
+From day step 4 on, for the owner, on turing's database; every value goes to psql as a
+variable or to the tool as an argument, never into SQL text, and only `without-login-email`
+prints addresses (contact addresses, to your terminal):
+
+-   `bash deployment/own-auth/on-turing.sh login-support account <address>`: the account of a
+    login address, or the member whose contact address it is (`account_needs_board`): user id,
+    verified or not, created, last login, live sessions, passkeys (id, name, created, last
+    used), the links of the last day (created, used, expired, open) and the account notices not
+    mailed yet.
+-   `bash deployment/own-auth/on-turing.sh login-support without-login-email`: users who matter
+    (capabilities, approved members) without a login email (day step 8).
+-   `bash deployment/own-auth/on-turing.sh login-support revoke-sessions <user id>`: ends every
+    live session of the account; the next request is logged out, an open editor closes at the
+    server's next permission check.
+-   `bash deployment/own-auth/on-turing.sh login-support delete-passkey <user id> <passkey id>`:
+    deletes one passkey (a lost device) as the server does when the member deletes it: it locks
+    the passkey first, so a login with it that runs at that moment finishes before, and then
+    ends the sessions its logins made, that one's included, and queues the "Passkey … entfernt"
+    mail.
+-   `bash deployment/own-auth/on-turing.sh login-support delete-account <user id>`: the deletion
+    the privacy notice promises on request for an account without membership. In one
+    transaction: the `users` row with its sessions, passkeys, ceremonies and account notices,
+    and the links to its login email; it prints how many of each, no address. It takes its
+    locks in the order a login takes them (the passkeys, the links, then the account), so a
+    login of the account that runs at that moment finishes first and its session goes too. It
+    refuses, with nothing changed, an account with capabilities (remove them on the admin page
+    or by SQL first) and every account that has a member record, whatever its status: the record
+    would go with the account (the cascade). The STOP names the status. A running membership
+    or an application (`Approved`, `Pending`, none) ends by the board's decision first. An
+    ended one (`Left`, `Rejected`, `Expelled`) is refused as well: the privacy notice keeps
+    member data for the time of the membership and longer where the law requires it, and
+    `original_users` keeps the first submission besides. **Open with the owner: what happens
+    to the member record of an ended membership when the account is to be deleted.** Until
+    that is decided no step deletes such an account, and the request goes to the board. The
+    user id comes from `login-support account <address>`.
+-   `bash deployment/own-auth/on-turing.sh login-support change-login-email <user id> <address>
+    [--revoke-sessions] [--remove-passkeys]`: gives the account another login email, or its
+    first one. Runs `change-login-email` of the server image `qa-server` runs (it ships in
+    `server/Dockerfile`, so it always matches the schema) as a one-off container:
+    `docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email
+    firstdorsal/queer-augsburg-server:<tag> --user <user id> --email <address> […]`, with
+    `qa_app`'s database URL in the environment, never on the command line. The new address is
+    unverified until the first link to it, links not yet used to the old address expire, and
+    the old address gets a mail that the login email changed (from the server's next minute).
+    `--revoke-sessions` ends every session; `--remove-passkeys` deletes every passkey and the
+    sessions their logins made: both for an address someone else may control. It prints
+    `LOGIN EMAIL CHANGED sessions_revoked=<n> passkeys_removed=<n> old_address_told=<yes|no …>`
+    or `LOGIN EMAIL UNCHANGED …`; an address another account has, one that cannot receive our
+    mail and an unknown user stop the step with nothing changed.
+
+**"The link does not arrive"**, in this order: `login-support account <address>` shows whether
+there is an account (none: the member logs in with another address than the one asked for, or
+the member's contact address has no login email yet, `account_needs_board`) and whether links
+were made in the last day (none: the request did not reach the server, or a limit answered
+`429 rate_limited`, which the login page shows as "Zu viele Versuche …"). A link made but no
+mail: `docker logs qa-server` names `auth: login mail failed (<kind>)` (the kind of failure,
+never the address) or `auth: mail budget used up`; then mailcow's log on turing for mail from
+`no-reply@queer-augsburg.de`; then the member's spam folder. A link is used once and lasts 10
+minutes: a used or expired one is `used …` or `expired unused` in the list, and the member asks
+for a new one.
+
+### After the window
+
+One release, after 30 days. **First the mail settings move**: `qa-server.yml`'s own `mail:`
+block reads `interossea.server.mail.*` of `config.yml`, and `qa-server`'s `MAIL_PASSWORD` is the
+secret `INTEROSSEA_MAIL_PASSWORD` (which `qa-mattermost` reads too). They become a key of their
+own (e.g. `qa.server.mail`) and a secret of their own (e.g. `QA_MAIL_PASSWORD`, in turing's
+`config.yml` and `.env` before the release is rendered there); deleting the `interossea:` block
+before that breaks rendering, or drops the SMTP settings of the only login left.
+`deployment/tests/templates.sh` checks where the block reads them today.
+
+Then the release removes: the legacy routes (`get_assertion_validity_seconds`,
+`get_session_cookie`, `create_own_user`), the CORS header `interosseauserassertion` and the key
+`auth.interosseaLegacyRoutes` of `qa-server.yml` that turns them on; the
+priority-1 routers; the services `qa-interossea-web`, `qa-interossea-server` and
+`qa-interossea-db` with the network `qa-interossea-server`, `INTEROSSEA_INTERNAL_URL`, the
+`backup-interossea-db` job and its `depends_on`; the secret
+`MONGODB_ROOT_PASSWORD_INTEROSSEA`; `interossea-db-uri` in `admin.yml`; the `interossea:`
+blocks of `config.yml` and `qa-server.yml` and the old `dev` keys; the Interossea keys of
+`qa-web-ui.yml` and `web/public/config.json`; the Interossea host in `CSP_CONNECT_SRC`;
+`templates/email-templates/login`, the Interossea lines of `render.sh` and
+`templates/config/interossea-*`. And what the cutover's "After the window" left to this
+release (see there): the `migration_hashes` table, by a migration after `0002` (the own login's
+"Going back" is over by then), and the `mongo-source` feature with `import-login-emails`,
+`server/Dockerfile.migrate` and the feature's CI steps.
+`change-login-email` stays: it is in the server image.
+
+Compose never removes a named volume, nor a container whose service left the file (without
+`--remove-orphans`), so once that release runs, what the rollout left on turing goes by a step
+of its own: `bash deployment/own-auth/on-turing.sh after-window-cleanup '<archive key>'
+[--seen-in-bucket]` → `ROLLOUT LEFTOVERS REMOVED, ARCHIVED IN <archive key>`. It removes
+the Interossea dumps of the backup volume (`/backup/own-auth` holds every Interossea login
+email, `/backup/interossea` the weekly ones), the dumps of day step 2, the volumes
+`qa-interossea-db` and `qa-interossea-keys` (Interossea's accounts and keys), the import image,
+the release's worktree (registered in turing's own checkout) and `$W` with the reports and the
+parked row (O0's digest is no tag, nothing to untag). From then on turing's volumes hold none
+of them. The S3 archive does, until the lifecycle rule deletes it, and it is the copy to
+restore from; the operator's backup array and turing's mirror keep what they copied before
+(the volumes and `/root/qa-own-auth`) as long as "Backups off-host" says. So it removes nothing
+before:
+
+-   no `qa-interossea-…` container is left (else
+    `docker compose -p results rm -sf qa-interossea-web qa-interossea-server qa-interossea-db`);
+-   `config/ofelia.conf` no longer has the `backup-interossea-db` job and `qa-ofelia` started
+    after that file was last written (ofelia reads its config only when it starts; else
+    `docker compose -p results up -d --no-deps --force-recreate qa-ofelia`): otherwise the
+    weekly job brings every Interossea login email back within a week, and the next upload
+    archives it again;
+-   every dump of day step 2 is recorded as uploaded by day step 9 (one whose upload failed, or
+    one a later "Forward again" made, may be the only copy of the database from before a
+    release changed members' rows);
+-   the archive named, `[<time>]_QA-Backup.7z` as the backup job names it, began after every
+    dump it removes was written (its name's time is when the upload started reading the
+    volume: take the first weekly archive after the release), and the bucket confirms the key
+    (asked from `qa-backup` with its own credentials; when its policy refuses that, check the
+    key in the bucket by hand and add `--seen-in-bucket`);
+-   the own login was not abandoned (Interossea is the login then, and nothing of it goes).
+
+### Tests
+
+-   `deployment/tests/turing-blocks.sh`: what runs on turing through `bash -s` (the README's
+    blocks and each step as `on-turing.sh` streams it) is valid bash, reads no stdin by
+    accident, reads compose's images whole and matches the web's image line at any
+    indentation; each step stops at its first failure, refuses to run alone, documents and ends
+    with its success line; this index names every step and no other; `server/migrations-sql/`
+    holds `0001` and `0002` alone; the lifecycle rule above is valid JSON once its placeholder
+    is filled.
+-   `deployment/tests/own-auth-drill.sh`: every step against stand-ins for docker, git, curl,
+    date and sleep (docker's reads stdin on `exec -i` as docker does, and keeps image IDs per
+    tag, registry and container), fed to `bash -s` as `on-turing.sh` sends it: what it does,
+    each STOP with nothing changed, twice in a row where that matters, on compose files with
+    four-space and two-space indentation and, with mows-cli (`MPM`), on the one `render.sh`
+    renders from a production-like config.
+-   `deployment/tests/own-auth-sql.sh`: the steps' SQL on Postgres 18.6 with migrations 1 and 2
+    (CI runs it in the image of `qa-pg`): what "Going back" step 1 deletes and keeps, "Forward
+    again", `abandon` (afterwards the schema is the one of `0001` alone, object for object),
+    and login support on rows of every kind, values that would break SQL included; also
+    `delete-passkey` while a login with the passkey holds its row, and `delete-account` on a
+    member record of every status, while a membership of the account is being saved, and while
+    a passkey login or a link login of the account holds its row.
+-   `deployment/tests/templates.sh`: the templates of this section; its rendered part needs
+    mows-cli and is a merge precondition (`--render`). It also renders the tree production's
+    files come from (`1f60178`) and stops on any difference O2's list above does not have.
+-   `deployment/tests/update-deployment.sh`: turing's edits of `config.yml` survive an update.
+-   `server/tests/auth_store.rs` runs the deletion of "Going back" step 1, read from
+    `back1-old-server.sh`, on rows the server wrote; `server/tests/auth_schema.rs` the parking
+    of migration 2's row (the server from before refuses the database with the row and starts
+    without it, and with the row back the migrator has nothing to do; the row's checksum is the
+    SHA-384 of the file, which O1 compares).
 
 ## Rolling back the server
 
 Dependency updates do not change what is stored: an older image reads and writes the data as
 before. Go back by setting the previous tag ("Server image"). Since the Postgres cutover that
 works only for tags from the cutover commit on: an older server reads MongoDB, and going back
-that far is "Going back" of the cutover, inside its window.
+that far is "Going back" of the cutover, inside its window. **Since the own login, only tags
+from its release commit on**: an older server refuses the database with migration 2
+(`VersionMissing`), and going back that far is "The own login" → "Going back", inside its
+window. The same holds for every later migration: a tag from before it does not start.
 
 **Going back behind the documents** needs MongoDB: a server from before the documents is older
 than the Postgres cutover, so first "Going back" of the cutover (R1 or R2, inside its window),

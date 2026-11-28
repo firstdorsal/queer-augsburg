@@ -1,5 +1,6 @@
 import { Component } from "preact";
 import { CSSProperties } from "preact/compat";
+import type { AdminCreateMemberLoginEmail } from "../apiTypes/AdminCreateMemberLoginEmail";
 import { G } from "../types";
 import { Button, Message, Textarea, toaster, type ToastOptions } from "./ui";
 
@@ -14,6 +15,27 @@ interface AdminCreateMemberState {
 }
 
 const toastParams: ToastOptions = { placement: "bottomEnd", duration: 10000 };
+/** Stays until it is closed: no other page shows that the new member has no login email. */
+const warningToastParams: ToastOptions = { placement: "bottomEnd", duration: 0 };
+
+/** What the board is told about the new member's login email. */
+export const LOGIN_EMAIL_OUTCOME: Record<
+    AdminCreateMemberLoginEmail,
+    { readonly type: "success" | "warning"; readonly text: string }
+> = {
+    Set: {
+        type: "success",
+        text: "Das Mitglied kann sich mit seiner E-Mail-Adresse anmelden: Sie ist seine Anmelde-E-Mail-Adresse, bestätigt, sobald es den ersten Anmeldelink öffnet."
+    },
+    Taken: {
+        type: "warning",
+        text: "Das Mitglied hat noch keine Anmelde-E-Mail-Adresse: Mit seiner E-Mail-Adresse meldet sich schon ein anderes Konto an. Die Anmelde-E-Mail-Adresse muss gesondert von der Vereinsverwaltung gesetzt werden."
+    },
+    Unusable: {
+        type: "warning",
+        text: "Das Mitglied hat noch keine Anmelde-E-Mail-Adresse: An seine E-Mail-Adresse kann der Server keine E-Mails schicken. Die Anmelde-E-Mail-Adresse muss gesondert von der Vereinsverwaltung gesetzt werden."
+    }
+};
 
 export default class AdminCreateMember extends Component<
     AdminCreateMemberProps,
@@ -29,37 +51,25 @@ export default class AdminCreateMember extends Component<
     componentDidMount = async () => {};
 
     createMember = async () => {
-        if (!this.props.g.qaClient) return;
-
-        this.props.g.qaClient
-            .admin_create_member(this.state.newMember)
-            .catch(() => {
-                toaster.push(
-                    <Message showIcon type={"error"} header={"Fehler beim Erstellen"} closable>
-                        Fehler beim Erstellen
-                    </Message>,
-                    toastParams
-                );
-            })
-            .then(async (res) => {
-                if (!res) return;
-                const data = await res.text();
-                if (res.status === 201) {
-                    toaster.push(
-                        <Message showIcon type={"success"} header={"Nutzer erstellt"} closable>
-                            {data}
-                        </Message>,
-                        toastParams
-                    );
-                } else {
-                    toaster.push(
-                        <Message showIcon type={"error"} header={"Fehler beim Erstellen"} closable>
-                            {data}
-                        </Message>,
-                        toastParams
-                    );
-                }
-            });
+        const client = this.props.g.qaClient;
+        if (!client) return;
+        const result = await client.admin_create_member(this.state.newMember);
+        if (!result.ok) {
+            toaster.push(
+                <Message showIcon type="error" header="Fehler beim Erstellen" closable>
+                    {result.message}
+                </Message>,
+                toastParams
+            );
+            return;
+        }
+        const { type, text } = LOGIN_EMAIL_OUTCOME[result.login_email];
+        toaster.push(
+            <Message showIcon type={type} header="Mitglied erstellt" closable>
+                {text}
+            </Message>,
+            type === "warning" ? warningToastParams : toastParams
+        );
     };
 
     render = () => {

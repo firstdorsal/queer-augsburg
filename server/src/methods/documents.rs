@@ -12,13 +12,13 @@ use tokio::time::timeout;
 use utoipa::IntoParams;
 
 use crate::{
+    auth::Auth,
     document_rules::{
         arrange_documents, clean_name, documents_access, first_text, DocumentsAccess,
         MAX_DOCUMENT_TEXT_CHARS, MAX_DOCUMENT_TITLE_CHARS, MAX_IDS_PER_REQUEST,
     },
     document_search::{best_hits, compile_terms, match_document, parse_query},
     extractors::AuthExtractor,
-    interossea::Auth,
     require_capability,
     state::AppState,
     types::{
@@ -58,7 +58,7 @@ pub(crate) fn refused(status: StatusCode, message: impl Into<String>) -> Respons
 
 /// The response refusing this viewer, `None` if they may read the documents.
 async fn refuse_reader(state: &AppState, auth: &Auth) -> Option<Response> {
-    let user = match auth.authenticated_user.as_deref() {
+    let user = match auth.user_id() {
         Some(user_id) => match state.db.get_user(user_id).await {
             Ok(user) => user,
             Err(e) => {
@@ -68,7 +68,7 @@ async fn refuse_reader(state: &AppState, auth: &Auth) -> Option<Response> {
         },
         None => None,
     };
-    match documents_access(auth.authenticated_user.is_some(), user.as_ref()) {
+    match documents_access(auth.user_id().is_some(), user.as_ref()) {
         DocumentsAccess::Granted => None,
         DocumentsAccess::LoginRequired => Some(refused(StatusCode::UNAUTHORIZED, "Unauthorized")),
         DocumentsAccess::Forbidden => Some(refused(StatusCode::FORBIDDEN, "Not authorized")),

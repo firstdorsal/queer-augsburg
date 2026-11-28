@@ -1,6 +1,8 @@
 // Test data shared by the *.test.ts files (not used by the app).
 
 import type { Meeting } from "./apiTypes/Meeting";
+import type { PasskeyCreationOptions } from "./apiTypes/PasskeyCreationOptions";
+import type { PasskeyRequestOptions } from "./apiTypes/PasskeyRequestOptions";
 import type { Place } from "./apiTypes/Place";
 import { defaultMeetingContent } from "./meetingDefaults";
 
@@ -30,3 +32,39 @@ export const storedMeeting = (overrides: Partial<Meeting> = {}): Meeting => ({
 });
 
 export const zoom = { platform: "Zoom", url: null, members_only: true, url_hidden: false };
+
+/** Login options as the server sends them for an email-first start (one passkey). */
+export const requestOptions = (): PasskeyRequestOptions => ({
+    challenge: "Y2hhbGxlbmdlLW9mLTMyLWJ5dGVzLWZvci10aGUtbG9naW4",
+    timeout: 300000,
+    rpId: "queer-augsburg.de",
+    allowCredentials: [{ type: "public-key", id: "Y3JlZGVudGlhbC1pZA" }],
+    userVerification: "required"
+});
+
+/** Registration options as the server sends them. */
+export const creationOptions = (): PasskeyCreationOptions => ({
+    rp: { name: "Queer Augsburg", id: "queer-augsburg.de" },
+    user: {
+        id: "3q2-7wAAQACAAAAAAAAAAA",
+        name: "a@example.org",
+        displayName: "a@example.org"
+    },
+    challenge: "Y2hhbGxlbmdlLW9mLTMyLWJ5dGVzLWZvci10aGUtcGFzc2tleQ",
+    pubKeyCredParams: [
+        { type: "public-key", alg: -7 },
+        { type: "public-key", alg: -257 }
+    ],
+    timeout: 300000,
+    excludeCredentials: [{ type: "public-key", id: "Y3JlZGVudGlhbC1pZA" }],
+    authenticatorSelection: {
+        residentKey: "required",
+        requireResidentKey: true,
+        userVerification: "required"
+    },
+    attestation: "none",
+    extensions: {
+        credentialProtectionPolicy: "userVerificationOptionalWithCredentialIDList",
+        credProps: true
+    }
+});

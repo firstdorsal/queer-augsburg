@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE magic_link_tokens SET expires_at = LEAST(expires_at, $2)\n            WHERE email = (SELECT email FROM users WHERE _id = $1) AND consumed_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d683a6473fb93ad8ae1c695007607190e8fb612e70279728423921eea58e4a1a"
+}

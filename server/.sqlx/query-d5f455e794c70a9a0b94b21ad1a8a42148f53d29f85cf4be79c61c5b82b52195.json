@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE account_notices SET claimed_at = NULL, next_try_at = $3\n            WHERE id = ANY($1) AND claimed_at = $2 AND mailed_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d5f455e794c70a9a0b94b21ad1a8a42148f53d29f85cf4be79c61c5b82b52195"
+}

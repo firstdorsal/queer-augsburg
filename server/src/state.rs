@@ -1,10 +1,12 @@
+use crate::auth::mail::{Mailer, SmtpMailers};
+use crate::auth::AuthContext;
 use crate::db::{PgDocumentStore, DB};
 use crate::document_rooms::Rooms;
-use crate::interossea::UserAssertion;
 use crate::methods::documents::CONCURRENT_SEARCHES;
-use std::collections::HashMap;
+use crate::utils::SmtpMail;
+use axum::extract::FromRef;
 use std::sync::Arc;
-use tokio::sync::{AcquireError, RwLock, Semaphore, SemaphorePermit};
+use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 /// The state the server runs with, built by [`AppState::new`] only. The search slots are a
 /// private field, so code outside this module cannot write an `AppState { … }`, not even a
@@ -13,10 +15,14 @@ use tokio::sync::{AcquireError, RwLock, Semaphore, SemaphorePermit};
 /// ```compile_fail
 /// # use std::sync::Arc;
 /// # use backend::state::AppState;
-/// # fn build(db: Arc<backend::db::DB>) -> AppState {
+/// # fn build(
+/// #     db: Arc<backend::db::DB>,
+/// #     auth: Arc<backend::auth::AuthContext>,
+/// #     smtp: Arc<backend::utils::SmtpMail>,
+/// # ) -> AppState {
 /// AppState {
 ///     db: db.clone(),
-///     ..AppState::new(db)
+///     ..AppState::new(db, auth, smtp)
 /// }
 /// # }
 /// ```
@@ -26,16 +32,37 @@ use tokio::sync::{AcquireError, RwLock, Semaphore, SemaphorePermit};
 /// ```no_run
 /// # use std::sync::Arc;
 /// # use backend::state::AppState;
-/// # fn build(db: Arc<backend::db::DB>) -> AppState {
-/// AppState::new(db)
+/// # fn build(
+/// #     db: Arc<backend::db::DB>,
+/// #     auth: Arc<backend::auth::AuthContext>,
+/// #     smtp: Arc<backend::utils::SmtpMail>,
+/// # ) -> AppState {
+/// AppState::new(db, auth, smtp)
 /// # }
 /// ```
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<DB>,
-    pub session_map: Arc<RwLock<HashMap<String, UserAssertion>>>,
+    /// The login: relying party, limits, mailer, the revocations editor sockets listen to.
+    pub auth: Arc<AuthContext>,
+    /// The server's mails outside the login (membership, the board's mails to the members).
+    pub smtp: Arc<SmtpMail>,
+    /// The mail confirming saved member data: `smtp`'s connections outside the login.
+    pub member_mailer: Arc<dyn Mailer>,
     document_searches: Arc<SearchSlots>,
     pub document_rooms: Arc<Rooms>,
+}
+
+impl FromRef<AppState> for Arc<AuthContext> {
+    fn from_ref(state: &AppState) -> Self {
+        state.auth.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<DB> {
+    fn from_ref(state: &AppState) -> Self {
+        state.db.clone()
+    }
 }
 
 impl AppState {
@@ -44,17 +71,26 @@ impl AppState {
     /// number of search slots. The cap is per value: every call makes `CONCURRENT_SEARCHES`
     /// slots of its own, so it holds because `main` calls this once and serves every request
     /// with clones of that one state (which share its slots).
-    pub fn new(db: Arc<DB>) -> Self {
+    pub fn new(db: Arc<DB>, auth: Arc<AuthContext>, smtp: Arc<SmtpMail>) -> Self {
         Self {
             document_rooms: Rooms::new(Arc::new(PgDocumentStore(db.clone()))),
             db,
-            session_map: Arc::default(),
+            auth,
+            member_mailer: SmtpMailers::new(smtp.clone()).member,
+            smtp,
             document_searches: Arc::new(SearchSlots(Semaphore::new(CONCURRENT_SEARCHES))),
         }
     }
 
     pub fn document_searches(&self) -> &SearchSlots {
         &self.document_searches
+    }
+
+    /// The member data mails go to `mailer` instead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_member_mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.member_mailer = mailer;
+        self
     }
 }
 

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE users SET email = given.email, email_verified_at = given.verified_at\n        FROM unnest($1::text[], $2::text[], $3::bigint[]) AS given (id, email, verified_at)\n        WHERE users._id = given.id AND users.email IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "727502b73916762f0eedd7c107e174bebbf334a9fb6d1ac3ea4c0840c987b3b5"
+}

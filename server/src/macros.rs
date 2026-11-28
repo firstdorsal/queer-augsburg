@@ -16,7 +16,7 @@ macro_rules! require_capability {
     ($state:expr, $auth:expr, $capability:expr) => {{
         use axum::http::StatusCode;
 
-        let user_id = match &$auth.authenticated_user {
+        let user_id = match $auth.user_id() {
             Some(user_id) => user_id,
             None => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
         };

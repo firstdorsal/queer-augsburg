@@ -11,8 +11,8 @@ export type EditorProblem =
 export type CloseAction =
     /** y-websocket reconnects by itself. */
     | { kind: "reconnect" }
-    /** The session may be gone: renew it first, then reconnect ourselves. */
-    | { kind: "renew" }
+    /** The session may be gone: check it first, then reconnect ourselves. */
+    | { kind: "checkSession" }
     | { kind: "stop"; problem: EditorProblem };
 
 /** A browser reports a refused handshake only as 1006, the same as a lost network. */
@@ -32,7 +32,7 @@ export const closeAction = (code: number): CloseAction => {
     switch (code) {
         case ABNORMAL_CLOSE:
         case CLOSE_CODES.session:
-            return { kind: "renew" };
+            return { kind: "checkSession" };
         case CLOSE_CODES.noPermission:
             return { kind: "stop", problem: "noPermission" };
         case CLOSE_CODES.deleted:

@@ -25,6 +25,11 @@ const iconColors = {
 const icons = { info: InfoIcon, success: SuccessIcon, warning: WarningIcon, error: ErrorIcon };
 
 interface MessageProps extends VariantProps<typeof containerVariants> {
+    /**
+     * Overrides the role the type gives (`alert` for error and warning, `status` otherwise),
+     * e.g. `none` for a message inside a live region that is already on the page.
+     */
+    readonly role?: "alert" | "status" | "none";
     readonly showIcon?: boolean;
     readonly closable?: boolean;
     readonly onClose?: () => void;
@@ -36,6 +41,7 @@ interface MessageProps extends VariantProps<typeof containerVariants> {
 
 export const Message = ({
     type,
+    role,
     showIcon = false,
     closable = false,
     onClose,
@@ -54,7 +60,7 @@ export const Message = ({
     return (
         <div
             // Status texts sit on pages from the start; only trouble may interrupt a screen reader.
-            role={status === "error" || status === "warning" ? "alert" : "status"}
+            role={role ?? (status === "error" || status === "warning" ? "alert" : "status")}
             className={cn(
                 "relative overflow-hidden rounded-[6px] bg-ui-message-base text-[14px] leading-[1.42857143] [&+&]:mt-2.5",
                 className

@@ -31,7 +31,7 @@ export const selectLogo = () => {
         {
             dateFrom: new Date(0, 10, 13),
             dateTo: new Date(0, 10, 19),
-            logoPath: "logos/variants/trans.png"
+            logoPath: "/logos/variants/trans.png"
         }
     ];
 
@@ -47,6 +47,6 @@ export const selectLogo = () => {
     if (logo) {
         return logo.logoPath;
     } else {
-        return "logos/variants/queer.png";
+        return "/logos/variants/queer.png";
     }
 };

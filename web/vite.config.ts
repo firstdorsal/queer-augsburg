@@ -1,9 +1,29 @@
 import preact from "@preact/preset-vite";
 import { visualizer } from "rollup-plugin-visualizer";
 import UnpluginInjectPreload from "unplugin-inject-preload/vite";
-import { defineConfig } from "vite";
+import { defineConfig, type PluginOption } from "vite";
 import { imagetools } from "vite-imagetools";
 import { VitePWA } from "vite-plugin-pwa";
+import { proxyTarget } from "./src/devProxy";
+
+// A local API server (server/dev/config.example.yml), e.g. QA_DEV_API=http://[::1]:20431. The
+// page then talks to the API through the proxy below, on its own origin: the session cookie is
+// host-only on the API host and WebAuthn's relying party is the page's host (`localhost`).
+const devApi = process.env.QA_DEV_API;
+
+/** config.json for the dev server with the API on the page's own origin (only with QA_DEV_API). */
+const devUiConfig = (): PluginOption => ({
+    name: "qa-dev-ui-config",
+    apply: "serve",
+    configureServer(server) {
+        server.middlewares.use("/config.json", (req, res) => {
+            const origin = `http://${req.headers.host}`;
+            res.setHeader("Content-Type", "application/json");
+            res.setHeader("Cache-Control", "no-store");
+            res.end(JSON.stringify({ qaServerAddress: origin, qaWebAddress: origin }));
+        });
+    }
+});
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -15,13 +35,17 @@ export default defineConfig({
         strictPort: true,
         proxy: {
             "/api": {
-                target: "https://api.queer-augsburg.de",
+                target:
+                    devApi === undefined ? "https://api.queer-augsburg.de" : proxyTarget(devApi),
                 changeOrigin: true,
-                secure: true
+                secure: true,
+                // The editor's socket (/api/document_sync).
+                ws: true
             }
         }
     },
     plugins: [
+        devApi !== undefined && devUiConfig(),
         preact(),
         imagetools(),
         visualizer({

@@ -21,7 +21,7 @@ pub async fn get_own_user(
     State(state): State<AppState>,
     AuthExtractor(auth): AuthExtractor,
 ) -> Response {
-    let user_id = match &auth.authenticated_user {
+    let user_id = match auth.user_id() {
         Some(user_id) => user_id,
         None => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
     };

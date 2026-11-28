@@ -54,7 +54,11 @@ impl TestServer {
         let schema = TestSchema::new().await?;
         let db = DB::connect(schema.url().as_str()).await.unwrap();
         db.migrate().await.unwrap();
-        let state = AppState::new(Arc::new(db));
+        let state = AppState::new(
+            Arc::new(db),
+            db_support::auth_context(),
+            db_support::smtp_mail(),
+        );
         Some(Self { state, schema })
     }
 
@@ -607,7 +611,11 @@ mod row_hold {
         let (documents, _) = seed(&server.state.db, |rng| rng.gen_range(1_000..2_000)).await;
         let wanted = expected(&documents, "satzung");
         let hold = RowHold::new(&server.schema.url());
-        let state = AppState::new(Arc::new(DB::connect(&hold.url).await.unwrap()));
+        let state = AppState::new(
+            Arc::new(DB::connect(&hold.url).await.unwrap()),
+            db_support::auth_context(),
+            db_support::smtp_mail(),
+        );
 
         let searching = {
             let state = state.clone();

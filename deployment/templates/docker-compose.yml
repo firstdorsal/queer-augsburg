@@ -59,19 +59,41 @@ services:
                                       sans: "*.{{ $config.qa.web.publicHostname.domain }}"
                             {{- end }}
                         {{- end }}
+                        # The old login page's host, once Interossea is stopped (README "The own
+                        # login"): every request goes to the own login page. Priority 1 loses to
+                        # a running Interossea's router for the same host (default priority:
+                        # the rule's length), so a rollback needs no label change.
+                        qa-accounts-redirect:
+                            rule: "Host(`{{ $interosseaWebHostname }}`)"
+                            priority: 1
+                            entrypoints: {{ ternary "websecure" "web" $config.tls }}
+                            middlewares: qa-accounts-redirect
+                            service: qa-web
+                            {{- if eq $config.tls true }}
+                            tls:
+                                certresolver: "default"
+                                domains:
+                                    - main: "{{ $config.interossea.web.publicHostname.domain }}"
+                                      sans: "*.{{ $config.interossea.web.publicHostname.domain }}"
+                            {{- end }}
                     services:
                         qa-web:
                             loadbalancer:
                                 server:
                                     port: 80
-                    {{- if eq $config.reverseProxy.redirectWww true }}
                     middlewares:
+                        qa-accounts-redirect:
+                            redirectregex:
+                                regex: "^.*"
+                                replacement: "{{ ternary "https://" "http://" $config.tls true }}{{ $qaWebHostname }}/login"
+                                permanent: false
+                        {{- if eq $config.reverseProxy.redirectWww true }}
                         qa-www-redirect:
                             redirectregex:
                                 regex: "^https://www.(.*)"
                                 replacement: "https://$1"
                                 permanent: true
-                    {{- end }}
+                        {{- end }}
     qa-server:
         {{- if eq $config.qa.server.build.enabled true }}
         build:
@@ -124,6 +146,21 @@ services:
                                 domains:
                                     - main: "{{ $config.qa.server.publicHostname.domain }}"
                                       sans: "*.{{ $config.qa.server.publicHostname.domain  }}"
+                            {{- end }}
+                        # The old login server's host, once Interossea is stopped: web bundles
+                        # from before the own login still call it, and get this server's 404
+                        # instead of a connection error. Priority 1, as qa-accounts-redirect.
+                        qa-accounts-server-legacy:
+                            rule: "Host(`{{ $interosseaServerHostname }}`)"
+                            priority: 1
+                            entrypoints: {{ ternary "websecure" "web" $config.tls }}
+                            service: qa-server
+                            {{- if eq $config.tls true }}
+                            tls:
+                                certresolver: "default"
+                                domains:
+                                    - main: "{{ $config.interossea.server.publicHostname.domain }}"
+                                      sans: "*.{{ $config.interossea.server.publicHostname.domain }}"
                             {{- end }}
                     
                     services:

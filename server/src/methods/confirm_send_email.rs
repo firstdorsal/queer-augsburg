@@ -12,7 +12,7 @@ use crate::{
     types::{
         ConfirmSendEmailRequestBody, ConfirmSendEmailResponseBody, SentEmailLog, UserCapabilities,
     },
-    utils::{generate_id, send_mail_with_attachments},
+    utils::generate_id,
 };
 
 const DRAFT_TTL_MS: i64 = 30 * 60 * 1000; // 30 minutes
@@ -62,7 +62,7 @@ pub async fn confirm_send_email(
     }
 
     // Verify sender
-    let user_id = match auth.authenticated_user.as_ref() {
+    let user_id = match auth.user_id() {
         Some(id) => id,
         None => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
     };
@@ -91,14 +91,16 @@ pub async fn confirm_send_email(
     let mut failed_emails: Vec<String> = Vec::new();
 
     for email in &recipient_emails {
-        match send_mail_with_attachments(
-            email,
-            &draft.subject,
-            draft.body.clone(),
-            &draft.attachments,
-            draft.reply_to.as_deref(),
-        )
-        .await
+        match state
+            .smtp
+            .send_with_attachments(
+                email,
+                &draft.subject,
+                draft.body.clone(),
+                &draft.attachments,
+                draft.reply_to.as_deref(),
+            )
+            .await
         {
             Ok(_) => sent_count += 1,
             Err(_) => {

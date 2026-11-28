@@ -8,7 +8,6 @@ use crate::document_rooms::{
     initial_state, DocumentStore, LoadedState, NewVersion, SaveOutcome, SavedState,
 };
 use crate::document_rules::{derive_title, sort_key, ListedDocument, StoredGroup};
-use crate::interossea::Auth;
 use crate::place_rules::place_name_key;
 use crate::types::{
     Address, ChangedMeeting, CommonMeetingTag, DraftStatus, EmailAttachment, EmailDraft,
@@ -651,12 +650,10 @@ impl DB {
         Ok((meetings_of(rows)?, count as u32))
     }
 
-    /// Soft-delete a meeting by setting deleted_at timestamp and recording who deleted it
-    pub async fn delete_meeting(&self, meeting_id: &str, auth: &Auth) -> anyhow::Result<()> {
-        let by = auth
-            .authenticated_user
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
+    /// Soft-delete a meeting by setting deleted_at timestamp and recording `by` (a user id)
+    /// as who deleted it.
+    pub async fn delete_meeting(&self, meeting_id: &str, by: &str) -> anyhow::Result<()> {
+        let by = by.to_string();
         if !storable(meeting_id) {
             bail!("Meeting not found");
         }
@@ -697,8 +694,9 @@ impl DB {
     /// Stores the meeting as sent, with a new entry in its history; `meeting.changed` is
     /// set to the stored history. An unknown id creates the meeting under a fresh id (the
     /// create path of the editor); the caller's meeting then stays as it was.
-    pub async fn update_meeting(&self, meeting: &mut Meeting, auth: &Auth) -> anyhow::Result<()> {
-        let by = auth.authenticated_user.clone().unwrap();
+    /// `by` is the id of the user who saves it.
+    pub async fn update_meeting(&self, meeting: &mut Meeting, by: &str) -> anyhow::Result<()> {
+        let by = by.to_string();
         let mut tx = self.pool.begin().await?;
         // An id no stored meeting can have is unknown, as on MongoDB: the create path.
         let exists = storable(&meeting._id)
@@ -1289,136 +1287,149 @@ impl DB {
         user_id: &str,
         submitted_member: SubmittedMember,
     ) -> anyhow::Result<bool> {
-        if !storable(user_id) {
-            bail!("User not found")
-        }
         let mut tx = self.pool.begin().await?;
-        let Some(capabilities) = sqlx::query_scalar!(
-            r#"SELECT capabilities AS "capabilities: Vec<UserCapabilities>"
-               FROM users WHERE _id = $1 FOR UPDATE"#,
-            user_id
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            bail!("User not found")
-        };
-        let present_member = sqlx::query!(
-            r#"
-            SELECT admin_notes, end_time_ms, honorary, start_time_ms,
-                status AS "status: MembershipStatus"
-            FROM members WHERE user_id = $1
-            "#,
-            user_id
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let updated_member = InternalMember {
-            _type: submitted_member._type,
-            name: submitted_member.name,
-            institution: submitted_member.institution,
-            email: submitted_member.email,
-            phone: submitted_member.phone,
-            address: submitted_member.address,
-            above_18: submitted_member.above_18,
-            approved_charter: submitted_member.approved_charter,
-            approved_privacy: submitted_member.approved_privacy,
-            natural_person: submitted_member.natural_person,
-            admin_notes: present_member.as_ref().and_then(|m| m.admin_notes.clone()),
-            reference: submitted_member.reference,
-            end_time_ms: present_member.as_ref().and_then(|m| m.end_time_ms),
-            honorary: present_member.as_ref().is_some_and(|m| m.honorary),
-            pronouns: submitted_member.pronouns,
-            start_time_ms: present_member.as_ref().map_or_else(
-                || chrono::Utc::now().timestamp() * 1000,
-                |m| m.start_time_ms,
-            ),
-            status: present_member
-                .as_ref()
-                .map_or(Some(MembershipStatus::Pending), |m| m.status.clone()),
-            user_notes: submitted_member.user_notes,
-        };
-        let first_time = present_member.is_none();
-
-        let m = &updated_member;
-        sqlx::query!(
-            r#"
-            INSERT INTO members (
-                user_id, member_type, natural_person, name_passport, name_first, name_last,
-                institution, pronouns, address_street, address_number, address_addition,
-                address_zip, address_city, address_country, email, phone, start_time_ms,
-                end_time_ms, status, user_notes, admin_notes, reference, approved_charter,
-                approved_privacy, above_18, honorary
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                $19, $20, $21, $22, $23, $24, $25, $26
-            )
-            ON CONFLICT (user_id) DO UPDATE SET
-                member_type = EXCLUDED.member_type, natural_person = EXCLUDED.natural_person,
-                name_passport = EXCLUDED.name_passport, name_first = EXCLUDED.name_first,
-                name_last = EXCLUDED.name_last, institution = EXCLUDED.institution,
-                pronouns = EXCLUDED.pronouns, address_street = EXCLUDED.address_street,
-                address_number = EXCLUDED.address_number,
-                address_addition = EXCLUDED.address_addition, address_zip = EXCLUDED.address_zip,
-                address_city = EXCLUDED.address_city, address_country = EXCLUDED.address_country,
-                email = EXCLUDED.email, phone = EXCLUDED.phone,
-                start_time_ms = EXCLUDED.start_time_ms, end_time_ms = EXCLUDED.end_time_ms,
-                status = EXCLUDED.status, user_notes = EXCLUDED.user_notes,
-                admin_notes = EXCLUDED.admin_notes, reference = EXCLUDED.reference,
-                approved_charter = EXCLUDED.approved_charter,
-                approved_privacy = EXCLUDED.approved_privacy, above_18 = EXCLUDED.above_18,
-                honorary = EXCLUDED.honorary
-            "#,
-            user_id,
-            m._type as MemberType,
-            m.natural_person,
-            m.name.as_ref().map(|name| name.passport.as_str()),
-            m.name.as_ref().map(|name| name.first_name.as_str()),
-            m.name.as_ref().map(|name| name.last_name.as_str()),
-            m.institution,
-            m.pronouns,
-            m.address.street,
-            m.address.number,
-            m.address.addition,
-            m.address.zip,
-            m.address.city,
-            m.address.country,
-            m.email,
-            m.phone,
-            m.start_time_ms,
-            m.end_time_ms,
-            m.status.clone() as Option<MembershipStatus>,
-            m.user_notes,
-            m.admin_notes,
-            m.reference,
-            m.approved_charter,
-            m.approved_privacy,
-            m.above_18,
-            m.honorary,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        if first_time {
-            let snapshot = User {
-                id: user_id.to_string(),
-                member: Some(updated_member),
-                capabilities: Some(capabilities),
-            };
-            sqlx::query!(
-                "INSERT INTO original_users (user_id, snapshot, created_at) VALUES ($1, $2, $3)",
-                user_id,
-                Json(&snapshot) as Json<&User>,
-                chrono::Utc::now().timestamp_millis(),
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
+        let first_time = store_member_data(&mut tx, user_id, submitted_member).await?;
         tx.commit().await?;
         Ok(first_time)
     }
+}
 
+/// [`DB::update_member_data`] inside the caller's transaction (also the board's new member,
+/// `DB::create_member`).
+pub(crate) async fn store_member_data(
+    tx: &mut PgConnection,
+    user_id: &str,
+    submitted_member: SubmittedMember,
+) -> anyhow::Result<bool> {
+    if !storable(user_id) {
+        bail!("User not found")
+    }
+    let Some(capabilities) = sqlx::query_scalar!(
+        r#"SELECT capabilities AS "capabilities: Vec<UserCapabilities>"
+           FROM users WHERE _id = $1 FOR UPDATE"#,
+        user_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        bail!("User not found")
+    };
+    let present_member = sqlx::query!(
+        r#"
+        SELECT admin_notes, end_time_ms, honorary, start_time_ms,
+            status AS "status: MembershipStatus"
+        FROM members WHERE user_id = $1
+        "#,
+        user_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let updated_member = InternalMember {
+        _type: submitted_member._type,
+        name: submitted_member.name,
+        institution: submitted_member.institution,
+        email: submitted_member.email,
+        phone: submitted_member.phone,
+        address: submitted_member.address,
+        above_18: submitted_member.above_18,
+        approved_charter: submitted_member.approved_charter,
+        approved_privacy: submitted_member.approved_privacy,
+        natural_person: submitted_member.natural_person,
+        admin_notes: present_member.as_ref().and_then(|m| m.admin_notes.clone()),
+        reference: submitted_member.reference,
+        end_time_ms: present_member.as_ref().and_then(|m| m.end_time_ms),
+        honorary: present_member.as_ref().is_some_and(|m| m.honorary),
+        pronouns: submitted_member.pronouns,
+        start_time_ms: present_member.as_ref().map_or_else(
+            || chrono::Utc::now().timestamp() * 1000,
+            |m| m.start_time_ms,
+        ),
+        status: present_member
+            .as_ref()
+            .map_or(Some(MembershipStatus::Pending), |m| m.status.clone()),
+        user_notes: submitted_member.user_notes,
+    };
+    let first_time = present_member.is_none();
+
+    let m = &updated_member;
+    sqlx::query!(
+        r#"
+        INSERT INTO members (
+            user_id, member_type, natural_person, name_passport, name_first, name_last,
+            institution, pronouns, address_street, address_number, address_addition,
+            address_zip, address_city, address_country, email, phone, start_time_ms,
+            end_time_ms, status, user_notes, admin_notes, reference, approved_charter,
+            approved_privacy, above_18, honorary
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+            $19, $20, $21, $22, $23, $24, $25, $26
+        )
+        ON CONFLICT (user_id) DO UPDATE SET
+            member_type = EXCLUDED.member_type, natural_person = EXCLUDED.natural_person,
+            name_passport = EXCLUDED.name_passport, name_first = EXCLUDED.name_first,
+            name_last = EXCLUDED.name_last, institution = EXCLUDED.institution,
+            pronouns = EXCLUDED.pronouns, address_street = EXCLUDED.address_street,
+            address_number = EXCLUDED.address_number,
+            address_addition = EXCLUDED.address_addition, address_zip = EXCLUDED.address_zip,
+            address_city = EXCLUDED.address_city, address_country = EXCLUDED.address_country,
+            email = EXCLUDED.email, phone = EXCLUDED.phone,
+            start_time_ms = EXCLUDED.start_time_ms, end_time_ms = EXCLUDED.end_time_ms,
+            status = EXCLUDED.status, user_notes = EXCLUDED.user_notes,
+            admin_notes = EXCLUDED.admin_notes, reference = EXCLUDED.reference,
+            approved_charter = EXCLUDED.approved_charter,
+            approved_privacy = EXCLUDED.approved_privacy, above_18 = EXCLUDED.above_18,
+            honorary = EXCLUDED.honorary
+        "#,
+        user_id,
+        m._type as MemberType,
+        m.natural_person,
+        m.name.as_ref().map(|name| name.passport.as_str()),
+        m.name.as_ref().map(|name| name.first_name.as_str()),
+        m.name.as_ref().map(|name| name.last_name.as_str()),
+        m.institution,
+        m.pronouns,
+        m.address.street,
+        m.address.number,
+        m.address.addition,
+        m.address.zip,
+        m.address.city,
+        m.address.country,
+        m.email,
+        m.phone,
+        m.start_time_ms,
+        m.end_time_ms,
+        m.status.clone() as Option<MembershipStatus>,
+        m.user_notes,
+        m.admin_notes,
+        m.reference,
+        m.approved_charter,
+        m.approved_privacy,
+        m.above_18,
+        m.honorary,
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    if first_time {
+        let snapshot = User {
+            id: user_id.to_string(),
+            member: Some(updated_member),
+            capabilities: Some(capabilities),
+        };
+        sqlx::query!(
+            "INSERT INTO original_users (user_id, snapshot, created_at) VALUES ($1, $2, $3)",
+            user_id,
+            Json(&snapshot) as Json<&User>,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(first_time)
+}
+
+impl DB {
     /// Users with member data: `search` is a case-insensitive substring of the first or
     /// last name, the email or the institution; `sort_by` one of `member_sort_column`,
     /// descending unless `sort_order` is `asc`; `limit` 0 or `None` means all (and a negative

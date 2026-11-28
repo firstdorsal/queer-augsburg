@@ -1,4 +1,5 @@
 import type { ComponentChildren, JSX } from "preact";
+import { useId } from "preact/hooks";
 import { cn } from "./cn";
 
 const spinnerSizes = { xs: "size-4", sm: "size-[18px]", md: "size-[36px]", lg: "size-[64px]" };
@@ -25,9 +26,23 @@ interface LoaderProps extends SpinnerProps {
     readonly style?: JSX.CSSProperties;
 }
 
-export const Loader = ({ size, content, className, style }: LoaderProps) => (
-    <div className={cn("inline-flex items-start", className)} style={style} role="status" aria-label="Lädt">
-        <Spinner size={size} />
-        {content && <span className="ml-3 text-xs leading-[1.5]">{content}</span>}
-    </div>
-);
+export const Loader = ({ size, content, className, style }: LoaderProps) => {
+    const contentId = useId();
+    return (
+        <div
+            className={cn("inline-flex items-start", className)}
+            style={style}
+            role="status"
+            // Named by what it says ("Link wird geprüft …"), as rsuite did; "Lädt" only without text.
+            aria-labelledby={content ? contentId : undefined}
+            aria-label={content ? undefined : "Lädt"}
+        >
+            <Spinner size={size} />
+            {content && (
+                <span id={contentId} className="ml-3 text-xs leading-[1.5]">
+                    {content}
+                </span>
+            )}
+        </div>
+    );
+};

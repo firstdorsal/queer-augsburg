@@ -43,11 +43,6 @@ pub async fn update_meeting(
 ) -> Response {
     let user = require_capability!(state, auth, UserCapabilities::UpdateMeetings);
 
-    let db_auth = crate::interossea::Auth {
-        authenticated_user: auth.authenticated_user.clone(),
-        token: auth.token.clone(),
-        user_assertion: auth.user_assertion.clone(),
-    };
     let database_error = |action: &str, e: &dyn std::fmt::Display| {
         eprintln!(
             "update_meeting {} {action} by {} failed: {e:#}",
@@ -57,7 +52,7 @@ pub async fn update_meeting(
     };
 
     if body.delete == Some(true) {
-        if let Err(e) = state.db.delete_meeting(&body.meeting._id, &db_auth).await {
+        if let Err(e) = state.db.delete_meeting(&body.meeting._id, &user.id).await {
             return database_error("delete", &e);
         }
         return (StatusCode::OK, "Ok").into_response();
@@ -86,7 +81,7 @@ pub async fn update_meeting(
     if !storable_meeting(&meeting) {
         return (StatusCode::UNPROCESSABLE_ENTITY, NUL_CHARACTER).into_response();
     }
-    if let Err(e) = state.db.update_meeting(&mut meeting, &db_auth).await {
+    if let Err(e) = state.db.update_meeting(&mut meeting, &user.id).await {
         return database_error("save", &e);
     }
     Json(meeting.without_private_link()).into_response()

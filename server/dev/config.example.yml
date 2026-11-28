@@ -1,0 +1,52 @@
+# A server for local development, with the own login's dev switches. Copy it to dev/config.yml
+# (gitignored; the server reads it when /config.yml does not exist) and start the server from
+# server/ with the ports from the port registry, never defaults. The database is
+# dev/docker-compose.yml's (see its header); the website is the vite dev server of web/, which
+# proxies /api to this server on the same origin:
+#
+#     export QA_PG_PORT=$(port-registry alloc postgres)
+#     export QA_SERVER_PORT=$(port-registry alloc backend)
+#     export QA_WEB_PORT=$(cd ../web && port-registry alloc frontend)
+#     cp dev/config.example.yml dev/config.yml
+#     cargo run --bin main
+#
+# The `$NAME`s below are replaced by those environment variables at start (variablePrefix).
+#
+# `dev.enabled` adds POST /api/auth/dev_login/ {"email": …}: a session for any address
+# without a mail, for scripts and browser automation. `dev.logMail` prints every login mail,
+# with its link, instead of sending it, so the link flow works without a mail server. Never
+# in a deployment: the template (deployment/templates/config/qa-server.yml) never renders
+# them, and the server listens on the loopback address only here.
+variablePrefix: "$"
+http:
+    internalAddress: "[::1]:$QA_SERVER_PORT"
+
+db:
+    url: postgres://qa:qa@127.0.0.1:$QA_PG_PORT/qa
+
+dev:
+    enabled: true
+    logMail: true
+
+# Not used while dev.logMail is on, but required.
+mail:
+    username: no-reply@example.invalid
+    password: unused
+    smtpServer: localhost
+    fromName: Queer Augsburg
+    fromAddress: no-reply@example.invalid
+    userAgent: qa-dev
+    replyTo: no-reply@example.invalid
+
+services:
+    - id: qa
+      allowedOrigins: [http://localhost:$QA_WEB_PORT]
+
+# Plain http is allowed for loopback hosts only; the session cookie then has no Secure, and
+# the passkeys' relying party is `localhost`.
+uiOrigin: http://localhost:$QA_WEB_PORT
+
+# Capabilities are set on the admin page or by SQL, e.g. for your account after its first
+# login: UPDATE users SET capabilities = enum_range(NULL::user_capability) WHERE email = '…';
+auth:
+    trustedProxies: []

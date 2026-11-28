@@ -1,4 +1,5 @@
 import { Component } from "preact";
+import { AUTH_POLICY, minutesText } from "../auth";
 import { G } from "../types";
 //@ts-ignore
 import weihnachtsbild from "../assets/weihnachten.jpg?w=1000&format=jpg&as=metadata";
@@ -96,20 +97,22 @@ export default class Wir extends Component<WirProps, WirState> {
                             dieser nicht mal dem Vorstand ohne besonders guten Grund angezeigt. Um
                             zum Formular zu gelangen, kannst du <a href="/ich">hier</a> klicken, um
                             per Mail einen Anmeldelink zu erhalten. Nachdem du den Link in der Mail
-                            innerhalb von 10 Minuten angeklickt hast, kommst du in deinen eigenen
-                            Bereich auf unserer Seite. Dort kannst du deine Daten für den Antrag
-                            eintragen. Sollten sich deine Daten künftig ändern kannst du diese im
-                            selben Formular anpassen und speichern. Nach dem Absenden des Antrags
-                            bestätigen wir dir die Annahme per Mail. Der Vorstand entscheidet über
-                            deinen Antrag. Dies kann mitunter länger dauern, da wir einen Safe Space
-                            bei Queer Augsburg wahren wollen. Wir wollen daher sichergehen, dass es
-                            sich um echte Personen handelt, die uns nicht schaden wollen. Dein
-                            Mitgliedsantrag wird daher schneller bearbeitet, wenn du bei einem
-                            unserer Treffen beitrittst. Wenn du bereits bei einem unserer Treffen
-                            warst und in unseren internen WhatsApp- oder Signal-Gruppen bist, gib
-                            bitte deine Handynummer an, mit der du in der Gruppe bist, und trage
-                            unter &quot;Woher kennst du uns?&quot; den jeweiligen Messaging-Dienst
-                            ein: &quot;WhatsApp&quot; oder &quot;Signal&quot;. Anträge auf fördernde
+                            innerhalb von{" "}
+                            {minutesText(AUTH_POLICY.magic_link_lifetime_ms, "einer Minute")}{" "}
+                            angeklickt hast, kommst du in deinen eigenen Bereich auf unserer Seite.
+                            Dort kannst du deine Daten für den Antrag eintragen. Sollten sich deine
+                            Daten künftig ändern kannst du diese im selben Formular anpassen und
+                            speichern. Nach dem Absenden des Antrags bestätigen wir dir die Annahme
+                            per Mail. Der Vorstand entscheidet über deinen Antrag. Dies kann
+                            mitunter länger dauern, da wir einen Safe Space bei Queer Augsburg
+                            wahren wollen. Wir wollen daher sichergehen, dass es sich um echte
+                            Personen handelt, die uns nicht schaden wollen. Dein Mitgliedsantrag
+                            wird daher schneller bearbeitet, wenn du bei einem unserer Treffen
+                            beitrittst. Wenn du bereits bei einem unserer Treffen warst und in
+                            unseren internen WhatsApp- oder Signal-Gruppen bist, gib bitte deine
+                            Handynummer an, mit der du in der Gruppe bist, und trage unter
+                            &quot;Woher kennst du uns?&quot; den jeweiligen Messaging-Dienst ein:
+                            &quot;WhatsApp&quot; oder &quot;Signal&quot;. Anträge auf fördernde
                             Mitgliedschaft nehmen wir in der Regel schneller an.
                         </p>
                         <p className="max-w-[640px]">

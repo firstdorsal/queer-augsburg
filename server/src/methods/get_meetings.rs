@@ -92,7 +92,7 @@ pub async fn get_meetings(
 
     // Planned meetings require UpdateMeetings capability
     if meeting_type == MeetingTypeQuery::Planned {
-        let has_capability = match &auth.authenticated_user {
+        let has_capability = match auth.user_id() {
             Some(user_id) => match state.db.get_user(user_id).await {
                 Ok(Some(user)) => user
                     .capabilities

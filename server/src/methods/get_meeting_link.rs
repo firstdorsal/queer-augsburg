@@ -59,7 +59,7 @@ pub async fn get_meeting_link(
             return database_error();
         }
     };
-    let user = match auth.authenticated_user.as_deref() {
+    let user = match auth.user_id() {
         Some(user_id) => match state.db.get_user(user_id).await {
             Ok(user) => user,
             Err(e) => {
@@ -73,11 +73,7 @@ pub async fn get_meeting_link(
         None => None,
     };
 
-    match link_access(
-        meeting.as_ref(),
-        auth.authenticated_user.is_some(),
-        user.as_ref(),
-    ) {
+    match link_access(meeting.as_ref(), auth.user_id().is_some(), user.as_ref()) {
         LinkAccess::Granted(url) => {
             (no_store(), Json(MeetingLinkResponseBody { url })).into_response()
         }

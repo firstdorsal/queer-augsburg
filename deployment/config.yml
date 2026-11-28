@@ -5,6 +5,12 @@ reverseProxy:
     network: rp
     compressApi: false
     redirectWww: false
+    # No `trustedProxies` here, on purpose: the peers whose X-Forwarded-For the server
+    # believes for its login rate limits. A config.yml without it does not render, so a
+    # production copy that lost its line fails instead of trusting every Docker bridge.
+    # Production's own copy names traefik's pinned address on rp:
+    #     trustedProxies: ["192.168.160.27/32"]
+    # (README "The own login"); start.sh adds the local value for routing: local.
 
 tls: false
 

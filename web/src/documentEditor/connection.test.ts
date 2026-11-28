@@ -18,9 +18,9 @@ describe("closeAction", () => {
         expect(reconnectsByItself(code)).toBe(false);
     });
 
-    it("renews the session on 4401 and on a failed connection", () => {
-        expect(closeAction(4401)).toEqual({ kind: "renew" });
-        expect(closeAction(1006)).toEqual({ kind: "renew" });
+    it("checks the session on 4401 and on a failed connection", () => {
+        expect(closeAction(4401)).toEqual({ kind: "checkSession" });
+        expect(closeAction(1006)).toEqual({ kind: "checkSession" });
         expect(reconnectsByItself(1006)).toBe(false);
     });
 

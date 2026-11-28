@@ -1,0 +1,7 @@
+Hallo,
+
+zu deinem Konto bei Queer Augsburg wurde am {{ date }} um {{ time }} Uhr der Passkey „{{ name }}“ hinzugefügt.
+
+Warst du das nicht? Melde dich unter {{ ui_origin }}/login an, lösche den Passkey unter {{ ui_origin }}/ich und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.
+
+Queer Augsburg e.V.

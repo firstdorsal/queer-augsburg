@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT f.email AS \"folded!\", u._id AS \"user_id?\",\n                c.passkey AS \"passkey?: Json<Passkey>\"\n            FROM (SELECT fold_login_email($1) COLLATE \"C\" AS email) f\n                LEFT JOIN users u ON u.email = f.email\n                LEFT JOIN webauthn_credentials c ON c.user_id = u._id\n            ORDER BY c.created_at DESC, c._id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "folded!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "passkey?: Json<Passkey>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "webauthn_credentials",
+            "name": "passkey"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "f5d30123452c510a9912a05059294ed61a17e4c13bf7e52591dd568787008e74"
+}

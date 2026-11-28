@@ -2,13 +2,17 @@ image: docker:latest
 
 stages:
     - test
+    - docker-tag
     - docker-build
 # v1 tests run before the image builds; a failing test stops the pipeline before any
-# image is pushed. The web tests also read shared fixtures from server/ (validation and
-# place name cases, the places migration) and the compose template, so the web job needs the
-# full checkout.
-# Images are built only on the default branch: every build is pushed as :latest (what
-# turing pulls) and as :<short sha> (to roll back to).
+# image is pushed. The web tests also read shared fixtures from server/ (validation, place
+# name and redirect cases, the places migration), the compose template and the web and server
+# config templates, so the web job needs the full checkout.
+# Images are built only by pushes to the default branch: every build is pushed as :latest (what
+# turing pulls) and as :<short sha> (to roll back to, and what the own login's runbook pins a
+# release by). Scheduled, manual and API pipelines never build: `changes` is always true in
+# them, and a rebuild would replace the image a :<short sha> named. docker-tag-* refuses a
+# :<short sha> that Docker Hub already has. deployment/tests/ci-config.sh checks this file.
 test-server:
     stage: test
     image: rust:1
@@ -29,29 +33,60 @@ test-server:
         # The query macros compile against this database (migrated below), and
         # `cargo sqlx prepare --check` compares the result with the committed server/.sqlx/.
         DATABASE_URL: postgres://postgres:ci@postgres/postgres
+        # Inside the project, so the cache below can keep the crate downloads and sqlx-cli.
+        CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+        SQLX_CLI_VERSION: "0.9.0"
+    cache:
+        # sqlx-cli, built once per version instead of in every job (cargo install finds it in
+        # .crates.toml and skips the build).
+        - key: sqlx-cli-$SQLX_CLI_VERSION
+          paths:
+              - .cargo-home/bin/
+              - .cargo-home/.crates.toml
+              - .cargo-home/.crates2.json
+        # The crate downloads of the locked dependencies.
+        - key:
+              files:
+                  - server/Cargo.lock
+          paths:
+              - .cargo-home/registry/index/
+              - .cargo-home/registry/cache/
+              - .cargo-home/git/db/
     rules:
         - changes:
             - server/**/*
             - web/src/apiTypes/**/*
+            # tests/auth_store.rs runs the deletion of "Going back" step 1 from this script.
+            - deployment/own-auth/back1-old-server.sh
+            # Day step 4 requires the server's start lines word for word, as the server's tests
+            # read them from this script.
+            - deployment/own-auth/day4-server.sh
             - .gitlab-ci.yml
     script:
+        - export PATH="$CARGO_HOME/bin:$PATH"
+        # The CI invariants that server/ changes can break (the feature-gated tests named
+        # below, the files outside server/ that the tests read listed above, the Dockerfiles).
+        - bash deployment/tests/ci-config.sh
         - cd server
-        - cargo install sqlx-cli --version 0.9.0 --no-default-features --features postgres --locked
+        - cargo install sqlx-cli --version "$SQLX_CLI_VERSION" --no-default-features --features postgres --locked
         - sqlx migrate run --source migrations-sql
         # A stale .sqlx/ fails here, not in the image build (which compiles offline against it).
-        - cargo sqlx prepare --check
-        # Both images compile offline against .sqlx/ (server/Dockerfile: `main`;
-        # server/Dockerfile.migrate: the `mongo-source` binaries). The same here for every
-        # target with and without the feature, so a query missing from the cache fails CI,
-        # not the image build or the cutover.
+        # With the feature: import-login-emails (migrate::login_emails) has queries of its own,
+        # which a check without it would call unused.
+        - cargo sqlx prepare --check -- --all-targets --features mongo-source
+        # Both images compile offline against .sqlx/ (server/Dockerfile: `main` and
+        # `change-login-email`; server/Dockerfile.migrate: the `mongo-source` binaries). The same
+        # here for every target with and without the feature, so a query missing from the cache
+        # fails CI, not the image build or the cutover.
         - SQLX_OFFLINE=true cargo check --locked --all-targets
         - SQLX_OFFLINE=true cargo check --locked --all-targets --features mongo-source
         - cargo test --locked
-        # The migrator and the dump anonymizer of the Postgres cutover exist only with the
-        # feature: the migrate::* unit tests, tests/migrator.rs and tests/anonymize_dump.rs
-        # are compiled out of the run above. Until the feature goes (after the rollback
-        # window), every pipeline runs them against the same database.
-        - cargo test --locked --features mongo-source
+        # What the `mongo-source` feature adds, and only that (the run above has every other
+        # test): the migrate::* unit tests and the test files gated on the feature. Until the
+        # feature goes (after the rollback window), every pipeline runs them against the same
+        # database.
+        - 'cargo test --locked --features mongo-source --lib migrate::'
+        - cargo test --locked --features mongo-source --test migrator --test anonymize_dump --test login_emails
         # ts-rs regenerates web/src/apiTypes during the tests; they must be committed.
         - |
             if [ -n "$(git status --porcelain -- ../web/src/apiTypes)" ]; then
@@ -62,9 +97,14 @@ test-server:
 
 # The deployment as production runs it, in the image of qa-pg: pg-init.sql through the image's
 # entrypoint, the schema applied and a later migration run by the role the server connects
-# as, the backup job's dump restored and compared (deployment/tests/postgres.sh), and the
-# operator scripts of the cutover (env-scripts.sh, compare-api.sh). Starts its own server,
-# so no service. postgres.sh fails if this image is not the one the template pins.
+# as, the backup job's dump restored and compared (deployment/tests/postgres.sh), the SQL of
+# the own login's steps on a real database (own-auth-sql.sh), the operator scripts of the
+# cutover (env-scripts.sh, compare-api.sh) and the blocks of its "After the window"
+# (cutover-after-window.sh), the steps of the own login against stand-ins (turing-blocks.sh,
+# own-auth-drill.sh), the template text (templates.sh; its rendered part needs mows-cli and is
+# a merge precondition, deployment/README.md "The own login"), update-deployment.sh, the
+# registry check of the image builds and this file's invariants. Starts its own servers, so no
+# service. postgres.sh fails if this image is not the one the template pins.
 test-deployment:
     stage: test
     image:
@@ -74,12 +114,32 @@ test-deployment:
         - changes:
             - deployment/**/*
             - server/migrations-sql/**/*
+            # Read by deployment/tests: the stop settings (server-stop.sh), the name of the
+            # backup archives (turing-blocks.sh) and the privacy notice O1 checks for the
+            # owner's placeholders (own-auth-drill.sh).
+            - server/Dockerfile
+            - server/src/main.rs
+            - backup/src/backup_script.py
+            - web/src/pages/Impressum.tsx
             - .gitlab-ci.yml
     script:
-        - apk add --no-cache jq
+        # coreutils: the own login's steps use GNU sha384sum, `sha256sum --quiet` and
+        # `date +%N`, as turing has them (busybox has none of them); git: update-deployment.sh.
+        - apk add --no-cache jq coreutils git
         - bash deployment/tests/postgres.sh
+        - bash deployment/tests/own-auth-sql.sh
         - bash deployment/tests/env-scripts.sh
         - bash deployment/tests/compare-api.sh
+        - bash deployment/tests/cutover-after-window.sh
+        - bash deployment/tests/turing-blocks.sh
+        - bash deployment/tests/own-auth-drill.sh
+        - bash deployment/tests/templates.sh
+        - bash deployment/tests/update-deployment.sh
+        - bash deployment/tests/registry-tag-free.sh
+        - bash deployment/tests/ci-config.sh
+        # test-web's rules cover every file outside web/ that the web tests read (test-web
+        # runs the same check, for a web test that starts reading another file).
+        - bash deployment/tests/ci-web-rules.sh
 
 # Advisories appear without any change here, so this also runs in scheduled pipelines. It
 # only warns: a new advisory must not block an unrelated deploy.
@@ -91,6 +151,7 @@ audit-server:
         - if: $CI_PIPELINE_SOURCE == "schedule"
         - changes:
             - server/Cargo.lock
+            - server/.cargo/audit.toml
     script:
         - cargo install cargo-audit --locked
         - cd server
@@ -99,36 +160,87 @@ audit-server:
 test-web:
     stage: test
     image: node:24-alpine
+    cache:
+        # pnpm's store of the locked packages.
+        key:
+            files:
+                - web/pnpm-lock.yaml
+        paths:
+            - .pnpm-store/
     rules:
         - changes:
             - web/**/*
             - server/src/meeting_validation_cases.json
             - server/src/place_key_cases.json
             - server/src/document_validation_cases.json
+            - server/src/redirect_cases.json
+            - server/src/passkey_name_cases.json
+            # Read by src/pages/Impressum.test.ts (the login's tables, which the privacy notice
+            # describes) and src/documents.test.ts (the shutdown time).
+            - server/migrations-sql/0002_own_auth.sql
+            - server/src/main.rs
             - deployment/templates/docker-compose.yml
+            - deployment/templates/config/qa-web.yml
             - server/migrations/**/*
             - .gitlab-ci.yml
     script:
+        # The list above covers every file outside web/ that the web tests read.
+        - apk add --no-cache bash
+        - bash deployment/tests/ci-web-rules.sh
         - cd web
         - corepack enable pnpm
+        - pnpm config set store-dir "$CI_PROJECT_DIR/.pnpm-store"
         - pnpm install --frozen-lockfile
         - pnpm test
+
+# The rules of each image, shared by its tag check and its build: pushes to the default branch
+# that change what goes into the image, never another pipeline source.
+.server-image-rules: &server-image-rules
+    - if: $CI_PIPELINE_SOURCE != "push"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - server/src/**/*
+        - server/.cargo/config.toml
+        - server/.sqlx/**/*
+        - server/migrations-sql/**/*
+        - server/Cargo.toml
+        - server/Cargo.lock
+        - server/Dockerfile
+
+.web-image-rules: &web-image-rules
+    - if: $CI_PIPELINE_SOURCE != "push"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - web/**/*
+
+# A failed check stops the docker-build stage: nothing is pushed over a :<short sha> that
+# exists (deployment/ci/registry-tag-free.sh).
+docker-tag-server:
+    stage: docker-tag
+    image:
+        name: curlimages/curl:8.23.0
+        entrypoint: [""]
+    rules: *server-image-rules
+    script:
+        - sh deployment/ci/registry-tag-free.sh firstdorsal/queer-augsburg-server "$CI_COMMIT_SHORT_SHA"
+
+docker-tag-web:
+    stage: docker-tag
+    image:
+        name: curlimages/curl:8.23.0
+        entrypoint: [""]
+    rules: *web-image-rules
+    script:
+        - sh deployment/ci/registry-tag-free.sh firstdorsal/queer-augsburg-web "$CI_COMMIT_SHORT_SHA"
 
 docker-build-server:
     stage: docker-build
     image:
         name: gcr.io/kaniko-project/executor:debug
         entrypoint: [""]
-    rules:
-        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-          changes:
-            - server/src/**/*
-            - server/.cargo/**/*
-            - server/.sqlx/**/*
-            - server/migrations-sql/**/*
-            - server/Cargo.toml
-            - server/Cargo.lock
-            - server/Dockerfile
+    rules: *server-image-rules
     script:
         - export CI_PUBLIC_REGISTRY=index.docker.io
         - export CI_PRIVATE_REGISTRY=hub.vindelicum.eu
@@ -150,10 +262,7 @@ docker-build-web:
     image:
         name: gcr.io/kaniko-project/executor:debug
         entrypoint: [""]
-    rules:
-        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-          changes:
-            - web/**/*
+    rules: *web-image-rules
     script:
         - export CI_PUBLIC_REGISTRY=index.docker.io
         - export CI_PRIVATE_REGISTRY=hub.vindelicum.eu

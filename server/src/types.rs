@@ -953,6 +953,45 @@ pub(crate) fn stored_test_meeting() -> Meeting {
 mod tests {
     use super::*;
 
+    /// The web checks the passkey options against these generated types, so a type that
+    /// spells a value differently from serde refuses every real answer.
+    #[test]
+    fn the_web_types_of_the_passkey_values_are_what_the_server_sends() {
+        fn sent_as_typed<T: TS + Serialize>(values: &[T]) {
+            let declaration = T::decl();
+            for value in values {
+                let sent = serde_json::to_string(value).unwrap();
+                assert!(declaration.contains(&sent), "{declaration} lacks {sent}");
+            }
+            assert_eq!(
+                declaration.matches('"').count(),
+                2 * values.len(),
+                "{declaration} has other values"
+            );
+        }
+        sent_as_typed(&[
+            PasskeyCredentialProtection::UserVerificationOptional,
+            PasskeyCredentialProtection::UserVerificationOptionalWithCredentialIdList,
+            PasskeyCredentialProtection::UserVerificationRequired,
+        ]);
+        sent_as_typed(&[
+            PasskeyUserVerification::Required,
+            PasskeyUserVerification::Preferred,
+            PasskeyUserVerification::Discouraged,
+        ]);
+        sent_as_typed(&[
+            PasskeyResidentKey::Discouraged,
+            PasskeyResidentKey::Preferred,
+            PasskeyResidentKey::Required,
+        ]);
+        sent_as_typed(&[
+            PasskeyAttestation::None,
+            PasskeyAttestation::Indirect,
+            PasskeyAttestation::Direct,
+        ]);
+        sent_as_typed(&[PasskeyCredentialType::PublicKey]);
+    }
+
     #[test]
     fn stored_meetings_without_the_new_field_are_saved_with_it() {
         let meeting = stored_test_meeting();
@@ -1101,4 +1140,402 @@ mod tests {
             "{err}"
         );
     }
+}
+
+// The own login: bodies of the routes under /api/auth/. ---------------------------------------
+
+/// What went wrong in a route under `/api/auth/` or at the origin guard. The web handles some
+/// codes itself and shows `message` for the others.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthErrorCode {
+    NoSession,
+    InvalidEmail,
+    InvalidRedirect,
+    RateLimited,
+    LinkInvalid,
+    LinkExpired,
+    LinkUsed,
+    CeremonyInvalid,
+    PasskeyRejected,
+    PasskeyExists,
+    TooManyPasskeys,
+    InvalidName,
+    NotFound,
+    OriginRejected,
+    Internal,
+    /// Adding a passkey needs a login of the last 15 minutes.
+    ReauthRequired,
+    /// The link's address is the contact address of a member whose account has no login
+    /// email: the board sets it, a new empty account would split the member.
+    AccountNeedsBoard,
+    /// The request is not one of the route: no JSON body of the route's shape, or no such
+    /// route. A page of an older or newer web than the server sends it.
+    InvalidRequest,
+}
+
+/// Error body of every route under `/api/auth/` and of the origin guard. `message` is German
+/// and meant for the member. A 429 also carries `Retry-After` in seconds.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct AuthErrorBody {
+    pub code: AuthErrorCode,
+    pub message: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct MagicLinkRequestBody {
+    pub email: String,
+    /// A path of the website to go to after the login; `null` is `/ich`.
+    pub redirect_to: Option<String>,
+}
+
+/// The token from the link's fragment (`#token=…`), for inspect and verify.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct MagicLinkTokenBody {
+    pub token: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct MagicLinkInspectResponseBody {
+    /// The login email the link was sent to, lower case.
+    pub email: String,
+    /// `false`: opening the link creates the account.
+    pub account_exists: bool,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct MagicLinkVerifyResponseBody {
+    /// The path the link was requested for.
+    pub redirect_to: String,
+    /// The account was created by this login.
+    pub created: bool,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyLoginStartRequestBody {
+    /// `null`: the browser offers the passkeys it has for this site (discoverable). An
+    /// address: its passkeys, security keys included (email first).
+    pub email: Option<String>,
+}
+
+/// The start of a passkey login: the ceremony to finish, and the `publicKey` member of the
+/// WebAuthn request options, as `@simplewebauthn/browser` takes it (`optionsJSON`).
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyLoginStartResponseBody {
+    pub ceremony_id: String,
+    pub options: PasskeyRequestOptions,
+}
+
+/// The start of a passkey registration: the ceremony to finish, and the `publicKey` member of
+/// the WebAuthn creation options, as `@simplewebauthn/browser` takes it (`optionsJSON`).
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyRegisterStartResponseBody {
+    pub ceremony_id: String,
+    pub options: PasskeyCreationOptions,
+}
+
+/// `PublicKeyCredentialRequestOptionsJSON`, the members a passkey login uses. Byte strings
+/// are base64url without padding.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRequestOptions {
+    pub challenge: String,
+    /// Milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+    pub rp_id: String,
+    /// Empty for a discoverable login: the browser offers the passkeys it has for the site.
+    pub allow_credentials: Vec<PasskeyDescriptor>,
+    pub user_verification: PasskeyUserVerification,
+}
+
+/// `PublicKeyCredentialCreationOptionsJSON`, the members a passkey registration uses.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyCreationOptions {
+    pub rp: PasskeyRelyingParty,
+    pub user: PasskeyUser,
+    pub challenge: String,
+    pub pub_key_cred_params: Vec<PasskeyAlgorithm>,
+    /// Milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+    /// The passkeys the account has already, which the authenticator must not make again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_credentials: Option<Vec<PasskeyDescriptor>>,
+    pub authenticator_selection: PasskeyAuthenticatorSelection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<PasskeyAttestation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<PasskeyRegistrationExtensions>,
+}
+
+/// A credential named in a ceremony. No `transports`: an email-first login names decoys,
+/// which have none, so no real entry may have them either.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyDescriptor {
+    #[serde(rename = "type")]
+    pub type_: PasskeyCredentialType,
+    pub id: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub enum PasskeyCredentialType {
+    #[serde(rename = "public-key")]
+    PublicKey,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyUserVerification {
+    Required,
+    Preferred,
+    Discouraged,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyRelyingParty {
+    pub name: String,
+    pub id: String,
+}
+
+/// The account as the authenticator keeps it: the user handle (base64url) and the login
+/// email as name and display name.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyUser {
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+}
+
+/// A signature algorithm the server takes, by its COSE number.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyAlgorithm {
+    #[serde(rename = "type")]
+    pub type_: PasskeyCredentialType,
+    #[ts(type = "number")]
+    pub alg: i64,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyAuthenticatorSelection {
+    pub resident_key: PasskeyResidentKey,
+    pub require_resident_key: bool,
+    pub user_verification: PasskeyUserVerification,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyResidentKey {
+    Discouraged,
+    Preferred,
+    Required,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyAttestation {
+    None,
+    Indirect,
+    Direct,
+}
+
+/// The registration extensions webauthn-rs asks for (`credProtect`, `uvm`, `credProps`).
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRegistrationExtensions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_protection_policy: Option<PasskeyCredentialProtection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforce_credential_protection_policy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uvm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cred_props: Option<bool>,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+// Each value is spelled out: ts-rs 7 lower-cases variants under `rename_all = "camelCase"`,
+// so the web type would not match what serde sends.
+pub enum PasskeyCredentialProtection {
+    #[serde(rename = "userVerificationOptional")]
+    UserVerificationOptional,
+    #[serde(rename = "userVerificationOptionalWithCredentialIDList")]
+    UserVerificationOptionalWithCredentialIdList,
+    #[serde(rename = "userVerificationRequired")]
+    UserVerificationRequired,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Clone)]
+pub struct PasskeyLoginFinishRequestBody {
+    pub ceremony_id: String,
+    /// `AuthenticationResponseJSON` of `@simplewebauthn/browser`.
+    #[ts(type = "unknown")]
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Clone)]
+pub struct PasskeyRegisterFinishRequestBody {
+    pub ceremony_id: String,
+    /// `RegistrationResponseJSON` of `@simplewebauthn/browser`.
+    #[ts(type = "unknown")]
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
+    /// 1 to 64 characters after trimming, no control characters.
+    pub name: String,
+}
+
+/// How a session was made. Labels are the Postgres enum `session_method`'s.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Hash, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "session_method")]
+pub enum SessionMethod {
+    MagicLink,
+    Passkey,
+    /// `POST /api/auth/dev_login/`, only on a server with `dev.enabled`.
+    Dev,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct SessionResponseBody {
+    pub user_id: String,
+    /// The login email; `null` only if it was removed by hand after the login.
+    pub email: Option<String>,
+    pub method: SessionMethod,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// When the session ends unless used before (sliding), never after its absolute end.
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    /// How much longer the login counts as recent, by the server's clock: until then, steps
+    /// that need a recent login (adding a passkey) work without logging in again. 0 once it
+    /// does not.
+    #[ts(type = "number")]
+    pub recent_login_left_ms: i64,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub name: String,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number | null")]
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeysResponseBody {
+    /// Newest first.
+    pub passkeys: Vec<PasskeyInfo>,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyResponseBody {
+    pub passkey: PasskeyInfo,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyRenameRequestBody {
+    pub id: String,
+    /// 1 to 64 characters after trimming, no control characters.
+    pub name: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeyDeleteRequestBody {
+    pub id: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct DevLoginRequestBody {
+    pub email: String,
+}
+
+/// What became of the login email of a member the board created.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub enum AdminCreateMemberLoginEmail {
+    /// The contact address is the login email now, unverified until a link to it is opened.
+    Set,
+    /// Another account has the contact address as login email; the member has none.
+    Taken,
+    /// The contact address cannot receive our mail; the member has no login email.
+    Unusable,
+}
+
+/// `POST /api/admin_create_member/`: the new member, and what became of its login email.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct AdminCreateMemberResponseBody {
+    pub user_id: String,
+    pub login_email: AdminCreateMemberLoginEmail,
 }

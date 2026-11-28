@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET webauthn_user_id = $2 WHERE _id = $1 AND webauthn_user_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "56eccfffb092538855ee67b71d13426acf52186b9d10d9279ae9dd82068d0914"
+}

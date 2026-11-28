@@ -10,6 +10,7 @@
 // through /proc/self/mem, and what the build environment adds.
 #![deny(unsafe_code)]
 
+pub mod auth;
 #[allow(unsafe_code)]
 pub mod capped_allocator;
 pub mod config;
@@ -18,23 +19,27 @@ pub mod document_rooms;
 pub mod document_rules;
 pub mod document_search;
 pub mod extractors;
-pub mod interossea;
 pub mod macros;
 pub mod meeting_validation;
-// The MongoDB → Postgres migrator and the dump anonymizer (research-postgres §4); only in
-// the `migrate-from-mongo` and `anonymize-dump` binaries.
+// The MongoDB → Postgres migrator and the dump anonymizer, and the login-email import of the own
+// login; only in the `migrate-from-mongo`, `anonymize-dump` and `import-login-emails` binaries.
 #[cfg(feature = "mongo-source")]
 pub mod migrate;
 pub mod place_rules;
+pub mod router;
 pub mod state;
 pub mod types;
 pub mod utils;
 
 pub mod methods {
     pub mod admin_create_member;
+    pub mod auth_dev;
+    pub mod auth_legacy;
+    pub mod auth_magic_link;
+    pub mod auth_passkeys;
+    pub mod auth_session;
     pub mod confirm_send_email;
     pub mod create_meetings;
-    pub mod create_own_user;
     pub mod document_groups;
     pub mod document_sync;
     pub mod documents;

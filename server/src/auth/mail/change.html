@@ -1,0 +1,1 @@
+am {{ change.date }} um {{ change.time }} Uhr: {% match change.what %}{% when What::Passkey { name, verb } %}Passkey „{{ name }}“ {{ verb }}{% when What::LoginEmail %}Anmelde-E-Mail-Adresse geändert{% endmatch %}

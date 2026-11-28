@@ -1,5 +1,6 @@
 # shellcheck shell=bash
 # Sourced by the tests that run blocks of deployment/README.md (env-scripts.sh,
+# cutover-after-window.sh, turing-blocks.sh,
 # cutover-remove-server-docker.sh); not a test of its own. Needs fail() of the test.
 
 # readme_blocks <readme> <dir>: the body of every `ssh root@turing 'bash -s' <<'EOF'` block as
@@ -37,4 +38,24 @@ readme_block() {
     [ -n "$found" ] && [ "$(printf '%s\n' "$found" | wc -l)" = 1 ] ||
         fail "expected one block in the README with a line matching '$2', found: ${found:-none}"
     cp "$found" "$3"
+}
+
+# readme_block_matching <dir> <name> <out> <extended regex>…: copies the one block with a line
+# matching every regex to <out>; none or more than one is a failure. The block must be valid
+# bash (values to fill in, such as <short sha>, as an operator types them) and end with its
+# success line in capitals.
+readme_block_matching() {
+    local dir=$1 name=$2 out=$3 found block regex all last
+    shift 3
+    found=$(for block in "$dir"/*.sh; do
+        all=1
+        for regex in "$@"; do grep -qE -- "$regex" "$block" || all=0; done
+        if [ "$all" = 1 ]; then echo "$block"; fi
+    done)
+    [ -n "$found" ] && [ "$(printf '%s\n' "$found" | wc -l)" = 1 ] ||
+        fail "expected one block '$name' in the README, found: ${found:-none}"
+    cp "$found" "$out"
+    sed -E 's/<[a-z][a-z ]*>/1a2b3c4d/g' "$out" | bash -n || fail "block '$name' is no valid bash"
+    last=$(grep -v '^[[:space:]]*$' "$out" | tail -n 1)
+    [[ $last =~ ^\ *echo\ \"[A-Z]{2,} ]] || fail "block '$name' does not end with its success line: $last"
 }

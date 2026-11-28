@@ -1,4 +1,7 @@
-import { InterosseaClient } from "@firstdorsal/interossea-client";
+import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/browser";
+import type { AdminCreateMemberResponseBody } from "./apiTypes/AdminCreateMemberResponseBody";
+import type { AuthErrorBody } from "./apiTypes/AuthErrorBody";
+import type { AuthErrorCode } from "./apiTypes/AuthErrorCode";
 import { ConfirmSendEmailResponseBody } from "./apiTypes/ConfirmSendEmailResponseBody";
 import type { CreateDocumentGroupRequestBody } from "./apiTypes/CreateDocumentGroupRequestBody";
 import type { CreateDocumentRequestBody } from "./apiTypes/CreateDocumentRequestBody";
@@ -15,6 +18,10 @@ import type { GetDocumentsResponseBody } from "./apiTypes/GetDocumentsResponseBo
 import { GetMeetingsResponseBody } from "./apiTypes/GetMeetingsResponseBody";
 import type { GetPlacesResponseBody } from "./apiTypes/GetPlacesResponseBody";
 import { GetUsersResponseBody } from "./apiTypes/GetUsersResponseBody";
+import type { MagicLinkInspectResponseBody } from "./apiTypes/MagicLinkInspectResponseBody";
+import type { MagicLinkRequestBody } from "./apiTypes/MagicLinkRequestBody";
+import type { MagicLinkTokenBody } from "./apiTypes/MagicLinkTokenBody";
+import type { MagicLinkVerifyResponseBody } from "./apiTypes/MagicLinkVerifyResponseBody";
 import { Meeting } from "./apiTypes/Meeting";
 import type { MeetingLinkResponseBody } from "./apiTypes/MeetingLinkResponseBody";
 import { MeetingTypeQuery } from "./apiTypes/MeetingTypeQuery";
@@ -22,14 +29,38 @@ import { MembershipStatus } from "./apiTypes/MembershipStatus";
 import type { NewMeeting } from "./apiTypes/NewMeeting";
 import type { OrderDocumentGroupsRequestBody } from "./apiTypes/OrderDocumentGroupsRequestBody";
 import type { OrderGroupDocumentsRequestBody } from "./apiTypes/OrderGroupDocumentsRequestBody";
+import type { PasskeyDeleteRequestBody } from "./apiTypes/PasskeyDeleteRequestBody";
+import type { PasskeyInfo } from "./apiTypes/PasskeyInfo";
+import type { PasskeyLoginFinishRequestBody } from "./apiTypes/PasskeyLoginFinishRequestBody";
+import type { PasskeyLoginStartRequestBody } from "./apiTypes/PasskeyLoginStartRequestBody";
+import type { PasskeyLoginStartResponseBody } from "./apiTypes/PasskeyLoginStartResponseBody";
+import type { PasskeyRegisterFinishRequestBody } from "./apiTypes/PasskeyRegisterFinishRequestBody";
+import type { PasskeyRegisterStartResponseBody } from "./apiTypes/PasskeyRegisterStartResponseBody";
+import type { PasskeyRenameRequestBody } from "./apiTypes/PasskeyRenameRequestBody";
+import type { PasskeyResponseBody } from "./apiTypes/PasskeyResponseBody";
+import type { PasskeysResponseBody } from "./apiTypes/PasskeysResponseBody";
 import type { Place } from "./apiTypes/Place";
 import type { RenameDocumentGroupRequestBody } from "./apiTypes/RenameDocumentGroupRequestBody";
 import type { SearchDocumentsResponseBody } from "./apiTypes/SearchDocumentsResponseBody";
 import { SendEmailPreviewResponseBody } from "./apiTypes/SendEmailPreviewResponseBody";
+import type { SessionResponseBody } from "./apiTypes/SessionResponseBody";
 import type { SetDocumentGroupsRequestBody } from "./apiTypes/SetDocumentGroupsRequestBody";
 import { SubmittedMember } from "./apiTypes/SubmittedMember";
 import { User } from "./apiTypes/User";
 import type { WikiDocument } from "./apiTypes/WikiDocument";
+import { isAuthErrorCode, NETWORK_MESSAGE, OUTDATED_MESSAGE } from "./auth";
+import { isLoginStart, isRegisterStart } from "./passkeyOptions";
+
+/** Whose meetings the cache holds: a user id, or "" for nobody logged in. */
+export const MEETINGS_CACHE_OWNER = "meetings_cache_owner";
+
+/** The localStorage key of the meetings cache of one type. */
+export const meetingsCacheKey = (meeting_type: MeetingTypeQuery): string =>
+    // v4: meetings have place_to_be_announced (v3: place_id/online, optional location).
+    `meetings_cache_v4_${meeting_type}`;
+
+/** How long the editor waits for the session check before it counts as unanswered. */
+const SESSION_CHECK_TIMEOUT_MS = 3_000;
 
 interface MeetingsCache {
     meetings: Meeting[];
@@ -61,53 +92,120 @@ export type CreateMeetingsResult =
           readonly message: string;
       };
 
+/**
+ * `network`: no answer at all. `outdated`: the server does not know the route (a plain 404),
+ * so this bundle is newer than the server. `unexpected`: an answer without a known error code.
+ */
+export type AuthFailure = {
+    readonly ok: false;
+    readonly code: AuthErrorCode | "network" | "outdated" | "unexpected";
+    /** 0 without an answer. */
+    readonly status: number;
+    /** German text for the member. */
+    readonly message: string;
+    /** Seconds from `Retry-After` of a 429. */
+    readonly retryAfter: number | null;
+};
+
+export type AuthResult<T> = ({ readonly ok: true } & T) | AuthFailure;
+
+/**
+ * Who is logged in. `loggedOut` only when the server says so; `unreachable` when it gave no
+ * usable answer (offline, a restart), which says nothing about the session.
+ */
+export type OwnAccount =
+    | { readonly state: "loggedIn"; readonly user: User }
+    | { readonly state: "loggedOut" }
+    | { readonly state: "unreachable" };
+export type AccountState = OwnAccount["state"];
+
+/**
+ * The session as the editor's check sees it: `loggedOut` only when the server says so
+ * (`no_session`); `unreachable` for no or another answer, e.g. during a server restart.
+ */
+export type SessionCheck = "live" | "loggedOut" | "unreachable";
+
+/** Whose the meetings cache is after `account` (see `QaClient.settleMeetingsCache`). */
+export const meetingsCacheOwner = (account: OwnAccount): string | null =>
+    account.state === "loggedIn" ? account.user._id : account.state === "loggedOut" ? "" : null;
+
+const authFailure = (
+    code: AuthFailure["code"],
+    status: number,
+    message: string,
+    retryAfter: number | null = null
+): AuthFailure => ({ ok: false, code, status, message, retryAfter });
+
+const unexpectedMessage = (status: number) =>
+    `Unerwartete Antwort vom Server (Fehler ${status}). Bitte versuche es später noch einmal.`;
+
+/** A success whose body is not what the route answers. */
+const malformedAnswer = (
+    path: string,
+    answer: { readonly body: unknown; readonly status: number }
+): AuthFailure => {
+    console.error(`/api/auth/${path}/ answered something else:`, answer.body);
+    return authFailure("unexpected", answer.status, unexpectedMessage(answer.status));
+};
+
+/**
+ * Asks the browser to look for a new service worker at once. A bundle that the server does not
+ * fit is served by the active service worker; the one of the server's own version takes over
+ * only after the browser checked for it and installed its precache, so checking now makes the
+ * reload that `OUTDATED_MESSAGE` asks for load the right bundle sooner. Never throws.
+ */
+export const checkForNewServiceWorker = async (
+    container: Pick<ServiceWorkerContainer, "getRegistration"> | undefined = typeof navigator ===
+    "undefined"
+        ? undefined
+        : navigator.serviceWorker
+): Promise<void> => {
+    try {
+        await (await container?.getRegistration())?.update();
+    } catch (error) {
+        console.error("Checking for a new service worker failed:", error);
+    }
+};
+
+const retryAfterSeconds = (res: Response): number | null => {
+    const value = res.headers.get("Retry-After");
+    return value !== null && /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
+};
+
 export class QaClient {
-    interosseaClient: InterosseaClient;
     qaEndpoint: string;
-    private skipInterossea: boolean;
 
-    constructor(
-        qaEndpoint: string,
-        interosseaServerEndpoint: string,
-        interosseaWebEndpoint: string,
-        applicationName: string,
-        skipInterossea: boolean = false
-    ) {
+    /** Bumped whenever the meetings cache is dropped, so a fetch begun before does not write
+     * the old state back. */
+    private meetingsCacheGeneration = 0;
+    private meetingsCacheSettled: () => void = () => {};
+    /** Resolves at the first `settleMeetingsCache`: until then nobody knows whose cache it is,
+     * so `get_meetings` does not read it. */
+    private meetingsCacheOwnerKnown = new Promise<void>((resolve) => {
+        this.meetingsCacheSettled = resolve;
+    });
+
+    constructor(qaEndpoint: string) {
         this.qaEndpoint = qaEndpoint;
-
-        this.skipInterossea = skipInterossea;
-        this.interosseaClient = new InterosseaClient(
-            interosseaServerEndpoint,
-            interosseaWebEndpoint,
-            this.qaEndpoint,
-            applicationName,
-            skipInterossea
-        );
     }
 
     init = async () => {
         // Caches of older versions have an older meeting shape.
-        const current = [this.getMeetingsCacheKey("Active"), this.getMeetingsCacheKey("Planned")];
+        const current = [
+            meetingsCacheKey("Active"),
+            meetingsCacheKey("Planned"),
+            MEETINGS_CACHE_OWNER
+        ];
         Object.keys(localStorage)
             .filter((key) => key.startsWith("meetings_cache_") && !current.includes(key))
             .forEach((key) => localStorage.removeItem(key));
-        await this.interosseaClient.init();
-    };
-
-    /**
-     * Get the cache key for a meeting type
-     */
-    private getMeetingsCacheKey = (meeting_type: MeetingTypeQuery): string => {
-        // v4: meetings have place_to_be_announced (v3: place_id/online, optional location).
-        return `meetings_cache_v4_${meeting_type}`;
     };
 
     /**
      * Get cached meetings for a type, or null if not cached
      */
     private getCachedMeetings = (meeting_type: MeetingTypeQuery): MeetingsCache | null => {
-        const cacheKey = this.getMeetingsCacheKey(meeting_type);
-        const cached = localStorage.getItem(cacheKey);
+        const cached = localStorage.getItem(meetingsCacheKey(meeting_type));
         if (!cached) return null;
         try {
             return JSON.parse(cached) as MeetingsCache;
@@ -123,9 +221,12 @@ export class QaClient {
         meeting_type: MeetingTypeQuery,
         meetings: Meeting[],
         total_count: number,
-        last_updated: number | null
+        last_updated: number | null,
+        generation: number
     ): void => {
-        const cacheKey = this.getMeetingsCacheKey(meeting_type);
+        // Dropped since this fetch began (logout, another account, a change): stays dropped.
+        if (generation !== this.meetingsCacheGeneration) return;
+        const cacheKey = meetingsCacheKey(meeting_type);
         const cache: MeetingsCache = {
             meetings,
             total_count,
@@ -143,11 +244,33 @@ export class QaClient {
      * Invalidate the meetings cache for a specific type or all types
      */
     invalidateMeetingsCache = (meeting_type?: MeetingTypeQuery): void => {
+        this.meetingsCacheGeneration++;
         if (meeting_type) {
-            localStorage.removeItem(this.getMeetingsCacheKey(meeting_type));
+            localStorage.removeItem(meetingsCacheKey(meeting_type));
         } else {
-            localStorage.removeItem(this.getMeetingsCacheKey("Active"));
-            localStorage.removeItem(this.getMeetingsCacheKey("Planned"));
+            localStorage.removeItem(meetingsCacheKey("Active"));
+            localStorage.removeItem(meetingsCacheKey("Planned"));
+        }
+    };
+
+    /**
+     * Says whose meetings the cache may serve: `owner` is the logged-in user's id, "" for
+     * nobody, null when the server could not tell (offline: the cache stays as it is). The
+     * cache holds what the server showed its owner (planned meetings for editors,
+     * members-only links for members), so the cache of anyone else is dropped: after a
+     * logout, an expired session or another login on this device.
+     */
+    settleMeetingsCache = (owner: string | null): void => {
+        try {
+            if (owner !== null && localStorage.getItem(MEETINGS_CACHE_OWNER) !== owner) {
+                this.invalidateMeetingsCache();
+                localStorage.setItem(MEETINGS_CACHE_OWNER, owner);
+            }
+        } catch (error) {
+            // Without storage there is no cache to protect either.
+            console.warn("Meetings cache unavailable:", error);
+        } finally {
+            this.meetingsCacheSettled();
         }
     };
 
@@ -270,6 +393,7 @@ export class QaClient {
                 return await this.fetchMeetings(meeting_type, from_index, limit);
             } catch (error) {
                 // Try to return cached data if available (offline support)
+                await this.meetingsCacheOwnerKnown;
                 const cached = this.getCachedMeetings(meeting_type);
                 if (cached) {
                     const startIdx = from_index;
@@ -289,7 +413,10 @@ export class QaClient {
             }
         }
 
-        // PWA mode: cache all meetings and use delta sync
+        // PWA mode: cache all meetings and use delta sync. The cache is read once its owner is
+        // known (one request to get_own_user, made by App at the same time).
+        await this.meetingsCacheOwnerKnown;
+        const generation = this.meetingsCacheGeneration;
         const cached = this.getCachedMeetings(meeting_type);
 
         try {
@@ -317,7 +444,8 @@ export class QaClient {
                         meeting_type,
                         updatedCache.meetings,
                         updatedCache.total_count,
-                        updatedCache.last_updated
+                        updatedCache.last_updated,
+                        generation
                     );
                 } else if (deltaResponse.selected_total_count !== cached.total_count) {
                     // Count mismatch but no updates - something's wrong, do full refresh
@@ -327,7 +455,8 @@ export class QaClient {
                         meeting_type,
                         fullResponse.meetings,
                         fullResponse.selected_total_count,
-                        fullLastUpdated
+                        fullLastUpdated,
+                        generation
                     );
                     updatedCache = {
                         meetings: fullResponse.meetings,
@@ -359,7 +488,8 @@ export class QaClient {
                     meeting_type,
                     response.meetings,
                     response.selected_total_count,
-                    responseLastUpdated
+                    responseLastUpdated,
+                    generation
                 );
 
                 // Return paginated results
@@ -524,27 +654,6 @@ export class QaClient {
         return result.ok ? { ok: true as const, versions: result.body.versions } : result;
     };
 
-    /**
-     * Renews the session for the editor's socket. The login client ignores the answer, but only
-     * a definite 401 means logged out: during a server restart requests simply fail.
-     */
-    renew_session = async (): Promise<"renewed" | "loggedOut" | "offline"> => {
-        if (this.skipInterossea) return "renewed";
-        try {
-            const assertion = await this.interosseaClient.get_user_assertion();
-            const res = await fetch(`${this.qaEndpoint}/api/get_session_cookie/`, {
-                method: "POST",
-                credentials: "include",
-                headers: { InterosseaUserAssertion: assertion },
-                signal: AbortSignal.timeout(3_000)
-            });
-            if (res.status === 401) return "loggedOut";
-            return res.ok ? "renewed" : "offline";
-        } catch {
-            return "offline";
-        }
-    };
-
     /** POSTs a change that answers with the new list. */
     private changeDocuments = async <T>(endpoint: string, body: T) => {
         const result = await this.sendJson(`${this.qaEndpoint}/api/${endpoint}/`, body);
@@ -698,30 +807,64 @@ export class QaClient {
         return success;
     };
 
-    create_own_user = async () => {
-        const res = await fetch(`${this.qaEndpoint}/api/create_own_user/`, {
-            method: "POST",
-            credentials: "include"
-        });
-        const success = res.status === 200;
-        return success;
+    /**
+     * Creates a member from the board's JSON. 201 says what became of the login email; any
+     * other answer created nothing and carries the server's text (or none).
+     */
+    admin_create_member = async (
+        newMember: string
+    ): Promise<
+        | ({ readonly ok: true } & AdminCreateMemberResponseBody)
+        | { readonly ok: false; readonly message: string }
+    > => {
+        let res: Response;
+        try {
+            res = await fetch(`${this.qaEndpoint}/api/admin_create_member/`, {
+                method: "POST",
+                credentials: "include",
+                headers: { "Content-Type": "application/json" },
+                body: newMember
+            });
+        } catch (error) {
+            console.error("POST /api/admin_create_member/ failed:", error);
+            return { ok: false, message: "Keine Antwort vom Server." };
+        }
+        if (res.status !== 201) {
+            const text = await res.text().catch(() => "");
+            return { ok: false, message: text || `Fehler ${res.status}` };
+        }
+        const body = (await res.json().catch(() => null)) as AdminCreateMemberResponseBody | null;
+        if (
+            typeof body?.user_id !== "string" ||
+            !["Set", "Taken", "Unusable"].includes(body.login_email)
+        ) {
+            return {
+                ok: false,
+                message:
+                    "Das Mitglied wurde angelegt, aber die Antwort des Servers nennt nicht, was aus seiner Anmelde-E-Mail-Adresse wurde."
+            };
+        }
+        return { ok: true, user_id: body.user_id, login_email: body.login_email };
     };
 
-    admin_create_member = async (newMember: string) => {
-        return fetch(`${this.qaEndpoint}/api/admin_create_member/`, {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
-            body: newMember
-        });
-    };
-
-    get_own_user = async () => {
-        const res = await fetch(`${this.qaEndpoint}/api/get_own_user/`, {
-            credentials: "include"
-        });
-        const user: User = await res.json();
-        return user;
+    /**
+     * The logged-in user. Only the server's own "nobody" is `loggedOut`: 401, or 404 for a
+     * session whose user is gone. No answer, an error or an unreadable body is `unreachable`.
+     */
+    own_account = async (): Promise<OwnAccount> => {
+        let res: Response;
+        try {
+            res = await fetch(`${this.qaEndpoint}/api/get_own_user/`, { credentials: "include" });
+        } catch (error) {
+            console.error("GET /api/get_own_user/ failed:", error);
+            return { state: "unreachable" };
+        }
+        if (res.status === 401 || res.status === 404) return { state: "loggedOut" };
+        if (!res.ok) return { state: "unreachable" };
+        const user = (await res.json().catch(() => null)) as User | null;
+        return typeof user?._id === "string"
+            ? { state: "loggedIn", user }
+            : { state: "unreachable" };
     };
 
     update_own_member_data = async (submitted_member: SubmittedMember) => {
@@ -788,5 +931,192 @@ export class QaClient {
             throw new Error(errorText || `HTTP ${res.status}`);
         }
         return res.json();
+    };
+
+    /**
+     * A request to /api/auth/. Never throws: every failure comes back with a code and a German
+     * text, the server's `message`. A code this bundle does not know (a newer server) is
+     * `unexpected` with that text.
+     */
+    private authRequest = async <T>(
+        method: "GET" | "POST",
+        path: string,
+        body?: unknown,
+        signal?: AbortSignal
+    ): Promise<AuthResult<{ body: T; status: number }>> => {
+        let res: Response;
+        try {
+            res = await fetch(`${this.qaEndpoint}/api/auth/${path}/`, {
+                method,
+                credentials: "include",
+                ...(signal === undefined ? {} : { signal }),
+                ...(body === undefined
+                    ? {}
+                    : {
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify(body)
+                      })
+            });
+        } catch (error) {
+            console.error(`${method} /api/auth/${path}/ failed:`, error);
+            return authFailure("network", 0, NETWORK_MESSAGE);
+        }
+        if (res.ok) {
+            if (res.status === 204) return { ok: true, body: undefined as T, status: res.status };
+            try {
+                return { ok: true, body: (await res.json()) as T, status: res.status };
+            } catch {
+                return authFailure("unexpected", res.status, unexpectedMessage(res.status));
+            }
+        }
+        const error = (await res.json().catch(() => null)) as Partial<AuthErrorBody> | null;
+        if (res.status === 404 && error === null) {
+            // Every 404 of the own login is JSON (`not_found`); a plain one is a server from
+            // before it, e.g. after going back, while the service worker still serves this bundle.
+            void checkForNewServiceWorker();
+            return authFailure("outdated", res.status, OUTDATED_MESSAGE);
+        }
+        const retryAfter = res.status === 429 ? retryAfterSeconds(res) : null;
+        const message =
+            typeof error?.message === "string" && error.message !== ""
+                ? error.message
+                : unexpectedMessage(res.status);
+        const code = isAuthErrorCode(error?.code) ? error.code : "unexpected";
+        return authFailure(code, res.status, message, retryAfter);
+    };
+
+    /** The current session with the login email; `no_session` when logged out. */
+    auth_session = async (
+        signal?: AbortSignal
+    ): Promise<AuthResult<{ session: SessionResponseBody }>> => {
+        const result = await this.authRequest<SessionResponseBody>(
+            "GET",
+            "session",
+            undefined,
+            signal
+        );
+        return result.ok ? { ok: true, session: result.body } : result;
+    };
+
+    /**
+     * Whether the session still lives. The editor asks when its socket closed in a way that
+     * may mean the session ended: a refused handshake looks like a lost network.
+     */
+    check_session = async (): Promise<SessionCheck> => {
+        const result = await this.auth_session(AbortSignal.timeout(SESSION_CHECK_TIMEOUT_MS));
+        if (result.ok) return "live";
+        return result.code === "no_session" ? "loggedOut" : "unreachable";
+    };
+
+    /** Mails a login link. Succeeds for every valid address, with or without an account. */
+    request_magic_link = async (
+        email: string,
+        redirect_to: string | null
+    ): Promise<AuthResult<{}>> => {
+        const body: MagicLinkRequestBody = { email, redirect_to };
+        const result = await this.authRequest<unknown>("POST", "magic_link_request", body);
+        return result.ok ? { ok: true } : result;
+    };
+
+    /** Who a link logs in, without using it up. */
+    inspect_magic_link = async (
+        token: string
+    ): Promise<AuthResult<MagicLinkInspectResponseBody>> => {
+        const body: MagicLinkTokenBody = { token };
+        const result = await this.authRequest<MagicLinkInspectResponseBody>(
+            "POST",
+            "magic_link_inspect",
+            body
+        );
+        return result.ok ? { ok: true, ...result.body } : result;
+    };
+
+    /** Uses the link up and logs in (the server sets the session cookie). */
+    verify_magic_link = async (token: string): Promise<AuthResult<MagicLinkVerifyResponseBody>> => {
+        const body: MagicLinkTokenBody = { token };
+        const result = await this.authRequest<MagicLinkVerifyResponseBody>(
+            "POST",
+            "magic_link_verify",
+            body
+        );
+        return result.ok ? { ok: true, ...result.body } : result;
+    };
+
+    /**
+     * Without an email the browser offers every passkey of this site (discoverable). Options
+     * the browser API could not take are `unexpected`, before the browser sees them.
+     */
+    passkey_login_start = async (
+        email: string | null
+    ): Promise<AuthResult<PasskeyLoginStartResponseBody>> => {
+        const body: PasskeyLoginStartRequestBody = { email };
+        const result = await this.authRequest<unknown>("POST", "passkey_login_start", body);
+        if (!result.ok) return result;
+        if (!isLoginStart(result.body)) return malformedAnswer("passkey_login_start", result);
+        return { ok: true, ceremony_id: result.body.ceremony_id, options: result.body.options };
+    };
+
+    passkey_login_finish = async (
+        ceremony_id: string,
+        credential: AuthenticationResponseJSON
+    ): Promise<AuthResult<{}>> => {
+        const body: PasskeyLoginFinishRequestBody = { ceremony_id, credential };
+        const result = await this.authRequest<unknown>("POST", "passkey_login_finish", body);
+        return result.ok ? { ok: true } : result;
+    };
+
+    /** The own passkeys, newest first. */
+    passkeys = async (): Promise<AuthResult<{ passkeys: PasskeyInfo[] }>> => {
+        const result = await this.authRequest<PasskeysResponseBody>("GET", "passkeys");
+        return result.ok ? { ok: true, passkeys: result.body.passkeys } : result;
+    };
+
+    /** Options the browser API could not take are `unexpected`, as for the login. */
+    passkey_register_start = async (): Promise<AuthResult<PasskeyRegisterStartResponseBody>> => {
+        const result = await this.authRequest<unknown>("POST", "passkey_register_start", {});
+        if (!result.ok) return result;
+        if (!isRegisterStart(result.body)) return malformedAnswer("passkey_register_start", result);
+        return { ok: true, ceremony_id: result.body.ceremony_id, options: result.body.options };
+    };
+
+    passkey_register_finish = async (
+        ceremony_id: string,
+        credential: RegistrationResponseJSON,
+        name: string
+    ): Promise<AuthResult<{ passkey: PasskeyInfo }>> => {
+        const body: PasskeyRegisterFinishRequestBody = { ceremony_id, credential, name };
+        const result = await this.authRequest<PasskeyResponseBody>(
+            "POST",
+            "passkey_register_finish",
+            body
+        );
+        return result.ok ? { ok: true, passkey: result.body.passkey } : result;
+    };
+
+    passkey_rename = async (
+        id: string,
+        name: string
+    ): Promise<AuthResult<{ passkey: PasskeyInfo }>> => {
+        const body: PasskeyRenameRequestBody = { id, name };
+        const result = await this.authRequest<PasskeyResponseBody>("POST", "passkey_rename", body);
+        return result.ok ? { ok: true, passkey: result.body.passkey } : result;
+    };
+
+    passkey_delete = async (id: string): Promise<AuthResult<{}>> => {
+        const body: PasskeyDeleteRequestBody = { id };
+        const result = await this.authRequest<unknown>("POST", "passkey_delete", body);
+        return result.ok ? { ok: true } : result;
+    };
+
+    /** Ends this session; succeeds also without one. */
+    logout = async (): Promise<AuthResult<{}>> => {
+        const result = await this.authRequest<unknown>("POST", "logout", {});
+        return result.ok ? { ok: true } : result;
+    };
+
+    /** Ends every session of the account, this one included. */
+    logout_all = async (): Promise<AuthResult<{}>> => {
+        const result = await this.authRequest<unknown>("POST", "logout_all", {});
+        return result.ok ? { ok: true } : result;
     };
 }

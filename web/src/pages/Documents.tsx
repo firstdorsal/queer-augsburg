@@ -5,6 +5,7 @@ import type { CreateDocumentRequestBody } from "../apiTypes/CreateDocumentReques
 import type { GetDocumentsResponseBody } from "../apiTypes/GetDocumentsResponseBody";
 import type { WikiDocument } from "../apiTypes/WikiDocument";
 import type { WikiDocumentGroup } from "../apiTypes/WikiDocumentGroup";
+import { loginPath } from "../auth";
 import DocumentList from "../components/DocumentList";
 import DocumentSearch from "../components/DocumentSearch";
 import DocumentView from "../components/DocumentView";
@@ -246,17 +247,7 @@ export default class Documents extends Component<DocumentsProps, DocumentsState>
             <p>{text}</p>
             {action === "retry" && <Button onClick={this.reload}>Erneut versuchen</Button>}
             {action === "login" && (
-                <Button
-                    onClick={() => {
-                        const { uiConfig } = this.props.g;
-                        if (uiConfig) {
-                            window.location.href =
-                                uiConfig.interosseaWebAddress + "/login?rid=qa_ich";
-                        }
-                    }}
-                >
-                    Login
-                </Button>
+                <Button onClick={() => route(loginPath(window.location.pathname))}>Login</Button>
             )}
         </div>
     );

@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT c._id, c.user_id, c.passkey AS \"passkey: Json<Passkey>\", u.webauthn_user_id\n            FROM webauthn_credentials c JOIN users u ON u._id = c.user_id\n            WHERE c.credential_id = $1\n                AND c.user_id = COALESCE(\n                    $2::text COLLATE \"C\",\n                    (SELECT h._id FROM users h WHERE h.webauthn_user_id = $3::uuid)\n                )\n            FOR UPDATE OF c\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "webauthn_credentials",
+            "name": "_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "webauthn_credentials",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "passkey: Json<Passkey>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "webauthn_credentials",
+            "name": "passkey"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "webauthn_user_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "webauthn_user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "d0bb80e41c54ae3e39028985925f1e343241518ad8c053707a7ed1ecb528a505"
+}

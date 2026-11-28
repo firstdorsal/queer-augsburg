@@ -190,9 +190,9 @@ case " $* " in
 esac
 STUB
 chmod +x "$work/stub/docker"
-update() { # <server image line, or fail>
+update() { # <server image line, or fail> [web image line]
     : >"$work/pulls"
-    STUB_IMAGES=$(printf '%s\n' firstdorsal/queer-augsburg-web "$1" mcuadros/ofelia:latest)
+    STUB_IMAGES=$(printf '%s\n' "${2:-firstdorsal/queer-augsburg-web}" "$1" mcuadros/ofelia:latest)
     [ "$1" != fail ] || STUB_IMAGES=fail
     STUB_IMAGES=$STUB_IMAGES STUB_LOG=$work/pulls PATH="$work/stub:$PATH" \
         bash "$DEPLOYMENT/update-containers.sh" >"$work/out" 2>&1
@@ -208,8 +208,16 @@ pass "update-containers.sh pulls nothing while the server is untagged, :latest, 
 for fixed in "$DIGEST" "$SERVER:1a2b3c4d" "$SERVER:pre-postgres"; do
     update "$fixed" || fail "update-containers.sh refused the server as $fixed: $(cat "$work/out")"
     [ "$(cat "$work/pulls")" = "pull compose -f results/docker-compose.yml pull" ] || fail "no pull of every service for $fixed"
+    grep -qxF "pulled: $fixed" "$work/out" || fail "update-containers.sh did not name the server it pulled: $(cat "$work/out")"
 done
 pass "update-containers.sh pulls every service once the server is pinned by digest or tag"
+# It names the web it pulled too, so a web pinned by the own login's rollout shows, and nothing
+# else.
+WEB_PIN="firstdorsal/queer-augsburg-web:9c8d7e6f"
+update "$SERVER:1a2b3c4d" "$WEB_PIN" || fail "update-containers.sh with a pinned web: $(cat "$work/out")"
+[ "$(grep '^pulled: ' "$work/out")" = "pulled: $WEB_PIN
+pulled: $SERVER:1a2b3c4d" ] || fail "update-containers.sh named other images than server and web: $(cat "$work/out")"
+pass "update-containers.sh names the server and web images it pulled"
 
 # --- Day step 1 of the Postgres cutover: the compose version check ------------------------------
 

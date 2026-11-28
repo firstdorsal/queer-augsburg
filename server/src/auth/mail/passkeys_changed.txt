@@ -1,0 +1,12 @@
+Hallo,
+
+an den Passkeys deines Kontos bei Queer Augsburg wurde Folgendes geändert:
+
+{% for change in changes -%}
+- {% include "change.txt" %}
+{% endfor %}
+Warst du das nicht? Melde dich unter {{ ui_origin }}/login an, lösche unter {{ ui_origin }}/ich jeden Passkey, den du nicht kennst, und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.
+
+Mehrere Änderungen kurz nacheinander nennen wir dir in einer E-Mail.
+
+Queer Augsburg e.V.

@@ -5,13 +5,16 @@ USER root
 RUN apt-get update && apt-get install upx -y
 
 COPY Cargo.toml Cargo.lock ./
-COPY .cargo .cargo
+# Only the build configuration: audit.toml configures cargo-audit and changes no build.
+COPY .cargo/config.toml .cargo/config.toml
 # Stub lib and bin, so that this layer compiles only the locked dependencies and stays cached
 # until they change. New targets in Cargo.toml need a stub here too.
 RUN mkdir -p src/bin && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
     && echo 'fn main() {}' > src/bin/migrate-from-mongo.rs \
     && echo 'fn main() {}' > src/bin/anonymize-dump.rs \
-    && cargo build --release --locked --bin main \
+    && echo 'fn main() {}' > src/bin/import-login-emails.rs \
+    && echo 'fn main() {}' > src/bin/change-login-email.rs \
+    && cargo build --release --locked --bin main --bin change-login-email \
     && rm -rf src
 # build
 COPY --chown=root:root src src
@@ -23,9 +26,11 @@ ENV SQLX_OFFLINE=true
 # Cargo compares modification times, and the copied sources can be older than the stubs,
 # which would leave the stub binary in place.
 RUN find src -name '*.rs' -exec touch {} + \
-    && cargo build --release --locked --bin main
-RUN strip target/x86_64-unknown-linux-musl/release/main
-RUN upx --best --lzma target/x86_64-unknown-linux-musl/release/main
+    && cargo build --release --locked --bin main --bin change-login-email
+RUN strip target/x86_64-unknown-linux-musl/release/main \
+    target/x86_64-unknown-linux-musl/release/change-login-email
+RUN upx --best --lzma target/x86_64-unknown-linux-musl/release/main \
+    target/x86_64-unknown-linux-musl/release/change-login-email
 RUN useradd -u 50001 -N qa-server
 RUN groupadd -g 50001 qa-server
 
@@ -36,6 +41,11 @@ RUN groupadd -g 50001 qa-server
 FROM scratch
 WORKDIR /app
 COPY --from=build /volume/target/x86_64-unknown-linux-musl/release/main ./qa-server
+# The owner's tool to give an account another login email, run as a one-off container of the
+# image qa-server runs, so that it always matches the schema
+# (deployment/README.md "The own login", "Login support"):
+#     docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email <image> …
+COPY --from=build /volume/target/x86_64-unknown-linux-musl/release/change-login-email ./change-login-email
 COPY --from=build /etc/passwd /etc/passwd
 COPY --from=build /etc/group /etc/group
 

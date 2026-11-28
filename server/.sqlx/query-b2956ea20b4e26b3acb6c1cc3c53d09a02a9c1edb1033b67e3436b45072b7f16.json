@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT fold_login_email(email) AS \"folded!\"\n        FROM unnest($1::text[]) WITH ORDINALITY AS listed (email, position)\n        ORDER BY position\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "folded!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b2956ea20b4e26b3acb6c1cc3c53d09a02a9c1edb1033b67e3436b45072b7f16"
+}

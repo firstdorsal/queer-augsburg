@@ -1,0 +1,3 @@
+# The login's mail templates (`auth/mail.rs`), under `src/` for the image build.
+[general]
+dirs = ["src/auth/mail"]

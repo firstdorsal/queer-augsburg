@@ -113,9 +113,9 @@ export default function DocumentEditor({
             setProblem(reason);
         };
 
-        const reconnectAfterRenewal = async () => {
+        const reconnectAfterSessionCheck = async () => {
             setConnection("offline");
-            const session = await client.renew_session();
+            const session = await client.check_session();
             if (stopped) return;
             if (session === "loggedOut") {
                 stop("loggedOut");
@@ -150,7 +150,7 @@ export default function DocumentEditor({
         provider.on("closed", ({ code }) => {
             const action = closeAction(code);
             if (action.kind === "stop") stop(action.problem);
-            else if (action.kind === "renew") reconnectAfterRenewal();
+            else if (action.kind === "checkSession") reconnectAfterSessionCheck();
         });
         const onAwareness = () => {
             const state = provider.awareness.getStates().get(SERVER_CLIENT_ID);

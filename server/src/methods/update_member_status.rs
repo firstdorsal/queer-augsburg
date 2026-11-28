@@ -10,7 +10,6 @@ use crate::{
     require_capability,
     state::AppState,
     types::{MembershipStatus, UpdateMemberStatusRequestBody, UserCapabilities},
-    utils::send_mail,
 };
 
 #[utoipa::path(
@@ -69,7 +68,11 @@ pub async fn update_member_status(
                     None => body_text,
                 };
 
-                if let Err(e) = send_mail(&m.email, &subject, body_text.clone(), body_text).await {
+                if let Err(e) = state
+                    .smtp
+                    .send(&m.email, &subject, body_text.clone(), body_text)
+                    .await
+                {
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                 }
             }

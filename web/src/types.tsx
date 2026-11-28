@@ -3,18 +3,20 @@ import type { CommonMeetingTag } from "./apiTypes/CommonMeetingTag";
 import type { MembershipStatus } from "./apiTypes/MembershipStatus";
 import type { QueerMeetingTag } from "./apiTypes/QueerMeetingTag";
 import type { User } from "./apiTypes/User";
+import type { PasskeyCeremonies } from "./passkeys";
 
+// config.json may still carry the keys of the old login (interossea*, skipInterossea); they
+// stay unread until the deployment drops them.
 export interface UiConfig {
-    interosseaServerAddress: string;
-    interosseaWebAddress: string;
     qaServerAddress: string;
     qaWebAddress: string;
-    skipInterossea: boolean;
 }
 
 export interface G {
     uiConfig: UiConfig | null;
     qaClient: QaClient | null;
+    /** The page's one owner of browser passkey requests. */
+    passkeyCeremonies: PasskeyCeremonies;
     loggedIn: boolean | null;
     account: User | null;
     ref: string | null;

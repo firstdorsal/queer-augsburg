@@ -1,8 +1,10 @@
 import update from "immutability-helper";
 import { Component, type ComponentChildren } from "preact";
 import { BsInfoCircle } from "react-icons/bs";
+import type { InternalMember } from "../apiTypes/InternalMember";
 import { MembershipStatus } from "../apiTypes/MembershipStatus";
 import { SubmittedMember } from "../apiTypes/SubmittedMember";
+import type { User } from "../apiTypes/User";
 import { type FieldRule, emailRule, requiredRule } from "../fieldRules";
 import { G } from "../types";
 import {
@@ -78,80 +80,50 @@ const TextField = ({
 
 interface MyDataProps {
     readonly g: G;
+    /** The logged-in user as App loaded it. */
+    readonly account: User;
+    /** The login email, once the session is loaded: an empty contact address starts as it. */
+    readonly loginEmail: string | null;
+    /** After a save: the account loads again. */
+    readonly onSaved: () => Promise<void>;
 }
 interface MyDataState {
     readonly formData: any;
     readonly formErrors: Record<string, string | null>;
-    readonly loadedUserData: boolean;
     readonly responseMessage: string;
     readonly responseMessageType: "success" | "error" | null;
     readonly status: MembershipStatus | null;
     readonly passNameVisible: boolean;
 }
 class MyData extends Component<MyDataProps, MyDataState> {
+    /** The login email was put into the empty contact address once; not again. */
+    private emailPrefilled = false;
+
     constructor(props: MyDataProps) {
         super(props);
-
-        const newFormData = structuredClone(defaultFormData);
-        newFormData.reference = props.g.ref ?? "";
+        const memberData = props.account.member;
         this.state = {
-            formData: newFormData,
+            formData: memberData ? memberFormData(memberData) : newFormData(props.g.ref),
             formErrors: {},
-            loadedUserData: false,
             responseMessage: "",
             responseMessageType: null,
-            status: null,
+            status: memberData?.status ?? null,
             passNameVisible: false
         };
     }
 
-    componentDidMount = async () => {
-        const user = await this.props.g.qaClient?.get_own_user();
+    componentDidMount = () => this.prefillEmail();
 
-        if (!user) return;
-        const memberData = user.member;
+    componentDidUpdate = () => this.prefillEmail();
 
-        if (memberData) {
-            this.setState((state) => {
-                return update(state, {
-                    loadedUserData: { $set: true },
-                    status: { $set: memberData.status },
-                    formData: {
-                        $set: {
-                            type: memberData.type,
-                            passport: memberData.name ? memberData.name.passport : null,
-                            first_name: memberData.name ? memberData.name.first_name : null,
-                            last_name: memberData.name ? memberData.name.last_name : null,
-                            email: memberData.email,
-                            phone: memberData.phone,
-                            addition: memberData.address.addition,
-                            street: memberData.address.street,
-                            number: memberData.address.number,
-                            zip: memberData.address.zip,
-                            city: memberData.address.city,
-                            country: memberData.address.country,
-                            zustimmung: [
-                                memberData.above_18 ? "above_18" : null,
-                                memberData.approved_charter ? "approved_charter" : null,
-                                memberData.approved_privacy ? "approved_privacy" : null
-                            ],
-                            institution: memberData.institution,
-                            natural_person: memberData.natural_person,
-
-                            pronouns: memberData.pronouns,
-                            reference: memberData.reference,
-                            user_notes: memberData.user_notes
-                        }
-                    }
-                });
-            });
-        } else {
-            this.setState((state) => {
-                return update(state, {
-                    loadedUserData: { $set: true }
-                });
-            });
-        }
+    /** An empty contact address starts as the login email; the member can change it. */
+    private prefillEmail = () => {
+        const email = this.props.loginEmail;
+        if (this.emailPrefilled || !email) return;
+        this.emailPrefilled = true;
+        this.setState((state) =>
+            state.formData.email ? null : update(state, { formData: { email: { $set: email } } })
+        );
     };
 
     handleFieldChange = (name: string, value: string, rule?: FieldRule) => {
@@ -217,6 +189,7 @@ class MyData extends Component<MyDataProps, MyDataState> {
                     this.setState({
                         status: "Pending"
                     });
+                    void this.props.onSaved();
                     toaster.push(
                         <Message showIcon type={"success"} closable>
                             Daten gespeichert
@@ -260,9 +233,6 @@ class MyData extends Component<MyDataProps, MyDataState> {
             errors: this.state.formErrors,
             onChange: this.handleFieldChange
         };
-        if (!this.state.loadedUserData) {
-            return <div className="MyData"></div>;
-        }
         return (
             <div className="MyData">
                 <h1>Mitgliedschaft</h1>
@@ -595,6 +565,38 @@ class MyData extends Component<MyDataProps, MyDataState> {
         );
     };
 }
+
+/** The form as a stored membership fills it. */
+const memberFormData = (memberData: InternalMember) => ({
+    type: memberData.type,
+    passport: memberData.name ? memberData.name.passport : null,
+    first_name: memberData.name ? memberData.name.first_name : null,
+    last_name: memberData.name ? memberData.name.last_name : null,
+    email: memberData.email,
+    phone: memberData.phone,
+    addition: memberData.address.addition,
+    street: memberData.address.street,
+    number: memberData.address.number,
+    zip: memberData.address.zip,
+    city: memberData.address.city,
+    country: memberData.address.country,
+    zustimmung: [
+        memberData.above_18 ? "above_18" : null,
+        memberData.approved_charter ? "approved_charter" : null,
+        memberData.approved_privacy ? "approved_privacy" : null
+    ],
+    institution: memberData.institution,
+    natural_person: memberData.natural_person,
+    pronouns: memberData.pronouns,
+    reference: memberData.reference,
+    user_notes: memberData.user_notes
+});
+
+/** The empty form of someone without a membership; `ref` is where they came from. */
+const newFormData = (ref: string | null) => ({
+    ...structuredClone(defaultFormData),
+    reference: ref ?? ""
+});
 
 const defaultFormData = {
     type: "Active",

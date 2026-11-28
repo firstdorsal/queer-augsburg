@@ -111,7 +111,11 @@ local_docker "$work"
 
 # --- The blocks from the README --------------------------------------------------------------
 
-readme_blocks "$README" "$work/blocks"
+# The cutover's section alone: "The own login" has blocks with the same lines (its day step 1
+# copies "$W/staged/docker-compose.yml" too), which would make a locator ambiguous.
+awk '/^## The Postgres cutover$/ { on = 1; print; next } on && /^## / { on = 0 } on' "$README" >"$work/cutover.md"
+[ -s "$work/cutover.md" ] || fail "README.md has no section '## The Postgres cutover'"
+readme_blocks "$work/cutover.md" "$work/blocks"
 # shellcheck disable=SC2016 # literal $V, $W, $C and $K of the blocks
 {
     readme_block "$work/blocks" '^echo "docker compose \$V, as tested"$' "$work/version.sh"

@@ -10,11 +10,14 @@ import Treffen from "./pages/Treffen";
 import Wir from "./pages/Wir";
 
 import update from "immutability-helper";
-import { QaClient } from "./api";
+import { meetingsCacheOwner, QaClient, type AccountState, type OwnAccount } from "./api";
 import Admin from "./pages/Admin";
 import Documents from "./pages/Documents";
 import Ich from "./pages/Ich";
 import Impressum from "./pages/Impressum";
+import Login from "./pages/Login";
+import LoginVerify from "./pages/LoginVerify";
+import { PasskeyCeremonies } from "./passkeys";
 import { G, UiConfig } from "./types";
 
 // Lazy load quiz components - only loaded when /quiz/* routes are accessed
@@ -75,6 +78,7 @@ export default class App extends Component<AppProps, AppState> {
             g: {
                 uiConfig: null,
                 qaClient: null,
+                passkeyCeremonies: new PasskeyCeremonies(),
                 loggedIn: null,
                 account: null,
                 ref,
@@ -94,13 +98,7 @@ export default class App extends Component<AppProps, AppState> {
     componentDidMount = async () => {
         const uiConfig: UiConfig = await fetch("/config.json").then((res) => res.json());
 
-        const client = new QaClient(
-            uiConfig.qaServerAddress,
-            uiConfig.interosseaServerAddress,
-            uiConfig.interosseaWebAddress,
-            "qa",
-            uiConfig.skipInterossea
-        );
+        const client = new QaClient(uiConfig.qaServerAddress);
 
         await client.init().catch(() => {});
 
@@ -115,43 +113,59 @@ export default class App extends Component<AppProps, AppState> {
             });
         });
 
-        await client.create_own_user().catch(() => {
+        await this.loadAccount(client);
+    };
+
+    /**
+     * Asks the server who is logged in: at start, after a login and when a session is lost.
+     * Without an answer the page shows "logged out" as before, but the login pages learn that
+     * nothing is known (`unreachable`), and the meetings cache keeps its owner.
+     */
+    loadAccount = async (
+        client: QaClient | null = this.state.g.qaClient
+    ): Promise<AccountState> => {
+        if (!client) return "unreachable";
+        const account = await client.own_account();
+        this.applyAccount(client, account);
+        return account.state;
+    };
+
+    /**
+     * Reloads the account after the member changed it on /ich, so every page shows the new
+     * data. Without an answer the known account stays: the change itself went through.
+     */
+    refreshAccount = async (): Promise<void> => {
+        const client = this.state.g.qaClient;
+        if (!client) return;
+        const account = await client.own_account();
+        if (account.state !== "unreachable") this.applyAccount(client, account);
+    };
+
+    private applyAccount = (client: QaClient, account: OwnAccount) => {
+        client.settleMeetingsCache(meetingsCacheOwner(account));
+        if (account.state === "loggedIn") {
             this.setState((state) => {
                 return update(state, {
                     g: {
-                        loggedIn: { $set: false },
-                        account: { $set: null }
+                        loggedIn: { $set: true },
+                        account: { $set: account.user }
                     }
                 });
             });
-        });
+        } else {
+            this.loggedOut();
+        }
+    };
 
-        // await timeout
-        // in ff this is needed to prevent a bug where the user is not logged in
-        await new Promise((resolve) => setTimeout(resolve, 200));
-
-        client
-            .get_own_user()
-            .then((account) => {
-                this.setState((state) => {
-                    return update(state, {
-                        g: {
-                            loggedIn: { $set: true },
-                            account: { $set: account ?? false }
-                        }
-                    });
-                });
-            })
-            .catch(async () => {
-                this.setState((state) => {
-                    return update(state, {
-                        g: {
-                            loggedIn: { $set: false },
-                            account: { $set: null }
-                        }
-                    });
-                });
+    loggedOut = () => {
+        this.setState((state) => {
+            return update(state, {
+                g: {
+                    loggedIn: { $set: false },
+                    account: { $set: null }
+                }
             });
+        });
     };
 
     render = () => {
@@ -171,7 +185,19 @@ export default class App extends Component<AppProps, AppState> {
                         <Treffen g={this.state.g} path="/" />
                         <Wir g={this.state.g} path="/wir" />
                         <Kontakt path="/kontakt" />
-                        <Ich g={this.state.g} path="/ich" />
+                        <Ich
+                            g={this.state.g}
+                            path="/ich"
+                            onSessionLost={this.loadAccount}
+                            onLoggedOut={this.loggedOut}
+                            onAccountChanged={this.refreshAccount}
+                        />
+                        <Login g={this.state.g} path="/login" onLogin={this.loadAccount} />
+                        <LoginVerify
+                            g={this.state.g}
+                            path="/login/verify"
+                            onLogin={this.loadAccount}
+                        />
                         <Admin g={this.state.g} path="/admin" />
                         <Impressum path="/impressum" />
                         <Documents g={this.state.g} path="/dokumente/:documentId?" />

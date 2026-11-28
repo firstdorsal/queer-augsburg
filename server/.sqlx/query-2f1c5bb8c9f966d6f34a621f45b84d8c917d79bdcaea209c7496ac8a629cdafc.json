@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT DISTINCT waiting.user_id FROM account_notices waiting\n            WHERE waiting.mailed_at IS NULL\n                AND NOT EXISTS (\n                    SELECT FROM account_notices recent\n                    WHERE recent.user_id = waiting.user_id\n                        AND recent.to_email IS NOT DISTINCT FROM waiting.to_email\n                        AND (recent.mailed_at > $1\n                            OR (recent.mailed_at IS NULL\n                                AND (recent.claimed_at > $2 OR recent.next_try_at > $3)))\n                )\n            ORDER BY waiting.user_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "account_notices",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2f1c5bb8c9f966d6f34a621f45b84d8c917d79bdcaea209c7496ac8a629cdafc"
+}

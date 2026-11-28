@@ -10,11 +10,10 @@
 use backend::db::{CreateMeetingsError, GroupNameError, DB};
 use backend::document_rooms::{text_of_state, DocumentStore, NewVersion, SaveOutcome, SavedState};
 use backend::document_rules::arrange_documents;
-use backend::interossea::Auth;
 use backend::types::{
     ChangedMeeting, DraftStatus, EmailAttachment, EmailDraft, GetDocumentsResponseBody, Meeting,
     MeetingLocation, MeetingStatus, MeetingTypeQuery, MemberType, MembershipStatus, OnlineMeeting,
-    SentEmailLog, SubmittedMember, User, UserCapabilities,
+    SentEmailLog, User, UserCapabilities,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -417,14 +416,6 @@ mod storage {
     }
 }
 
-fn auth(user: Option<&str>) -> Auth {
-    Auth {
-        authenticated_user: user.map(str::to_string),
-        token: None,
-        user_assertion: None,
-    }
-}
-
 /// A meeting of today's shape, as the handlers build one.
 fn meeting(title: &str) -> Meeting {
     serde_json::from_value(json!({
@@ -471,19 +462,6 @@ fn member(email: &str, status: Option<&str>) -> Value {
         "approved_charter": true, "approved_privacy": true, "above_18": true,
         "honorary": false,
     })
-}
-
-fn submitted(email: &str) -> SubmittedMember {
-    serde_json::from_value(json!({
-        "type": "Supporting", "natural_person": true,
-        "name": { "passport": "Anna Muster", "first_name": "Anna", "last_name": "Muster" },
-        "institution": null, "pronouns": "sie",
-        "address": { "street": "Weg", "number": "2a", "addition": null, "zip": "86150",
-                     "city": "Augsburg", "country": "DE" },
-        "email": email, "phone": "+49 821 1", "user_notes": "Hallo", "reference": "Flyer",
-        "approved_charter": true, "approved_privacy": true, "above_18": true
-    }))
-    .unwrap()
 }
 
 fn draft(id: &str) -> EmailDraft {
@@ -700,7 +678,7 @@ async fn deleting_a_meeting_stamps_it_and_records_who_did_it() {
     let (a, b) = (&created[0]._id, &created[1]._id);
 
     let before = now_ms();
-    db.delete_meeting(a, &auth(Some("x"))).await.unwrap();
+    db.delete_meeting(a, "x").await.unwrap();
     let stored = db.get_meeting(a).await.unwrap().unwrap();
     let deleted_at = stored.deleted_at.unwrap();
     assert!((before..=now_ms()).contains(&deleted_at));
@@ -713,12 +691,12 @@ async fn deleting_a_meeting_stamps_it_and_records_who_did_it() {
         "the change carries the deletion time"
     );
 
-    db.delete_meeting(b, &auth(None)).await.unwrap();
+    db.delete_meeting(b, "z").await.unwrap();
     let stored = db.get_meeting(b).await.unwrap().unwrap();
-    assert_eq!(stored.changed.unwrap()[1].by, "unknown");
+    assert_eq!(stored.changed.unwrap()[1].by, "z");
 
     // Deleting again stamps again: the method does not check the state.
-    db.delete_meeting(a, &auth(Some("y"))).await.unwrap();
+    db.delete_meeting(a, "y").await.unwrap();
     assert_eq!(
         db.get_meeting(a)
             .await
@@ -730,7 +708,7 @@ async fn deleting_a_meeting_stamps_it_and_records_who_did_it() {
         3
     );
 
-    assert!(db.delete_meeting("nope", &auth(Some("x"))).await.is_err());
+    assert!(db.delete_meeting("nope", "x").await.is_err());
     backend.drop().await;
 }
 
@@ -747,13 +725,13 @@ async fn deleting_an_old_meeting_starts_its_history() {
     no_history.as_object_mut().unwrap().remove("changed");
     backend.insert_meeting(no_history).await;
 
-    db.delete_meeting("old02", &auth(Some("x"))).await.unwrap();
+    db.delete_meeting("old02", "x").await.unwrap();
     let stored = db.get_meeting("old02").await.unwrap().unwrap();
     let changed = stored.changed.unwrap();
     assert_eq!(changed.len(), 1);
     assert_eq!(Some(changed[0].at), stored.deleted_at);
 
-    let result = db.delete_meeting("old01", &auth(Some("x"))).await;
+    let result = db.delete_meeting("old01", "x").await;
     match KIND {
         // `$push` refuses a field that holds null instead of an array.
         Kind::Mongo => assert!(result.is_err()),
@@ -815,9 +793,7 @@ async fn saving_a_meeting_appends_a_change_and_stores_everything_else_as_sent() 
     }]);
 
     let before = now_ms();
-    db.update_meeting(&mut sent, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut sent, "editor").await.unwrap();
     let changed = sent.changed.clone().unwrap();
     assert_eq!(changed.len(), 2);
     assert_eq!(changed[0], first_change);
@@ -841,9 +817,7 @@ async fn saving_a_meeting_appends_a_change_and_stores_everything_else_as_sent() 
     sent.attendance = None;
     sent.rating = None;
     sent.cancelled = Some(false);
-    db.update_meeting(&mut sent, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut sent, "editor").await.unwrap();
     assert_eq!(sent.changed.as_ref().unwrap().len(), 3);
     assert_eq!(db.get_meeting(&sent._id).await.unwrap().unwrap(), sent);
     assert_eq!(backend.meeting_count().await, 1);
@@ -881,9 +855,7 @@ async fn a_history_keeps_its_order_in_every_read_and_save() {
     assert_eq!(ats(&found[0]), [30, 10, 20], "the meeting list");
     let mut stored = db.get_meeting("m").await.unwrap().unwrap();
     assert_eq!(ats(&stored), [30, 10, 20], "one meeting");
-    db.update_meeting(&mut stored, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut stored, "editor").await.unwrap();
     let saved = ats(&stored);
     assert_eq!(saved[..3], [30, 10, 20], "the saved meeting");
     assert_eq!(saved.len(), 4);
@@ -902,9 +874,7 @@ async fn saving_an_unknown_meeting_creates_it_with_a_fresh_id() {
         by: "fake".to_string(),
         at: 1,
     }]);
-    db.update_meeting(&mut sent, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut sent, "editor").await.unwrap();
     // The caller's meeting is left as it was: the handler returns it as sent.
     assert_eq!(sent._id, "nope");
     assert_eq!(sent.changed.as_ref().unwrap()[0].by, "fake");
@@ -935,9 +905,7 @@ async fn saving_an_old_meeting_starts_its_history() {
     let mut sent = db.get_meeting("old01").await.unwrap().unwrap();
     assert_eq!(sent.changed, None);
     sent.title = "Umbenannt".to_string();
-    db.update_meeting(&mut sent, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut sent, "editor").await.unwrap();
     let changed = sent.changed.clone().unwrap();
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].by, "editor");
@@ -1104,7 +1072,7 @@ async fn the_first_submission_archives_the_user_and_later_ones_keep_the_board_fi
 
     let before = now_ms();
     assert!(db
-        .update_member_data("u1", submitted("a@example.invalid"))
+        .update_member_data("u1", db_support::submitted_member("a@example.invalid"))
         .await
         .unwrap());
     let user = db.get_user("u1").await.unwrap().unwrap();
@@ -1134,7 +1102,7 @@ async fn the_first_submission_archives_the_user_and_later_ones_keep_the_board_fi
         .await
         .unwrap();
     assert!(!db
-        .update_member_data("u1", submitted("b@example.invalid"))
+        .update_member_data("u1", db_support::submitted_member("b@example.invalid"))
         .await
         .unwrap());
     let again = db.get_user("u1").await.unwrap().unwrap().member.unwrap();
@@ -1153,7 +1121,7 @@ async fn the_first_submission_archives_the_user_and_later_ones_keep_the_board_fi
         .insert_user(json!({ "_id": "u2", "member": board, "capabilities": [] }))
         .await;
     assert!(!db
-        .update_member_data("u2", submitted("d@example.invalid"))
+        .update_member_data("u2", db_support::submitted_member("d@example.invalid"))
         .await
         .unwrap());
     let kept = db.get_user("u2").await.unwrap().unwrap().member.unwrap();
@@ -1167,7 +1135,7 @@ async fn the_first_submission_archives_the_user_and_later_ones_keep_the_board_fi
     assert!(backend.original_user_snapshots("u2").await.is_empty());
 
     assert!(db
-        .update_member_data("nope", submitted("e@example.invalid"))
+        .update_member_data("nope", db_support::submitted_member("e@example.invalid"))
         .await
         .is_err());
     backend.drop().await;
@@ -2278,9 +2246,7 @@ async fn meetings_at_the_same_time_come_newest_first_in_every_list() {
     // Saving keeps a meeting's place: MongoDB replaced the document in place.
     let mut oldest = db.get_meeting("zz001").await.unwrap().unwrap();
     oldest.title = "Neu".to_string();
-    db.update_meeting(&mut oldest, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut oldest, "editor").await.unwrap();
     assert_eq!(
         list(None, false, None).await,
         ["x0005", "bb004", "AA002", "zz001", "a0007", "n0006"]
@@ -2355,14 +2321,14 @@ async fn members_with_equal_values_come_in_the_order_their_users_were_created() 
     assert_eq!(user_ids(&users), created, "a search keeps the order");
 
     // A new submission keeps a member's place, and a new user comes last.
-    db.update_member_data("u1", submitted("x@example.invalid"))
+    db.update_member_data("u1", db_support::submitted_member("x@example.invalid"))
         .await
         .unwrap();
     db.update_member_status("u1", &MembershipStatus::Approved)
         .await
         .unwrap();
     db.create_user("u0").await.unwrap();
-    db.update_member_data("u0", submitted("x@example.invalid"))
+    db.update_member_data("u0", db_support::submitted_member("x@example.invalid"))
         .await
         .unwrap();
     db.update_member_status("u0", &MembershipStatus::Approved)
@@ -2580,13 +2546,13 @@ async fn ids_with_a_nul_character_find_nothing_and_change_nothing() {
     assert!(db.claim_email_draft(nul).await.unwrap().is_none());
     db.delete_email_draft(nul).await.unwrap();
     assert!(store.load_state(nul.to_string()).await.unwrap().is_none());
-    assert!(db.delete_meeting(nul, &auth(Some("x"))).await.is_err());
+    assert!(db.delete_meeting(nul, "x").await.is_err());
     assert!(db
         .update_member_status(nul, &MembershipStatus::Approved)
         .await
         .is_err());
     assert!(db
-        .update_member_data(nul, submitted("a@example.invalid"))
+        .update_member_data(nul, db_support::submitted_member("a@example.invalid"))
         .await
         .is_err());
     assert!(!db.set_document_groups(nul, &[]).await.unwrap());
@@ -2638,9 +2604,7 @@ async fn ids_with_a_nul_character_find_nothing_and_change_nothing() {
     // An unknown id saves as a new meeting under a fresh id, this one too.
     let mut sent = meeting("Neu");
     sent._id = nul.to_string();
-    db.update_meeting(&mut sent, &auth(Some("editor")))
-        .await
-        .unwrap();
+    db.update_meeting(&mut sent, "editor").await.unwrap();
     let (stored, count) = db
         .get_meetings(MeetingTypeQuery::Planned, None, false, None)
         .await
@@ -2744,7 +2708,7 @@ async fn the_database_layer_stores_meeting_text_with_a_nul_character_only_on_mon
     let created = db.create_meetings(vec![meeting("A")], "u").await.unwrap();
     let mut sent = created[0].clone();
     sent.description = "a\u{0}b".to_string();
-    let saved = db.update_meeting(&mut sent, &auth(Some("editor"))).await;
+    let saved = db.update_meeting(&mut sent, "editor").await;
     // The handler refuses such a meeting before it gets here (update_meeting.rs, 422).
     match KIND {
         Kind::Mongo => saved.unwrap(),

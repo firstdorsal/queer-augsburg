@@ -1,0 +1,23 @@
+{
+    "magic_link_lifetime_ms": 600000,
+    "magic_link_cooldown_ms": 60000,
+    "magic_links_per_hour": 5,
+    "magic_links_per_address_hour": 20,
+    "magic_link_retention_ms": 86400000,
+    "session_idle_ms": 2592000000,
+    "session_absolute_ms": 7776000000,
+    "ended_session_retention_ms": 604800000,
+    "recent_login_ms": 900000,
+    "ceremony_lifetime_ms": 360000,
+    "max_passkeys": 20,
+    "max_passkey_name_chars": 64,
+    "notice_interval_ms": 600000,
+    "notice_retention_ms": 86400000,
+    "notice_give_up_ms": 86400000,
+    "housekeeping_interval_ms": 60000,
+    "purge_interval_ms": 3600000,
+    "member_mail_period_ms": 3600000,
+    "ipv6_client_prefix_bits": 64,
+    "ipv6_site_prefix_bits": 48,
+    "session_cookie": "__Host-qa_session"
+}
