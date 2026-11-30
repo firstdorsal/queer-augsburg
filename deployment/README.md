@@ -1684,7 +1684,10 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     web of "Going back" runs with the new copy too); the compose file gains the routers
     `qa-accounts-redirect` (on `qa-web`, with its middleware) and `qa-accounts-server-legacy`
     (on `qa-server`), both `priority: 1`, and names `qa-web` without O0's digest.
-    `email-templates/` and `data/`: none. Anything else was edited on turing by hand:
+    `email-templates/`: none. `data/`: only the backup job's own state,
+    `data/backup/app_data/backup.log` and `last_backup` (it writes both at every run; the
+    render has an empty log and the seed `1000000000`), which no step copies; so the success
+    line says `3 of 4 differ`. Anything else was edited on turing by hand:
     understand it before going on. (`templates.sh --render` holds this list against the two
     trees rendered: "Tests".)
 -   **O3.** `bash deployment/own-auth/on-turing.sh o3-dry-run` → `DRY RUN DONE: read <W>/check.txt`.
