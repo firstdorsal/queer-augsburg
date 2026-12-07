@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { h, render } from "preact";
@@ -13,11 +13,72 @@ import Impressum from "./Impressum";
 
 // Resolved by node:path: happy-dom replaces the global URL, which resolves against its page.
 const here = dirname(fileURLToPath(import.meta.url));
-/** The login's tables and columns. It never changes after it ran in production. */
-const loginMigration = readFileSync(
-    resolve(here, "../../../server/migrations-sql/0002_own_auth.sql"),
-    "utf8"
-);
+const migrations = resolve(here, "../../../server/migrations-sql/");
+/**
+ * Every migration after 0001 (the schema before the own login): the login's tables and
+ * columns, and whatever a later migration adds, which this notice must then describe. None of
+ * them changes after it ran in production.
+ */
+const migrationsAfterTheFirst = readdirSync(migrations)
+    .filter((name) => name.endsWith(".sql") && !name.startsWith("0001_"))
+    .sort();
+const loginSchema = migrationsAfterTheFirst
+    .map((name) => readFileSync(resolve(migrations, name), "utf8"))
+    .join("\n");
+/** The same without its comments, for the statements. */
+const loginStatements = loginSchema.replace(/--.*$/gm, "");
+
+/** `parts` split at the commas outside parentheses. */
+const splitClauses = (parts: string): string[] => {
+    const clauses = [""];
+    let depth = 0;
+    for (const char of parts) {
+        if (char === "(") depth++;
+        if (char === ")") depth--;
+        if (char === "," && depth === 0) clauses.push("");
+        else clauses[clauses.length - 1] += char;
+    }
+    return clauses;
+};
+
+const ADDS_NO_COLUMN = /^(CONSTRAINT|PRIMARY|UNIQUE|CHECK|FOREIGN|EXCLUDE)$/i;
+
+/**
+ * `table.column` of every column the `ALTER TABLE` statements of `sql` add, in any form
+ * Postgres takes (`IF EXISTS`, `ONLY`, a schema, `ADD` with or without `COLUMN`, on one line
+ * or many). Throws on an `ADD` it did not read as a clause, and on a statement that has
+ * `ALTER TABLE` and `ADD` but is not read as one (a block comment before it, a `DO` block), so
+ * a form it does not know cannot hide a column.
+ */
+const addedColumnsOf = (sql: string): string[] =>
+    sql
+        .replace(/--.*$/gm, "")
+        .split(";")
+        .flatMap((statement) => {
+            const alter =
+                /^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(\w+)"?\s+([^]*)$/i.exec(
+                    statement
+                );
+            if (!alter) {
+                if (/\bALTER\s+TABLE\b/i.test(statement) && /\bADD\b/i.test(statement)) {
+                    throw new Error(`an ALTER TABLE with ADD not read: ${statement.trim()}`);
+                }
+                return [];
+            }
+            const [, table, parts] = alter;
+            const adds = splitClauses(parts).flatMap((clause) => {
+                const add = /^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?/i.exec(
+                    clause.trim()
+                );
+                return add ? [add[1]] : [];
+            });
+            if ((parts.match(/\bADD\b/gi) ?? []).length !== adds.length) {
+                throw new Error(`an ADD not read as a clause in: ${statement.trim()}`);
+            }
+            return adds
+                .filter((name) => !ADDS_NO_COLUMN.test(name))
+                .map((name) => `${table}.${name}`);
+        });
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -45,9 +106,10 @@ const NOTICE_OF_TABLE: Record<string, string | null> = {
     magic_link_tokens: "zu jedem Anmeldelink die E-Mail-Adresse, für die er angefordert wurde",
     webauthn_credentials: "zu jedem Passkey seinen öffentlichen Schlüssel",
     account_notices:
-        "zu jedem Hinzufügen und Entfernen eines Passkeys seinen Namen und den Zeitpunkt, und wenn deine Anmelde-E-Mail-Adresse geändert wird, die bisherige Adresse und den Zeitpunkt",
+        "zu jedem Hinzufügen und Entfernen eines Passkeys seinen Namen und den Zeitpunkt, ebenso den Zeitpunkt, wenn eine Authenticator-App eingerichtet oder entfernt wird, wenn der Vorstand den zweiten Schritt der Anmeldung entfernt und wenn die Codes deiner Authenticator-App nach zu vielen falschen gesperrt werden",
     webauthn_ceremonies:
-        "während einer Anmeldung mit Passkey und beim Einrichten eines Passkeys eine Prüfaufgabe",
+        "während des zweiten Schritts einer Anmeldung mit einem Passkey und beim Einrichten eines Passkeys eine Prüfaufgabe",
+    totp_secrets: "zu deiner Authenticator-App, wenn du eine einrichtest, ihren geheimen Schlüssel",
     // The server's own keys: the one a release with a login by passkey alone made at its
     // start, random bytes.
     auth_keys: null
@@ -62,12 +124,13 @@ const ROWS_OF_A_DELETED_ACCOUNT: Record<string, "cascade" | "address"> = {
     webauthn_credentials: "cascade",
     account_notices: "cascade",
     webauthn_ceremonies: "cascade",
+    totp_secrets: "cascade",
     magic_link_tokens: "address"
 };
-/** The migration's `CREATE TABLE` statement of `table`. */
+/** The migrations' `CREATE TABLE` statement of `table`. */
 const tableOf = (table: string): string => {
-    const match = new RegExp(`^CREATE TABLE ${table} \\(\n[^]*?\n\\);$`, "m").exec(loginMigration);
-    if (!match) throw new Error(`no CREATE TABLE ${table} in 0002_own_auth.sql`);
+    const match = new RegExp(`^CREATE TABLE ${table} \\(\n[^]*?\n\\);$`, "m").exec(loginSchema);
+    if (!match) throw new Error(`no CREATE TABLE ${table} in ${migrationsAfterTheFirst}`);
     return match[0];
 };
 
@@ -78,13 +141,28 @@ const tableOf = (table: string): string => {
 const OWNER_PLACEHOLDERS = ["<MAIL_OPERATOR>", "<RETENTION_MONTHS>"];
 const impressumSource = readFileSync(resolve(here, "Impressum.tsx"), "utf8");
 
-/** The same for each column the migration adds to `users`. */
-const NOTICE_OF_USERS_COLUMN: Record<string, string> = {
-    email: "deine Anmelde-E-Mail-Adresse",
-    email_verified_at: "wann sie bestätigt wurde",
-    created_at: "wann dein Konto angelegt wurde",
-    last_login_at: "wann du dich zuletzt angemeldet hast",
-    webauthn_user_id: "eine zufällige Kennung, unter der deine Passkeys dein Konto kennen"
+/** The same for each column the migrations add to a table that exists before them. */
+const NOTICE_OF_ADDED_COLUMN: Record<string, string> = {
+    "users.email": "deine Anmelde-E-Mail-Adresse",
+    "users.email_verified_at": "wann sie bestätigt wurde",
+    "users.created_at": "wann dein Konto angelegt wurde",
+    "users.last_login_at": "wann du dich zuletzt angemeldet hast",
+    "users.webauthn_user_id": "eine zufällige Kennung, unter der deine Passkeys dein Konto kennen",
+    "sessions.second_factor":
+        "ob die Sitzung den zweiten Schritt der Anmeldung gemacht hat, mit einem Passkey (und mit welchem) oder mit der Authenticator-App",
+    "sessions.second_factor_at":
+        "und wann (auch durch das Einrichten eines Passkeys oder der Authenticator-App)",
+    "sessions.public_id": "eine Sitzung mit einer zufälligen Kennung",
+    "sessions.device_browser": "mit welchem Browser",
+    "sessions.device_os": "welchem Betriebssystem",
+    "sessions.device_kind": "welcher Art von Gerät (Computer, Telefon oder Tablet)",
+    "magic_link_tokens.second_factor_failures":
+        "wie oft der zweite Schritt der Anmeldung damit nicht geklappt hat",
+    "magic_link_tokens.voided_at": "und wann er deshalb ungültig wurde",
+    "webauthn_ceremonies.magic_link_token_id":
+        "beim zweiten Schritt mit einem Verweis auf den Anmeldelink, zu dem sie gehört",
+    "account_notices.first_second_factor":
+        "Beim Hinzufügen eines Passkeys und beim Einrichten einer Authenticator-App speichern wir außerdem, ob dein Konto damit zum ersten Mal einen zweiten Schritt bei der Anmeldung bekommen hat"
 };
 
 describe("privacy notice of the login", () => {
@@ -129,13 +207,43 @@ describe("privacy notice of the login", () => {
         ],
         [
             "a passkey ceremony",
-            /Prüfaufgabe, die nach (\d+) Minuten abläuft/,
+            /Sie läuft nach (\d+) Minuten ab/,
             "ceremony_lifetime_ms",
             MINUTE_MS
         ],
         [
+            "the wrong second factors a link allows",
+            /ungültig wurde \(nach (\d+) Fehlversuchen\)/,
+            "second_factor_failures_per_link",
+            1
+        ],
+        [
+            "the wrong codes that block the Authenticator-App",
+            /Nach (\d+) falschen Codes innerhalb/,
+            "totp_failures_per_window",
+            1
+        ],
+        [
+            "the window of those codes",
+            /innerhalb von (\d+) Stunden nehmen wir bis zum Ende dieser \d+ Stunden keinen Code an/,
+            "totp_failure_window_ms",
+            HOUR_MS
+        ],
+        [
+            "the block's end",
+            /nehmen wir bis zum Ende dieser (\d+) Stunden keinen Code an/,
+            "totp_failure_window_ms",
+            HOUR_MS
+        ],
+        [
+            "how long a setup of the Authenticator-App waits for its code",
+            /nicht innerhalb von (\d+) Minuten mit einem Code bestätigt wird/,
+            "totp_pending_ms",
+            MINUTE_MS
+        ],
+        [
             "how soon an expired ceremony is removed",
-            /abläuft und spätestens (eine|\d+) Minuten? danach gelöscht/,
+            /Minuten ab und wird spätestens (eine|\d+) Minuten? danach gelöscht/,
             "housekeeping_interval_ms",
             MINUTE_MS
         ],
@@ -185,30 +293,100 @@ describe("privacy notice of the login", () => {
         );
     });
 
-    it("tells about every table and users column the login's migration creates", () => {
-        const tables = [...loginMigration.matchAll(/^CREATE TABLE (\w+)/gm)].map((m) => m[1]);
-        expect(tables.sort()).toEqual(Object.keys(NOTICE_OF_TABLE).sort());
-        const columns = [...loginMigration.matchAll(/^ +ADD COLUMN (\w+)/gm)].map((m) => m[1]);
-        expect(columns.sort()).toEqual(Object.keys(NOTICE_OF_USERS_COLUMN).sort());
-        // Only users gains columns.
-        expect([...loginMigration.matchAll(/^ALTER TABLE (\w+)/gm)].map((m) => m[1])).toEqual([
-            "users",
-            "users"
+    it("reads every migration after the first: the own login's and at least one more", () => {
+        expect(migrationsAfterTheFirst[0]).toBe("0002_own_auth.sql");
+        expect(migrationsAfterTheFirst.length).toBeGreaterThan(1);
+    });
+
+    it("finds the columns of every form of ALTER TABLE", () => {
+        expect(
+            addedColumnsOf(`
+ALTER TABLE users
+    -- A comment, ADD COLUMN not_one text;
+    ADD COLUMN email text COLLATE "C",
+    ADD COLUMN amount numeric(10, 2),
+    ADD CONSTRAINT users_amount CHECK (amount >= 0);
+ALTER TABLE users ADD COLUMN nick text;
+ALTER TABLE ONLY sessions ADD device text, ADD UNIQUE (device);
+ALTER TABLE IF EXISTS ONLY "notes" ADD COLUMN IF NOT EXISTS "seen" bigint DEFAULT (1);
+ALTER TABLE public.users ADD COLUMN shown boolean;
+ALTER TABLE users DROP COLUMN old;
+ALTER TYPE kind ADD VALUE 'New';
+DO $$ BEGIN EXECUTE format('ALTER TABLE sessions DROP CONSTRAINT %I', 'c'); END $$;
+`)
+        ).toEqual([
+            "users.email",
+            "users.amount",
+            "users.nick",
+            "sessions.device",
+            "notes.seen",
+            "users.shown"
         ]);
-        for (const phrase of [
+        expect(() => addedColumnsOf("ALTER TABLE t ADD COLUMN a int ADD COLUMN b int;")).toThrow();
+        // Forms it does not read are an error, not silence.
+        expect(() => addedColumnsOf("/* new */ ALTER TABLE t ADD COLUMN a int;")).toThrow();
+        expect(() =>
+            addedColumnsOf("DO $$ BEGIN ALTER TABLE t ADD COLUMN a int; END $$;")
+        ).toThrow();
+    });
+
+    it("tells about every table and added column the migrations after the first create", () => {
+        const tables = [...loginStatements.matchAll(/^CREATE TABLE (\w+)/gm)].map((m) => m[1]);
+        expect(tables.sort()).toEqual(Object.keys(NOTICE_OF_TABLE).sort());
+        // Every column they add, also to tables they do not create, and no other.
+        expect(addedColumnsOf(loginStatements).sort()).toEqual(
+            Object.keys(NOTICE_OF_ADDED_COLUMN).sort()
+        );
+        const phrases = [
             ...Object.values(NOTICE_OF_TABLE),
-            ...Object.values(NOTICE_OF_USERS_COLUMN)
-        ]) {
-            if (phrase !== null) expect(notice).toContain(phrase);
+            ...Object.values(NOTICE_OF_ADDED_COLUMN)
+        ].filter((phrase) => phrase !== null);
+        for (const phrase of phrases) expect(notice).toContain(phrase);
+        // One phrase per table or column: none stands for another.
+        for (const [i, phrase] of phrases.entries()) {
+            for (const [j, other] of phrases.entries()) {
+                if (i !== j) expect(other.includes(phrase), `${phrase} in ${other}`).toBe(false);
+            }
         }
     });
 
-    it("says which passkey a session logged in with, and that deleting it ends the session", () => {
-        expect(loginMigration).toMatch(/^ {4}credential_id +text/m);
-        expect(notice).toContain("ob du dich mit Link oder Passkey (und mit welchem) angemeldet");
+    it("says that a mailbox alone opens the account only while it has no second factor", () => {
+        expect(notice).not.toMatch(/Jeder mit Zugang zu deiner E-Mail-Adresse hat Zugang/);
         expect(notice).toContain(
-            "oder wenn du den Passkey löschst, mit dem du dich angemeldet hast"
+            "Solange du keinen zweiten Schritt bei der Anmeldung eingerichtet hast (einen Passkey oder eine Authenticator-App), hat jeder mit Zugang zu deiner E-Mail-Adresse Zugang zu deinen Daten"
         );
+    });
+
+    it("says how the Authenticator-App's key is stored and when it goes", () => {
+        expect(notice).toContain("Er liegt in der Datenbank ohne weitere Verschlüsselung.");
+        expect(notice).toContain(
+            "Das alles wird gelöscht, wenn du die Authenticator-App entfernst, der Vorstand sie entfernt oder dein Konto gelöscht wird; eine Einrichtung, die nicht innerhalb von 15 Minuten mit einem Code bestätigt wird, schon nach diesen 15 Minuten"
+        );
+    });
+
+    it("says which second factor a session proved, and that removing it ends the session", () => {
+        expect(loginSchema).toMatch(/^ {4}credential_id +text/m);
+        expect(notice).toContain(
+            "wenn der Passkey oder die Authenticator-App entfernt wird, mit dem bzw. der sie den zweiten Schritt gemacht hat, und eine Sitzung ohne zweiten Schritt, sobald dein Konto einen bekommt"
+        );
+    });
+
+    // The sentence of .plans/session-devices/PLAN.md T5, ending the sessions' item of the list.
+    it("says where the device of a login comes from and that it goes with the session", () => {
+        expect(notice).toContain(
+            "Zu jeder Anmeldung speichern wir außerdem, mit welchem Browser, welchem Betriebssystem und welcher Art von Gerät (Computer, Telefon oder Tablet) sie gemacht wurde. Das leiten wir bei der Anmeldung aus der Kennung ab, die dein Browser mitschickt; die Kennung selbst und deine IP-Adresse speichern wir dabei nicht. Du siehst diese Angaben unter „Ich“ bei deinen Anmeldungen, damit du sie wiedererkennen und einzeln beenden kannst. Sie werden mit der Sitzung gelöscht;"
+        );
+    });
+
+    it("names the two notices the interval between mails does not hold back", () => {
+        expect(notice).toContain(
+            "höchstens eine je Adresse alle 10 Minuten (sofort aber, wenn dein Konto damit zum ersten Mal einen zweiten Schritt bekommt oder die Codes deiner Authenticator-App gesperrt werden)"
+        );
+    });
+
+    it("says that the board's removal deletes passkeys and the Authenticator-App too", () => {
+        expect(notice).toContain("bis du ihn löschst oder der Vorstand ihn entfernt.");
+        expect(notice).toContain("der Vorstand sie entfernt oder dein Konto gelöscht wird");
     });
 
     it("says that a deleted passkey's name stays until its notice mail is a day old", () => {
@@ -216,7 +394,7 @@ describe("privacy notice of the login", () => {
     });
 
     it("says that a changed login email is told to the old address", () => {
-        expect(loginMigration).toMatch(/'LoginEmailChanged'/);
+        expect(loginSchema).toMatch(/'LoginEmailChanged'/);
         expect(notice).toContain(
             "um dir darüber eine E-Mail zu schicken, bei einer geänderten Anmelde-E-Mail-Adresse an die bisherige"
         );
@@ -246,7 +424,7 @@ describe("privacy notice of the login", () => {
             const statement = tableOf(table);
             if (how === "cascade") {
                 expect(statement, table).toMatch(
-                    /^ +user_id +text COLLATE "C"( NOT NULL)? REFERENCES users\(_id\) ON DELETE CASCADE,$/m
+                    /^ +user_id +text COLLATE "C"( NOT NULL)?( UNIQUE)? REFERENCES users\(_id\) ON DELETE CASCADE,$/m
                 );
             } else {
                 expect(statement, table).not.toMatch(/^ +user_id /m);

@@ -1,23 +1,30 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import nameCases from "../../server/src/passkey_name_cases.json";
 import redirectCases from "../../server/src/redirect_cases.json";
 import type { AuthErrorCode } from "./apiTypes/AuthErrorCode";
 import {
-    ADD_PASSKEY_TARGET,
     AUTH_POLICY,
     cleanPasskeyName,
     DEFAULT_REDIRECT,
     defaultPasskeyName,
+    factorTarget,
+    forgetLinkToken,
     fragmentToken,
     INVALID_NAME_MESSAGE,
     isAuthErrorCode,
     isIosHomeScreenApp,
+    isTotpCode,
     isValidRedirect,
+    knownSecondFactor,
+    knownSecondFactors,
     loginPath,
     minutesText,
     safeRedirect,
+    storeLinkToken,
     takeFragmentToken,
-    wantsNewPasskey
+    TOTP_CODE_MESSAGE,
+    wantedFactorAction,
+    type FactorAction
 } from "./auth";
 
 describe("minutesText", () => {
@@ -100,7 +107,7 @@ describe("the link's token", () => {
             { replaceState },
             "/login/verify"
         );
-        expect(token).toBe("secret");
+        expect(token).toEqual({ token: "secret", kept: false });
         expect(replaceState).toHaveBeenCalledOnce();
         expect(replaceState).toHaveBeenCalledWith(null, "", "/login/verify");
         // The token appears in no argument, so not in the new history entry either.
@@ -227,17 +234,166 @@ describe("iOS home-screen app", () => {
     });
 });
 
-describe("a new passkey after a new login", () => {
-    it("comes back to /ich through the login, which the server accepts as target", () => {
-        expect(isValidRedirect(ADD_PASSKEY_TARGET)).toBe(true);
-        expect(loginPath(ADD_PASSKEY_TARGET)).toBe("/login?redirect_to=%2Fich%3Fpasskey%3Dadd");
-        expect(wantsNewPasskey(new URL(ADD_PASSKEY_TARGET, "https://x.org").search)).toBe(true);
+describe("a change of a second factor after a new login", () => {
+    const actions: FactorAction[] = ["passkey-add", "passkey-delete", "totp-add", "totp-delete"];
+
+    it.each(actions)(
+        "comes back to /ich and to %s through the login, which the server accepts as target",
+        (action) => {
+            const passkey = action === "passkey-delete" ? "pk-1_a" : null;
+            const target = factorTarget({ action, passkey });
+            expect(isValidRedirect(target)).toBe(true);
+            expect(loginPath(target)).toBe(`/login?redirect_to=${encodeURIComponent(target)}`);
+            expect(new URL(target, "https://x.org").pathname).toBe("/ich");
+            expect(wantedFactorAction(new URL(target, "https://x.org").search)).toEqual({
+                action,
+                passkey
+            });
+        }
+    );
+
+    it("goes on with nothing unless asked for a known change", () => {
+        expect(wantedFactorAction("")).toBeNull();
+        expect(wantedFactorAction("?factor=")).toBeNull();
+        expect(wantedFactorAction("?factor=passkey-rename")).toBeNull();
+        // The parameter of the bundle before the second factor.
+        expect(wantedFactorAction("?passkey=add")).toBeNull();
+        expect(wantedFactorAction("?x=1&factor=totp-add")).toEqual({
+            action: "totp-add",
+            passkey: null
+        });
+    });
+});
+
+describe("second factors of an answer", () => {
+    it("keeps the kinds this bundle knows; a server from before names none", () => {
+        expect(knownSecondFactors(["Passkey", "Totp"])).toEqual(["Passkey", "Totp"]);
+        expect(knownSecondFactors(["Passkey", "SmartCard", "Totp"])).toEqual(["Passkey", "Totp"]);
+        expect(knownSecondFactors(undefined)).toEqual([]);
+        expect(knownSecondFactors(null)).toEqual([]);
+        expect(knownSecondFactors("Passkey")).toEqual([]);
+        expect(knownSecondFactor("Totp")).toBe("Totp");
+        expect(knownSecondFactor(undefined)).toBeNull();
+        expect(knownSecondFactor("SmartCard")).toBeNull();
+    });
+});
+
+describe("codes of the Authenticator-App", () => {
+    it("take the server's number of digits and nothing else", () => {
+        expect(AUTH_POLICY.totp_digits).toBe(6);
+        expect(isTotpCode("012345")).toBe(true);
+        expect(isTotpCode("12345")).toBe(false);
+        expect(isTotpCode("1234567")).toBe(false);
+        expect(isTotpCode("123 456")).toBe(false);
+        expect(isTotpCode("12345a")).toBe(false);
+        // Other scripts' digits, which the server's ASCII check refuses.
+        expect(isTotpCode("١٢٣٤٥٦")).toBe(false);
+        expect(TOTP_CODE_MESSAGE).toContain("6-stelligen Code");
+    });
+});
+
+describe("the token of an open second step", () => {
+    /** A `sessionStorage` of the test (this file runs without a DOM). */
+    const memoryStorage = () => {
+        const items = new Map<string, string>();
+        return {
+            getItem: (key: string) => items.get(key) ?? null,
+            setItem: (key: string, value: string) => void items.set(key, value),
+            removeItem: (key: string) => void items.delete(key),
+            items
+        };
+    };
+    const take = (hash: string, now: number) =>
+        takeFragmentToken({ hash }, { replaceState: vi.fn() }, "/login/verify", now)?.token ?? null;
+    const NOW = 1_800_000_000_000;
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
     });
 
-    it("opens the form only when asked", () => {
-        expect(wantsNewPasskey("")).toBe(false);
-        expect(wantsNewPasskey("?passkey=")).toBe(false);
-        expect(wantsNewPasskey("?passkey=delete")).toBe(false);
-        expect(wantsNewPasskey("?x=1&passkey=add")).toBe(true);
+    it("comes back without a fragment while the link's lifetime lasts", () => {
+        const storage = memoryStorage();
+        vi.stubGlobal("sessionStorage", storage);
+        storeLinkToken("kept", NOW);
+        expect(take("", NOW + AUTH_POLICY.magic_link_lifetime_ms - 1)).toBe("kept");
+        expect(take("", NOW + AUTH_POLICY.magic_link_lifetime_ms)).toBeNull();
+        // A stale one is removed.
+        expect(storage.items.size).toBe(0);
+    });
+
+    it("says that it was kept: the step opened, so the link was confirmed before", () => {
+        vi.stubGlobal("sessionStorage", memoryStorage());
+        storeLinkToken("kept", NOW);
+        const replaceState = vi.fn();
+        expect(takeFragmentToken({ hash: "" }, { replaceState }, "/login/verify", NOW)).toEqual({
+            token: "kept",
+            kept: true
+        });
+        // The same link from the address again: not "kept", and it stays kept.
+        expect(
+            takeFragmentToken({ hash: "#token=kept" }, { replaceState }, "/login/verify", NOW)
+        ).toEqual({ token: "kept", kept: false });
+        expect(take("", NOW)).toBe("kept");
+    });
+
+    it("gives way to another token in the address, which is of another link", () => {
+        const storage = memoryStorage();
+        vi.stubGlobal("sessionStorage", storage);
+        storeLinkToken("kept", NOW);
+        expect(take("#token=new", NOW)).toBe("new");
+        expect(storage.items.size).toBe(0);
+        expect(take("", NOW)).toBeNull();
+    });
+
+    it("keeps the time of the first opening when the step opens again for the same link", () => {
+        const storage = memoryStorage();
+        vi.stubGlobal("sessionStorage", storage);
+        storeLinkToken("kept", NOW);
+        storeLinkToken("kept", NOW + 60_000);
+        expect(JSON.parse(storage.items.get("login_link_token")!).expires_at).toBe(
+            NOW + AUTH_POLICY.magic_link_lifetime_ms
+        );
+        // Another link starts its own time.
+        storeLinkToken("other", NOW + 60_000);
+        expect(JSON.parse(storage.items.get("login_link_token")!).expires_at).toBe(
+            NOW + 60_000 + AUTH_POLICY.magic_link_lifetime_ms
+        );
+    });
+
+    it("is forgotten on request", () => {
+        const storage = memoryStorage();
+        vi.stubGlobal("sessionStorage", storage);
+        storeLinkToken("kept", NOW);
+        forgetLinkToken();
+        expect(take("", NOW)).toBeNull();
+    });
+
+    it("drops an entry it cannot read", () => {
+        const storage = memoryStorage();
+        vi.stubGlobal("sessionStorage", storage);
+        for (const raw of ["no json", "null", '{"token":""}', '{"token":"t","expires_at":"x"}']) {
+            storage.setItem("login_link_token", raw);
+            expect(take("", NOW)).toBeNull();
+            expect(storage.items.size).toBe(0);
+        }
+    });
+
+    it("leaves everything working when the storage refuses (private mode)", () => {
+        const refusing = {
+            getItem: () => {
+                throw new Error("SecurityError");
+            },
+            setItem: () => {
+                throw new Error("QuotaExceededError");
+            },
+            removeItem: () => {
+                throw new Error("SecurityError");
+            }
+        };
+        vi.stubGlobal("sessionStorage", refusing);
+        expect(() => storeLinkToken("t", NOW)).not.toThrow();
+        expect(() => forgetLinkToken()).not.toThrow();
+        expect(take("#token=a", NOW)).toBe("a");
+        expect(take("", NOW)).toBeNull();
     });
 });

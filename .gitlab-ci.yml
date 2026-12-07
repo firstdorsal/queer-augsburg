@@ -175,9 +175,9 @@ test-web:
             - server/src/document_validation_cases.json
             - server/src/redirect_cases.json
             - server/src/passkey_name_cases.json
-            # Read by src/pages/Impressum.test.ts (the login's tables, which the privacy notice
-            # describes) and src/documents.test.ts (the shutdown time).
-            - server/migrations-sql/0002_own_auth.sql
+            # Read by src/pages/Impressum.test.ts (every migration after 0001, whose tables and
+            # columns the privacy notice describes) and src/documents.test.ts (the shutdown time).
+            - server/migrations-sql/*
             - server/src/main.rs
             - deployment/templates/docker-compose.yml
             - deployment/templates/config/qa-web.yml

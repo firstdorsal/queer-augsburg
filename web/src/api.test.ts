@@ -96,6 +96,73 @@ describe.each([
         result: { ok: true, redirect_to: "/ich", created: true }
     },
     {
+        name: "verify_magic_link with a code",
+        call: (c: QaClient) => c.verify_magic_link("tok", { totp: "123456" }),
+        method: "POST",
+        path: "magic_link_verify",
+        body: { token: "tok", second_factor: { totp: "123456" } },
+        answer: json(200, { redirect_to: "/ich", created: false }),
+        result: { ok: true, redirect_to: "/ich", created: false }
+    },
+    {
+        name: "verify_magic_link with a passkey",
+        call: (c: QaClient) =>
+            c.verify_magic_link("tok", { passkey: { ceremony_id: "c1", credential: { id: "k" } } }),
+        method: "POST",
+        path: "magic_link_verify",
+        body: {
+            token: "tok",
+            second_factor: { passkey: { ceremony_id: "c1", credential: { id: "k" } } }
+        },
+        answer: json(200, { redirect_to: "/ich", created: false }),
+        result: { ok: true, redirect_to: "/ich", created: false }
+    },
+    {
+        name: "passkey_second_factor_start",
+        call: (c: QaClient) => c.passkey_second_factor_start("tok"),
+        method: "POST",
+        path: "passkey_second_factor_start",
+        body: { token: "tok" },
+        answer: json(200, { ceremony_id: "c1", options: requestOptions() }),
+        result: { ok: true, ceremony_id: "c1", options: requestOptions() }
+    },
+    {
+        name: "totp",
+        call: (c: QaClient) => c.totp(),
+        method: "GET",
+        path: "totp",
+        body: undefined,
+        answer: json(200, { confirmed_at: 5 }),
+        result: { ok: true, confirmed_at: 5 }
+    },
+    {
+        name: "totp_register_start",
+        call: (c: QaClient) => c.totp_register_start(),
+        method: "POST",
+        path: "totp_register_start",
+        body: {},
+        answer: json(200, { secret: "ABCD", otpauth_url: "otpauth://totp/x?secret=ABCD" }),
+        result: { ok: true, secret: "ABCD", otpauth_url: "otpauth://totp/x?secret=ABCD" }
+    },
+    {
+        name: "totp_register_finish",
+        call: (c: QaClient) => c.totp_register_finish("012345"),
+        method: "POST",
+        path: "totp_register_finish",
+        body: { code: "012345" },
+        answer: json(201, { confirmed_at: 7 }),
+        result: { ok: true, confirmed_at: 7 }
+    },
+    {
+        name: "totp_delete",
+        call: (c: QaClient) => c.totp_delete(),
+        method: "POST",
+        path: "totp_delete",
+        body: {},
+        answer: new Response(null, { status: 204 }),
+        result: { ok: true }
+    },
+    {
         name: "passkeys",
         call: (c: QaClient) => c.passkeys(),
         method: "GET",
@@ -452,6 +519,72 @@ describe("passkey start answers the browser could not take", () => {
             ceremony_id: "c2",
             options: creationRequired
         });
+    });
+});
+
+describe("second factor answers", () => {
+    const unexpected = (status: number) => ({
+        ok: false,
+        code: "unexpected",
+        status,
+        message: `Unerwartete Antwort vom Server (Fehler ${status}). Bitte versuche es später noch einmal.`,
+        retryAfter: null
+    });
+
+    it("refuses a passkey step that names no passkey (the browser would offer any)", async () => {
+        fetchMock.mockResolvedValue(
+            json(200, { ceremony_id: "c1", options: { ...requestOptions(), allowCredentials: [] } })
+        );
+        expect(await client().passkey_second_factor_start("tok")).toEqual(unexpected(200));
+        expect(console.error).toHaveBeenCalledOnce();
+    });
+
+    it("reads the way-back server's answer to the unknown route as a server too old for it", async () => {
+        // 3fff8c39 answers a path of the login it does not have exactly so.
+        fetchMock.mockResolvedValue(
+            json(400, {
+                code: "invalid_request",
+                message:
+                    "Die Anfrage passt nicht zu dieser Version der Seite. Bitte lade die Seite neu und versuche es noch einmal."
+            })
+        );
+        expect(await client().totp()).toEqual({
+            ok: false,
+            code: "outdated",
+            status: 400,
+            message: OUTDATED_MESSAGE,
+            retryAfter: null
+        });
+    });
+
+    it("logs which field an answer lacks, never the answer, which may hold the key", async () => {
+        const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        fetchMock.mockResolvedValue(json(200, { secret }));
+        expect(await client().totp_register_start()).toEqual(unexpected(200));
+        expect(console.error).toHaveBeenCalledOnce();
+        expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(secret);
+        expect(String(vi.mocked(console.error).mock.calls[0][0])).toContain("otpauth_url");
+    });
+
+    it("reads an Authenticator-App the answer does not name as none", async () => {
+        fetchMock.mockResolvedValue(json(200, {}));
+        expect(await client().totp()).toEqual({ ok: true, confirmed_at: null });
+        fetchMock.mockResolvedValue(json(200, { confirmed_at: null }));
+        expect(await client().totp()).toEqual({ ok: true, confirmed_at: null });
+    });
+
+    it.each([
+        ["no secret", { otpauth_url: "otpauth://totp/x" }],
+        ["no URL", { secret: "ABCD" }],
+        ["nothing", null]
+    ])("refuses a setup with %s", async (_name, answer) => {
+        fetchMock.mockResolvedValue(json(200, answer));
+        expect(await client().totp_register_start()).toEqual(unexpected(200));
+    });
+
+    it("refuses a confirmation that does not say when", async () => {
+        fetchMock.mockResolvedValue(json(201, {}));
+        expect(await client().totp_register_finish("123456")).toEqual(unexpected(201));
     });
 });
 

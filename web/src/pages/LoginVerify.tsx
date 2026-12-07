@@ -1,23 +1,22 @@
 import { Component } from "preact";
 import { route } from "preact-router";
 import type { AccountState, AuthFailure } from "../api";
-import { loginNotLoadedMessage, RETRY_FAILED, safeRedirect, takeFragmentToken } from "../auth";
+import type { MagicLinkVerifyResponseBody } from "../apiTypes/MagicLinkVerifyResponseBody";
+import type { SecondFactorKind } from "../apiTypes/SecondFactorKind";
+import {
+    DEAD_LINK_CODES,
+    forgetLinkToken,
+    knownSecondFactors,
+    loginNotLoadedMessage,
+    NEEDS_BOARD_CODE,
+    RETRY_FAILED,
+    safeRedirect,
+    takeFragmentToken
+} from "../auth";
+import LoginSecondFactor from "../components/LoginSecondFactor";
 import { Button, Loader, Message } from "../components/ui";
 import { RememberedFocus } from "../focus";
 import { G } from "../types";
-
-/** Codes after which only a new link helps. */
-const DEAD_LINK: ReadonlyArray<AuthFailure["code"]> = [
-    "link_invalid",
-    "link_expired",
-    "link_used",
-    "link_void"
-];
-/**
- * The address is the contact address of a member without login email (409): neither another
- * try nor a new link to it can log in until the board sets the login email.
- */
-const NEEDS_BOARD: AuthFailure["code"] = "account_needs_board";
 
 interface LoginVerifyProps {
     readonly g: G;
@@ -32,7 +31,16 @@ type LoginVerifyState =
           readonly step: "confirm";
           readonly email: string;
           readonly accountExists: boolean;
+          /** The account's second factors (none: the click logs in). */
+          readonly factors: ReadonlyArray<SecondFactorKind>;
           readonly verifying: boolean;
+      }
+    | {
+          /** The account has a second factor: the click opened the step that asks for it. */
+          readonly step: "second";
+          readonly token: string;
+          readonly email: string;
+          readonly factors: ReadonlyArray<SecondFactorKind>;
       }
     | { readonly step: "failed"; readonly failure: AuthFailure }
     | {
@@ -47,9 +55,17 @@ type LoginVerifyState =
 
 /** /login/verify#token=…, the page a mailed login link opens. */
 export default class LoginVerify extends Component<LoginVerifyProps, LoginVerifyState> {
-    /** Kept in memory only: the address bar loses it before the first request. */
+    /** Kept in memory: the address bar loses it before the first request. (The second step
+     * also keeps it in `sessionStorage`, see `storeLinkToken`.) */
     private token: string | null = null;
     private inspected = false;
+    /**
+     * The next inspect goes on into the second step, without "Als … anmelden": `kept`, the
+     * token was kept by the step, which opened only after that click (a reload); or the
+     * server's `second_factor_required` to that click, whose text stands if the inspect then
+     * names no factor this page can ask for.
+     */
+    private intoSecondStep: "kept" | AuthFailure | null = null;
     private unmounted = false;
     /** The control a new step starts with (marked `data-step-start`); focused when the step
      * changes, because the control that had the focus is gone with the old step. */
@@ -63,8 +79,10 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
 
     constructor(props: LoginVerifyProps) {
         super(props);
-        this.token = takeFragmentToken(window.location, window.history, "/login/verify");
-        this.state = this.token === null ? { step: "missing" } : { step: "checking" };
+        const link = takeFragmentToken(window.location, window.history, "/login/verify");
+        this.token = link?.token ?? null;
+        if (link?.kept) this.intoSecondStep = "kept";
+        this.state = link === null ? { step: "missing" } : { step: "checking" };
     }
 
     componentDidMount = () => {
@@ -91,13 +109,16 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
     componentWillUnmount = () => {
         this.unmounted = true;
         window.removeEventListener("hashchange", this.newToken);
+        // Left ("Abbrechen", "Neuen Link anfordern", logged in): no reload brings it back.
+        forgetLinkToken();
     };
 
     /** Another link pasted into this tab changes only the fragment, so the page stays. */
     private newToken = () => {
-        const token = takeFragmentToken(window.location, window.history, "/login/verify");
-        if (token === null) return;
-        this.token = token;
+        const link = takeFragmentToken(window.location, window.history, "/login/verify");
+        if (link === null || link.token === this.token) return;
+        this.token = link.token;
+        this.intoSecondStep = link.kept ? "kept" : null;
         this.retry();
     };
 
@@ -107,34 +128,73 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
         if (!client || this.token === null || this.inspected) return;
         this.inspected = true;
         this.setState({ step: "checking" });
+        const intoSecondStep = this.intoSecondStep;
+        this.intoSecondStep = null;
         const result = await client.inspect_magic_link(this.token);
         if (this.unmounted) return;
+        if (!result.ok) {
+            if (DEAD_LINK_CODES.includes(result.code) || result.code === NEEDS_BOARD_CODE) {
+                forgetLinkToken();
+            }
+            this.setState({ step: "failed", failure: result });
+            return;
+        }
+        const factors = knownSecondFactors(result.second_factors);
+        if (intoSecondStep !== null && intoSecondStep !== "kept" && factors.length === 0) {
+            // The server asks for a factor this page cannot name: no loop back to the click.
+            this.setState({ step: "failed", failure: intoSecondStep });
+            return;
+        }
         this.setState(
-            result.ok
-                ? {
+            intoSecondStep !== null && factors.length > 0
+                ? { step: "second", token: this.token, email: result.email, factors }
+                : {
                       step: "confirm",
                       email: result.email,
                       accountExists: result.account_exists,
+                      factors,
                       verifying: false
                   }
-                : { step: "failed", failure: result }
         );
     };
 
-    private verify = async () => {
+    /** "Als … anmelden": logs in, or opens the second step of an account that has one. */
+    private confirm = async () => {
         const client = this.props.g.qaClient;
         const state = this.state;
         if (!client || this.token === null || state.step !== "confirm" || state.verifying) return;
+        if (state.factors.length > 0) {
+            this.setState({
+                step: "second",
+                token: this.token,
+                email: state.email,
+                factors: state.factors
+            });
+            return;
+        }
         this.setState({ ...state, verifying: true });
         const result = await client.verify_magic_link(this.token);
         if (this.unmounted) return;
         if (!result.ok) {
+            if (result.code === "second_factor_required") {
+                // A second factor was set up since the inspect: ask which, then ask for it.
+                this.intoSecondStep = result;
+                this.retry();
+                return;
+            }
             this.setState({ step: "failed", failure: result });
             return;
         }
+        await this.verified(result);
+    };
+
+    private verified = async (result: MagicLinkVerifyResponseBody) => {
         this.token = null;
         await this.loadAccount(safeRedirect(result.redirect_to));
     };
+
+    /** The second step got an answer after which this link logs in no more. */
+    private linkEnded = (failure: AuthFailure) => this.setState({ step: "failed", failure });
 
     /** Goes on to the target once the account loads; says why not otherwise. */
     private loadAccount = async (target: string) => {
@@ -192,7 +252,7 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
                             data-step-start
                             loading={state.verifying}
                             disabled={state.verifying}
-                            onClick={this.verify}
+                            onClick={this.confirm}
                         >
                             {state.accountExists
                                 ? `Als ${state.email} anmelden`
@@ -203,8 +263,20 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
                         </Button>
                     </div>
                 );
+            case "second":
+                // Has its own focus target (`data-step-start`), the first of its controls.
+                return (
+                    <LoginSecondFactor
+                        g={this.props.g}
+                        token={state.token}
+                        email={state.email}
+                        factors={state.factors}
+                        onVerified={this.verified}
+                        onLinkEnded={this.linkEnded}
+                    />
+                );
             case "failed": {
-                if (state.failure.code === NEEDS_BOARD) {
+                if (state.failure.code === NEEDS_BOARD_CODE) {
                     return (
                         <>
                             <Message showIcon type="error">
@@ -223,7 +295,7 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
                         </>
                     );
                 }
-                const deadLink = DEAD_LINK.includes(state.failure.code);
+                const deadLink = DEAD_LINK_CODES.includes(state.failure.code);
                 return (
                     <>
                         <Message showIcon type="error">

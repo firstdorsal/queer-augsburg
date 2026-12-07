@@ -108,6 +108,7 @@ beforeEach(() => {
         "/api/get_own_user/": async () => json(user),
         "/api/auth/session/": async () => json(session),
         "/api/auth/passkeys/": async () => json({ passkeys: [] }),
+        "/api/auth/totp/": async () => json({ confirmed_at: null }),
         "/api/update_own_member_data/": async () => new Response("Ok")
     };
 });

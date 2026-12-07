@@ -14,6 +14,7 @@
 #   test file gated on the feature;
 # - test-server's rules cover every file outside server/ that the server's code or tests read,
 #   and test-deployment's every file outside deployment/ that deployment/tests read;
+# - ci-web-rules.sh refuses a test-web list that misses a file of a directory web/src reads;
 # - test-deployment runs every test of deployment/tests that needs neither docker nor mows-cli;
 # - no deployment script under pipefail pipes into a reader that stops early (`grep -q`, `head`);
 # - the server image ships change-login-email where the login support step runs it;
@@ -185,6 +186,18 @@ for path in server/migrations-sql/0002_own_auth.sql server/Dockerfile server/src
     covered "$path" test-deployment || fail "deployment/tests read $path, but test-deployment's rules: changes does not list it"
 done
 pass "test-server's rules cover the ${#reads[@]} reads outside server/, test-deployment's those of deployment/tests"
+
+# --- ci-web-rules.sh checks the files of a directory web/src reads ----------------------------
+# The privacy notice's test reads every migration from server/migrations-sql/ by listing it;
+# a test-web list without them must be refused.
+narrowed=$(mktemp)
+trap 'rm -f "$narrowed"' EXIT
+grep -vx '            - server/migrations-sql/\*' "$CI" >"$narrowed"
+! cmp -s "$CI" "$narrowed" || fail "test-web's changes no longer list server/migrations-sql/*"
+if bash "$ROOT/deployment/tests/ci-web-rules.sh" "$narrowed" >/dev/null 2>&1; then
+    fail "ci-web-rules.sh accepts a test-web list without the migrations the privacy notice's test reads"
+fi
+pass "ci-web-rules.sh refuses a test-web list that misses a file of a directory web/src reads"
 
 # --- test-deployment runs every test that needs neither docker nor mows-cli --------------------
 deployment_job=$(top test-deployment)

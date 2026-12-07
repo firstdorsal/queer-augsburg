@@ -183,11 +183,14 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                 <b>Technische Details</b>
                 <p>
                     Deine Mitgliedsdaten sind an deine Anmelde-E-Mail-Adresse bzw. an den Zugang zu
-                    dieser geknüpft. Jeder mit Zugang zu deiner E-Mail-Adresse hat Zugang zu deinen
-                    Daten (Das unterscheidet sich nicht zu den allermeisten anderen Online
-                    Services). Die Bestätigung, dass du deine Mitgliedsdaten gespeichert hast,
-                    schicken wir an deine Anmelde-E-Mail-Adresse, nicht an die E-Mail-Adresse im
-                    Formular. Die Anmeldung läuft über unseren eigenen Server. Dafür speichern wir:
+                    dieser geknüpft. Solange du keinen zweiten Schritt bei der Anmeldung
+                    eingerichtet hast (einen Passkey oder eine Authenticator-App), hat jeder mit
+                    Zugang zu deiner E-Mail-Adresse Zugang zu deinen Daten (das unterscheidet sich
+                    nicht von den allermeisten anderen Onlinediensten); danach braucht es dazu
+                    außerdem deinen Passkey oder einen Code deiner Authenticator-App. Die
+                    Bestätigung, dass du deine Mitgliedsdaten gespeichert hast, schicken wir an
+                    deine Anmelde-E-Mail-Adresse, nicht an die E-Mail-Adresse im Formular. Die
+                    Anmeldung läuft über unseren eigenen Server. Dafür speichern wir:
                 </p>
                 <ul>
                     <li>
@@ -198,47 +201,80 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                     </li>
                     <li>
                         zu jedem Anmeldelink die E-Mail-Adresse, für die er angefordert wurde, die
-                        Seite, auf die er führt, wann er angefordert und benutzt wurde, und einen
-                        Hashwert der IP-Adresse, von der er angefordert wurde (bei IPv6 nur der
-                        ersten 48 Bit), gebildet mit einem Schlüssel, den nur der laufende Server
-                        kennt. Der Link gilt 10 Minuten und nur einmal; den Link selbst speichern
-                        wir nur als Hashwert. Der Eintrag wird einen Tag nach der Anforderung
-                        gelöscht;
+                        Seite, auf die er führt, wann er angefordert und benutzt wurde, wie oft der
+                        zweite Schritt der Anmeldung damit nicht geklappt hat und wann er deshalb
+                        ungültig wurde (nach 5 Fehlversuchen), und einen Hashwert der IP-Adresse,
+                        von der er angefordert wurde (bei IPv6 nur der ersten 48 Bit), gebildet mit
+                        einem Schlüssel, den nur der laufende Server kennt. Der Link gilt 10 Minuten
+                        und nur einmal; den Link selbst speichern wir nur als Hashwert. Der Eintrag
+                        wird einen Tag nach der Anforderung gelöscht;
                     </li>
                     <li>
-                        zu jeder Anmeldung eine Sitzung: ob du dich mit Link oder Passkey (und mit
-                        welchem) angemeldet hast, wann du dich angemeldet hast, wann die Sitzung
-                        zuletzt benutzt wurde und wann sie abläuft. Dein Browser erhält dafür das
-                        Cookie <code>__Host-qa_session</code>, von dem wir nur einen Hashwert
-                        speichern. Eine Sitzung endet 30 Tage nach ihrer letzten Benutzung,
-                        spätestens 90 Tage nach der Anmeldung, wenn du dich unter „Ich“ abmeldest
-                        („Abmelden“, „Überall abmelden“) oder wenn du den Passkey löschst, mit dem
-                        du dich angemeldet hast. 7 Tage nach ihrem Ende wird sie gelöscht;
+                        zu jeder Anmeldung eine Sitzung mit einer zufälligen Kennung: wann du dich
+                        angemeldet hast, ob die Sitzung den zweiten Schritt der Anmeldung gemacht
+                        hat, mit einem Passkey (und mit welchem) oder mit der Authenticator-App, und
+                        wann (auch durch das Einrichten eines Passkeys oder der Authenticator-App),
+                        wann die Sitzung zuletzt benutzt wurde und wann sie abläuft. Dein Browser
+                        erhält dafür das Cookie <code>__Host-qa_session</code>, von dem wir nur
+                        einen Hashwert speichern. Eine Sitzung endet 30 Tage nach ihrer letzten
+                        Benutzung, spätestens 90 Tage nach der Anmeldung, wenn du dich unter „Ich“
+                        abmeldest („Abmelden“, „Überall abmelden“), wenn der Passkey oder die
+                        Authenticator-App entfernt wird, mit dem bzw. der sie den zweiten Schritt
+                        gemacht hat, und eine Sitzung ohne zweiten Schritt, sobald dein Konto einen
+                        bekommt. 7 Tage nach ihrem Ende wird sie gelöscht. Zu jeder Anmeldung
+                        speichern wir außerdem, mit welchem Browser, welchem Betriebssystem und
+                        welcher Art von Gerät (Computer, Telefon oder Tablet) sie gemacht wurde. Das
+                        leiten wir bei der Anmeldung aus der Kennung ab, die dein Browser
+                        mitschickt; die Kennung selbst und deine IP-Adresse speichern wir dabei
+                        nicht. Du siehst diese Angaben unter „Ich“ bei deinen Anmeldungen, damit du
+                        sie wiedererkennen und einzeln beenden kannst. Sie werden mit der Sitzung
+                        gelöscht;
                     </li>
                     <li>
                         zu jedem Passkey seinen öffentlichen Schlüssel mit den technischen Angaben,
-                        die zur Prüfung einer Anmeldung nötig sind, den Namen, den du ihm gibst, und
-                        wann er eingerichtet und zuletzt benutzt wurde, bis du ihn löschst.
-                        Fingerabdruck, Gesicht oder PIN verlassen dein Gerät nie. Dein Gerät bzw.
-                        Passwort-Manager speichert deine Anmelde-E-Mail-Adresse als Namen des
-                        Passkeys; synchronisiert dein Anbieter Passkeys (z. B. Apple, Google,
-                        Microsoft), liegt sie auch dort;
+                        die zur Prüfung des zweiten Schritts einer Anmeldung nötig sind, den Namen,
+                        den du ihm gibst, und wann er eingerichtet und zuletzt benutzt wurde, bis du
+                        ihn löschst oder der Vorstand ihn entfernt. Fingerabdruck, Gesicht oder PIN
+                        verlassen dein Gerät nie. Dein Gerät bzw. Passwort-Manager speichert deine
+                        Anmelde-E-Mail-Adresse als Namen des Passkeys; synchronisiert dein Anbieter
+                        Passkeys (z. B. Apple, Google, Microsoft), liegt sie auch dort;
+                    </li>
+                    <li>
+                        zu deiner Authenticator-App, wenn du eine einrichtest, ihren geheimen
+                        Schlüssel (TOTP nach RFC 6238), aus dem sie und unser Server die Codes
+                        berechnen. Er liegt in der Datenbank ohne weitere Verschlüsselung. Dazu
+                        speichern wir, wann du sie eingerichtet und mit einem Code bestätigt hast,
+                        den Zeitabschnitt des zuletzt angenommenen Codes (damit jeder Code nur
+                        einmal gilt) und wie viele falsche Codes seit wann eingegeben wurden: Nach
+                        10 falschen Codes innerhalb von 24 Stunden nehmen wir bis zum Ende dieser 24
+                        Stunden keinen Code an. Das alles wird gelöscht, wenn du die
+                        Authenticator-App entfernst, der Vorstand sie entfernt oder dein Konto
+                        gelöscht wird; eine Einrichtung, die nicht innerhalb von 15 Minuten mit
+                        einem Code bestätigt wird, schon nach diesen 15 Minuten;
                     </li>
                     <li>
                         zu jedem Hinzufügen und Entfernen eines Passkeys seinen Namen und den
-                        Zeitpunkt, und wenn deine Anmelde-E-Mail-Adresse geändert wird, die
+                        Zeitpunkt, ebenso den Zeitpunkt, wenn eine Authenticator-App eingerichtet
+                        oder entfernt wird, wenn der Vorstand den zweiten Schritt der Anmeldung
+                        entfernt und wenn die Codes deiner Authenticator-App nach zu vielen falschen
+                        gesperrt werden, und wenn deine Anmelde-E-Mail-Adresse geändert wird, die
                         bisherige Adresse und den Zeitpunkt, um dir darüber eine E-Mail zu schicken,
                         bei einer geänderten Anmelde-E-Mail-Adresse an die bisherige: höchstens eine
-                        je Adresse alle 10 Minuten, was sich dazwischen ändert, steht gesammelt in
-                        der nächsten. Der Eintrag wird einen Tag nach dieser E-Mail gelöscht, auch
-                        wenn du den Passkey schon gelöscht hast. Lässt sich die E-Mail nicht
-                        verschicken, wird der Eintrag ohne E-Mail einen Tag nach der Änderung
-                        gelöscht;
+                        je Adresse alle 10 Minuten (sofort aber, wenn dein Konto damit zum ersten
+                        Mal einen zweiten Schritt bekommt oder die Codes deiner Authenticator-App
+                        gesperrt werden), was sich dazwischen ändert, steht gesammelt in der
+                        nächsten. Beim Hinzufügen eines Passkeys und beim Einrichten einer
+                        Authenticator-App speichern wir außerdem, ob dein Konto damit zum ersten Mal
+                        einen zweiten Schritt bei der Anmeldung bekommen hat. Der Eintrag wird einen
+                        Tag nach dieser E-Mail gelöscht, auch wenn du den Passkey schon gelöscht
+                        hast. Lässt sich die E-Mail nicht verschicken, wird der Eintrag ohne E-Mail
+                        einen Tag nach der Änderung gelöscht;
                     </li>
                     <li>
-                        während einer Anmeldung mit Passkey und beim Einrichten eines Passkeys eine
-                        Prüfaufgabe, die nach 6 Minuten abläuft und spätestens eine Minute danach
-                        gelöscht wird.
+                        während des zweiten Schritts einer Anmeldung mit einem Passkey und beim
+                        Einrichten eines Passkeys eine Prüfaufgabe, beim zweiten Schritt mit einem
+                        Verweis auf den Anmeldelink, zu dem sie gehört. Sie läuft nach 6 Minuten ab
+                        und wird spätestens eine Minute danach gelöscht.
                     </li>
                 </ul>
                 <p>

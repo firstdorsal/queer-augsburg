@@ -1,4 +1,7 @@
 // @vitest-environment happy-dom
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { h } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -113,6 +116,22 @@ describe("/login, the mailed link is the only way in", () => {
     it("goes on for a member who is logged in", async () => {
         root = await mount(h(Login, { g: g(true) }));
         expect(router.route).toHaveBeenCalledWith("/ich", true);
+    });
+});
+
+describe("no page says that a passkey logs in by itself", () => {
+    // Resolved by node:path: happy-dom replaces the global URL.
+    const src = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const sources = readdirSync(src, { recursive: true, encoding: "utf8" }).filter(
+        (path) => /\.tsx?$/.test(path) && !path.endsWith(".test.ts")
+    );
+
+    it.each(["meldest du dich ohne E-Mail", "Mit Passkey anmelden"])("%s", (phrase) => {
+        expect(sources.length).toBeGreaterThan(50);
+        const saying = sources.filter((path) =>
+            readFileSync(resolve(src, path), "utf8").includes(phrase)
+        );
+        expect(saying).toEqual([]);
     });
 });
 

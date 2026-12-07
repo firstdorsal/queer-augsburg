@@ -36,18 +36,23 @@ import type { PasskeyRegisterFinishRequestBody } from "./apiTypes/PasskeyRegiste
 import type { PasskeyRegisterStartResponseBody } from "./apiTypes/PasskeyRegisterStartResponseBody";
 import type { PasskeyRenameRequestBody } from "./apiTypes/PasskeyRenameRequestBody";
 import type { PasskeyResponseBody } from "./apiTypes/PasskeyResponseBody";
+import type { PasskeySecondFactorStartResponseBody } from "./apiTypes/PasskeySecondFactorStartResponseBody";
 import type { PasskeysResponseBody } from "./apiTypes/PasskeysResponseBody";
 import type { Place } from "./apiTypes/Place";
 import type { RenameDocumentGroupRequestBody } from "./apiTypes/RenameDocumentGroupRequestBody";
 import type { SearchDocumentsResponseBody } from "./apiTypes/SearchDocumentsResponseBody";
+import type { SecondFactorBody } from "./apiTypes/SecondFactorBody";
 import { SendEmailPreviewResponseBody } from "./apiTypes/SendEmailPreviewResponseBody";
 import type { SessionResponseBody } from "./apiTypes/SessionResponseBody";
 import type { SetDocumentGroupsRequestBody } from "./apiTypes/SetDocumentGroupsRequestBody";
 import { SubmittedMember } from "./apiTypes/SubmittedMember";
+import type { TotpRegisterFinishRequestBody } from "./apiTypes/TotpRegisterFinishRequestBody";
+import type { TotpRegisterStartResponseBody } from "./apiTypes/TotpRegisterStartResponseBody";
+import type { TotpResponseBody } from "./apiTypes/TotpResponseBody";
 import { User } from "./apiTypes/User";
 import type { WikiDocument } from "./apiTypes/WikiDocument";
 import { isAuthErrorCode, NETWORK_MESSAGE, OUTDATED_MESSAGE } from "./auth";
-import { isRegisterStart } from "./passkeyOptions";
+import { isAssertionStart, isRegisterStart } from "./passkeyOptions";
 
 /** Whose meetings the cache holds: a user id, or "" for nobody logged in. */
 export const MEETINGS_CACHE_OWNER = "meetings_cache_owner";
@@ -137,12 +142,16 @@ const authFailure = (
 const unexpectedMessage = (status: number) =>
     `Unerwartete Antwort vom Server (Fehler ${status}). Bitte versuche es später noch einmal.`;
 
-/** A success whose body is not what the route answers. */
+/**
+ * A success whose body is not what the route answers. Logged by what is wrong, never with the
+ * body, which may hold a secret (the Authenticator-App's key).
+ */
 const malformedAnswer = (
     path: string,
-    answer: { readonly body: unknown; readonly status: number }
+    answer: { readonly status: number },
+    wrong: string
 ): AuthFailure => {
-    console.error(`/api/auth/${path}/ answered something else:`, answer.body);
+    console.error(`/api/auth/${path}/ answered something else: ${wrong}`);
     return authFailure("unexpected", answer.status, unexpectedMessage(answer.status));
 };
 
@@ -1030,9 +1039,16 @@ export class QaClient {
         return result.ok ? { ok: true, ...result.body } : result;
     };
 
-    /** Uses the link up and logs in (the server sets the session cookie). */
-    verify_magic_link = async (token: string): Promise<AuthResult<MagicLinkVerifyResponseBody>> => {
-        const body: MagicLinkVerifyRequestBody = { token };
+    /**
+     * Uses the link up and logs in (the server sets the session cookie). An account with a
+     * second factor needs `second_factor`: a code of its Authenticator-App or a passkey's answer.
+     */
+    verify_magic_link = async (
+        token: string,
+        second_factor?: SecondFactorBody
+    ): Promise<AuthResult<MagicLinkVerifyResponseBody>> => {
+        const body: MagicLinkVerifyRequestBody =
+            second_factor === undefined ? { token } : { token, second_factor };
         const result = await this.authRequest<MagicLinkVerifyResponseBody>(
             "POST",
             "magic_link_verify",
@@ -1051,7 +1067,13 @@ export class QaClient {
     passkey_register_start = async (): Promise<AuthResult<PasskeyRegisterStartResponseBody>> => {
         const result = await this.authRequest<unknown>("POST", "passkey_register_start", {});
         if (!result.ok) return result;
-        if (!isRegisterStart(result.body)) return malformedAnswer("passkey_register_start", result);
+        if (!isRegisterStart(result.body)) {
+            return malformedAnswer(
+                "passkey_register_start",
+                result,
+                "no ceremony with options the browser can take"
+            );
+        }
         return { ok: true, ceremony_id: result.body.ceremony_id, options: result.body.options };
     };
 
@@ -1093,6 +1115,84 @@ export class QaClient {
     /** Ends every session of the account, this one included. */
     logout_all = async (): Promise<AuthResult<{}>> => {
         const result = await this.authRequest<unknown>("POST", "logout_all", {});
+        return result.ok ? { ok: true } : result;
+    };
+
+    // The second factor: the passkey step of a link, and the Authenticator-App.
+
+    /**
+     * The passkey step of a link whose account has passkeys: the ceremony for
+     * `verify_magic_link`. Options the browser API could not take are `unexpected`.
+     */
+    passkey_second_factor_start = async (
+        token: string
+    ): Promise<AuthResult<PasskeySecondFactorStartResponseBody>> => {
+        const body: MagicLinkTokenBody = { token };
+        const result = await this.authRequest<unknown>("POST", "passkey_second_factor_start", body);
+        if (!result.ok) return result;
+        if (!isAssertionStart(result.body)) {
+            return malformedAnswer(
+                "passkey_second_factor_start",
+                result,
+                "no ceremony with options the browser can take that name a passkey"
+            );
+        }
+        return { ok: true, ceremony_id: result.body.ceremony_id, options: result.body.options };
+    };
+
+    /**
+     * When a code confirmed the own Authenticator-App; null without one. A server that does not
+     * know the route is `outdated`: the one of the way back answers an unknown route of the
+     * login with 400 `invalid_request` (a plain 404 is `outdated` already), and this request
+     * has no body that could be what it refuses.
+     */
+    totp = async (): Promise<AuthResult<TotpResponseBody>> => {
+        const result = await this.authRequest<Partial<TotpResponseBody> | null>("GET", "totp");
+        if (!result.ok && result.code === "invalid_request" && result.status === 400) {
+            return authFailure("outdated", result.status, OUTDATED_MESSAGE);
+        }
+        if (!result.ok) return result;
+        const confirmed_at = result.body?.confirmed_at;
+        return { ok: true, confirmed_at: typeof confirmed_at === "number" ? confirmed_at : null };
+    };
+
+    /** A new key for the Authenticator-App, as text and as the URL of its QR code. */
+    totp_register_start = async (): Promise<AuthResult<TotpRegisterStartResponseBody>> => {
+        const result = await this.authRequest<Partial<TotpRegisterStartResponseBody> | null>(
+            "POST",
+            "totp_register_start",
+            {}
+        );
+        if (!result.ok) return result;
+        const { secret, otpauth_url } = result.body ?? {};
+        if (typeof secret !== "string" || typeof otpauth_url !== "string") {
+            const missing = [
+                typeof secret === "string" ? null : "secret",
+                typeof otpauth_url === "string" ? null : "otpauth_url"
+            ].filter((field) => field !== null);
+            return malformedAnswer("totp_register_start", result, `no text ${missing.join(", ")}`);
+        }
+        return { ok: true, secret, otpauth_url };
+    };
+
+    /** Confirms the Authenticator-App with a code it shows. */
+    totp_register_finish = async (code: string): Promise<AuthResult<{ confirmed_at: number }>> => {
+        const body: TotpRegisterFinishRequestBody = { code };
+        const result = await this.authRequest<Partial<TotpResponseBody> | null>(
+            "POST",
+            "totp_register_finish",
+            body
+        );
+        if (!result.ok) return result;
+        const confirmed_at = result.body?.confirmed_at;
+        if (typeof confirmed_at !== "number")
+            return malformedAnswer("totp_register_finish", result, "no number confirmed_at");
+        return { ok: true, confirmed_at };
+    };
+
+    /** Removes the Authenticator-App; ends this session too if it proved the app. */
+    totp_delete = async (): Promise<AuthResult<{}>> => {
+        const result = await this.authRequest<unknown>("POST", "totp_delete", {});
         return result.ok ? { ok: true } : result;
     };
 }

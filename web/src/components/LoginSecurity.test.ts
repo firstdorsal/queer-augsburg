@@ -4,12 +4,14 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MEETINGS_CACHE_OWNER, meetingsCacheKey, QaClient, type AccountState } from "../api";
 import type { PasskeyInfo } from "../apiTypes/PasskeyInfo";
-import type { SessionMethod } from "../apiTypes/SessionMethod";
+import type { SecondFactorKind } from "../apiTypes/SecondFactorKind";
 import { AUTH_POLICY, INVALID_NAME_MESSAGE, RETRY_FAILED } from "../auth";
 import { PASSKEY_NOT_CREATED, type PasskeyCeremonies } from "../passkeys";
 import { button, buttons, click, dropFocus, flush, mount, testG, unmountAll } from "../testDom";
 import { creationOptions } from "../testFixtures";
-import LoginSecurity, { DELETE_ENDS_THIS_LOGIN, RELOGIN_TO_ADD_PASSKEY } from "./LoginSecurity";
+import { RELOGIN_BUTTON, RELOGIN_REASON } from "./LoginRelogin";
+import LoginSecurity, { DELETE_ENDS_THIS_LOGIN, PASSKEYS_INTRO } from "./LoginSecurity";
+import { LAST_FACTOR_REMOVED } from "./LoginTotp";
 
 const router = vi.hoisted(() => ({ route: vi.fn() }));
 vi.mock("preact-router", () => ({ route: router.route }));
@@ -34,8 +36,8 @@ let client: QaClient;
 /** What the server says is left of the recent login (`recent_login_left_ms`); a fresh login
  * unless a test says so. */
 let recentLeft: number;
-/** How the session logged in. */
-let method: SessionMethod;
+/** The second factor the session proved. */
+let secondFactor: SecondFactorKind | null;
 const MINUTE = 60_000;
 const onLoggedOut = vi.fn();
 const onSessionLost = vi.fn<() => Promise<AccountState>>();
@@ -60,20 +62,21 @@ beforeEach(() => {
     browser.passkeysSupported.mockReturnValue(true);
     client = new QaClient("https://api.example.org");
     recentLeft = AUTH_POLICY.recent_login_ms;
-    method = "MagicLink";
+    secondFactor = null;
     vi.spyOn(client, "auth_session").mockImplementation(async () => ({
         ok: true,
         session: {
             user_id: "u1",
             email: "a@example.org",
-            method,
-            second_factor: null,
+            method: "MagicLink",
+            second_factor: secondFactor,
             created_at: Date.now(),
             expires_at: Date.now() + AUTH_POLICY.session_idle_ms,
             recent_login_left_ms: recentLeft
         }
     }));
     vi.spyOn(client, "passkeys").mockResolvedValue({ ok: true, passkeys: [iphone, key] });
+    vi.spyOn(client, "totp").mockResolvedValue({ ok: true, confirmed_at: null });
     vi.spyOn(client, "logout").mockResolvedValue({ ok: true });
     vi.spyOn(client, "logout_all").mockResolvedValue({ ok: true });
     vi.spyOn(client, "passkey_delete").mockResolvedValue({ ok: true });
@@ -215,9 +218,9 @@ describe("adding a passkey", () => {
         browser.passkeysSupported.mockReturnValue(false);
         await mountSection();
         expect(buttons("Passkey hinzufügen")).toHaveLength(0);
-        expect(root.textContent).toContain(
-            "Dieser Browser kann keine Passkeys einrichten. Du kannst dich weiter mit einem Link per E-Mail anmelden."
-        );
+        expect(root.textContent).toContain("Dieser Browser kann keine Passkeys einrichten.");
+        // A login no longer works by the link alone once the account has a passkey.
+        expect(root.textContent).not.toContain("Link per E-Mail");
         expect(buttons("Umbenennen")).toHaveLength(2);
         expect(buttons("Löschen")).toHaveLength(2);
     });
@@ -276,22 +279,54 @@ describe("deleting the passkey of this login", () => {
     };
 
     it("asks knowing that it may end this login", async () => {
-        method = "Passkey";
+        secondFactor = "Passkey";
         await mountSection();
         await click(button("Löschen", { index: 0 }));
         expect(root.textContent).toContain(
-            `Danach kannst du dich damit nicht mehr anmelden. ${DELETE_ENDS_THIS_LOGIN}`
+            `Danach kannst du ihn nicht mehr für den zweiten Schritt bei der Anmeldung verwenden. ${DELETE_ENDS_THIS_LOGIN}`
         );
     });
 
-    it("does not say so to a login by link", async () => {
+    it("says that the link alone logs in afterwards only before the last second factor goes", async () => {
+        await mountSection();
+        await click(button("Löschen", { index: 0 }));
+        expect(root.textContent).not.toContain(LAST_FACTOR_REMOVED);
+        await unmountAll();
+        vi.mocked(client.passkeys).mockResolvedValue({ ok: true, passkeys: [iphone] });
+        await mountSection();
+        await click(button("Löschen", { index: 0 }));
+        expect(root.textContent).toContain(
+            `Danach kannst du ihn nicht mehr für den zweiten Schritt bei der Anmeldung verwenden. ${LAST_FACTOR_REMOVED}`
+        );
+        await unmountAll();
+        // With the Authenticator-App it is not the last.
+        vi.mocked(client.totp).mockResolvedValue({ ok: true, confirmed_at: 5 });
+        await mountSection();
+        await click(button("Löschen", { index: 0 }));
+        expect(root.textContent).not.toContain(LAST_FACTOR_REMOVED);
+    });
+
+    it("words the logout after the server's rule", () => {
+        expect(DELETE_ENDS_THIS_LOGIN).toBe(
+            "Wurde deine Anmeldung hier mit diesem Passkey bestätigt, beim Anmelden oder durch sein Einrichten, wirst du dabei abgemeldet."
+        );
+        expect(PASSKEYS_INTRO).toBe(
+            "Mit einem Passkey bestätigst du die Anmeldung nach dem Link aus der E-Mail mit Fingerabdruck, Gesicht oder PIN deines Geräts."
+        );
+        expect(RELOGIN_REASON["passkey-delete"]).toBe(
+            `Zum Löschen dieses Passkeys musst du dich in den letzten ${AUTH_POLICY.recent_login_ms / MINUTE} Minuten angemeldet haben. Melde dich dafür neu an, danach kannst du ihn gleich löschen.`
+        );
+    });
+
+    it("does not say so to a login with the Authenticator-App", async () => {
+        secondFactor = "Totp";
         await mountSection();
         await click(button("Löschen", { index: 0 }));
         expect(root.textContent).not.toContain(DELETE_ENDS_THIS_LOGIN);
     });
 
     it("is a logout when the server ended this session with it", async () => {
-        method = "Passkey";
+        secondFactor = "Passkey";
         await mountSection();
         vi.mocked(client.auth_session).mockResolvedValue(failure("no_session", 401));
         router.route.mockImplementation(() => {
@@ -305,7 +340,7 @@ describe("deleting the passkey of this login", () => {
     });
 
     it("stays when this session logged in with another passkey", async () => {
-        method = "Passkey";
+        secondFactor = "Passkey";
         await mountSection();
         await deleteFirst();
         expect(client.auth_session).toHaveBeenCalledTimes(2);
@@ -316,7 +351,7 @@ describe("deleting the passkey of this login", () => {
     });
 
     it("stays when the check gets no answer; the next request tells", async () => {
-        method = "Passkey";
+        secondFactor = "Passkey";
         await mountSection();
         vi.mocked(client.auth_session).mockResolvedValue(failure("network", 0));
         await deleteFirst();
@@ -324,7 +359,8 @@ describe("deleting the passkey of this login", () => {
         expect(buttons("Umbenennen")).toHaveLength(1);
     });
 
-    it("asks nothing more after a login by link, which no passkey ends", async () => {
+    it("asks nothing more after a login with the Authenticator-App, which no passkey ends", async () => {
+        secondFactor = "Totp";
         await mountSection();
         await deleteFirst();
         expect(client.auth_session).toHaveBeenCalledOnce();
@@ -333,8 +369,9 @@ describe("deleting the passkey of this login", () => {
 });
 
 describe("adding a passkey needs a recent login (server: reauth_required)", () => {
-    const RELOGIN = "Neu anmelden und Passkey hinzufügen";
-    const RELOGIN_ROUTE = "/login?redirect_to=%2Fich%3Fpasskey%3Dadd";
+    const RELOGIN = RELOGIN_BUTTON["passkey-add"];
+    const RELOGIN_TO_ADD_PASSKEY = RELOGIN_REASON["passkey-add"];
+    const RELOGIN_ROUTE = "/login?redirect_to=%2Fich%3Ffactor%3Dpasskey-add";
 
     it("offers to add one right after the login", async () => {
         recentLeft = MINUTE;
@@ -355,10 +392,14 @@ describe("adding a passkey needs a recent login (server: reauth_required)", () =
         ).toBe(RELOGIN_TO_ADD_PASSKEY);
         // No live region: the focused button reads it as its description, once.
         expect(
-            document.getElementById("relogin-reason")?.closest('[role="status"], [role="alert"]')
+            document
+                .getElementById("relogin-reason-passkey-add")
+                ?.closest('[role="status"], [role="alert"]')
         ).toBeNull();
-        // The rest of the section stays.
+        // The rest of the section stays; the Authenticator-App's setup needs the new login too.
         expect(buttons("Umbenennen")).toHaveLength(2);
+        expect(buttons("Authenticator-App einrichten")).toHaveLength(0);
+        expect(buttons(RELOGIN_BUTTON["totp-add"])).toHaveLength(1);
     });
 
     it("switches when the login gets too old while the page is open", async () => {
@@ -457,7 +498,7 @@ describe("adding a passkey needs a recent login (server: reauth_required)", () =
     });
 
     it("opens the form at once after that login", async () => {
-        window.history.replaceState(null, "", "/ich?passkey=add");
+        window.history.replaceState(null, "", "/ich?factor=passkey-add");
         await mountSection();
         expect(window.location.pathname + window.location.search).toBe("/ich");
         const name = root.querySelector<HTMLInputElement>("#new-passkey-name");
@@ -497,9 +538,11 @@ describe("adding a passkey needs a recent login (server: reauth_required)", () =
     });
 
     it("states the server's limit", () => {
-        expect(RELOGIN_TO_ADD_PASSKEY).toContain(
-            `in den letzten ${AUTH_POLICY.recent_login_ms / MINUTE} Minuten`
-        );
+        for (const reason of Object.values(RELOGIN_REASON)) {
+            expect(reason).toContain(
+                `in den letzten ${AUTH_POLICY.recent_login_ms / MINUTE} Minuten`
+            );
+        }
     });
 
     it("opens nothing on a plain /ich", async () => {
@@ -603,7 +646,7 @@ describe("screen readers", () => {
         await mountSection();
         await click(button("Löschen", { index: 1 }));
         const question =
-            "Passkey „Schlüssel“ wirklich löschen? Danach kannst du dich damit nicht mehr anmelden.";
+            "Passkey „Schlüssel“ wirklich löschen? Danach kannst du ihn nicht mehr für den zweiten Schritt bei der Anmeldung verwenden.";
         expect(document.activeElement).toBe(button("Abbrechen"));
         expect(describedBy(button("Abbrechen"))?.replace(/\s+/g, " ")).toBe(question);
         // The confirming button is the second "Löschen" now ("Löschen" of the other passkey first).

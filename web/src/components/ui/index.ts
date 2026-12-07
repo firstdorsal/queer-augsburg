@@ -1,5 +1,6 @@
 export { Button, ButtonGroup } from "./button";
 export { Checkbox, CheckboxGroup, Radio, RadioGroup, Switch } from "./choice";
+export { CodeInput } from "./code-input";
 export { DateTimePicker } from "./date-time-picker";
 export { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "./dialog";
 export { FileUpload } from "./file-upload";

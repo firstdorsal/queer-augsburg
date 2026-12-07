@@ -127,7 +127,7 @@ const isCeremonyId = (value: unknown): value is string => isString(value) && val
 /**
  * The start of an assertion: the ceremony to finish, and the options the browser gets, which
  * name at least one passkey (a request that names none would let the browser offer every
- * passkey of the site). No page calls it: none starts the passkey step of a login.
+ * passkey of the site). The answer of the passkey step of a login.
  */
 export const isAssertionStart = (body: unknown): body is PasskeySecondFactorStartResponseBody =>
     isObject(body) &&

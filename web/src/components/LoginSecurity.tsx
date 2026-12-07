@@ -2,27 +2,34 @@ import { Component } from "preact";
 import { route } from "preact-router";
 import type { AccountState, AuthFailure } from "../api";
 import type { PasskeyInfo } from "../apiTypes/PasskeyInfo";
-import type { SessionMethod } from "../apiTypes/SessionMethod";
+import type { SecondFactorKind } from "../apiTypes/SecondFactorKind";
 import {
-    ADD_PASSKEY_TARGET,
-    AUTH_POLICY,
     cleanPasskeyName,
     defaultPasskeyName,
+    factorTarget,
     formatDay,
+    ICH_PATH,
     INVALID_NAME_MESSAGE,
+    knownSecondFactor,
     loginPath,
     RETRY_FAILED,
-    wantsNewPasskey
+    wantedFactorAction,
+    type FactorAction,
+    type FactorRequest
 } from "../auth";
 import { RememberedFocus } from "../focus";
 import { PASSKEY_NOT_CREATED, passkeysSupported } from "../passkeys";
 import { G } from "../types";
+import { LoginRelogin } from "./LoginRelogin";
+import LoginTotp, { firstFactorWarning, LAST_FACTOR_REMOVED, type TotpAction } from "./LoginTotp";
 import { Button, Input, Loader, Message } from "./ui";
 
-/** The explanation when the login is too old to add a passkey (the server's limit). */
-export const RELOGIN_TO_ADD_PASSKEY = `Zum Einrichten eines Passkeys musst du dich in den letzten ${
-    AUTH_POLICY.recent_login_ms / 60_000
-} Minuten angemeldet haben. Melde dich dafür neu an, danach kannst du den Passkey gleich hinzufügen.`;
+export const PASSKEYS_INTRO =
+    "Mit einem Passkey bestätigst du die Anmeldung nach dem Link aus der E-Mail mit Fingerabdruck, Gesicht oder PIN deines Geräts.";
+
+/** Said in the status region when the Authenticator-App's setup or removal went through. */
+export const TOTP_ADDED = "Authenticator-App eingerichtet.";
+export const TOTP_REMOVED = "Authenticator-App entfernt.";
 
 interface LoginSecurityProps {
     readonly g: G;
@@ -36,9 +43,13 @@ interface LoginSecurityProps {
 interface LoginSecurityState {
     /** The login email; null only when it was removed by hand after the login. */
     readonly email: string | null;
-    /** How this session logged in; null before it loaded. */
-    readonly method: SessionMethod | null;
+    /** The second factor this session proved (at its login, or by setting one up here). */
+    readonly secondFactor: SecondFactorKind | null;
     readonly passkeys: PasskeyInfo[] | null;
+    /** When a code confirmed the Authenticator-App; null without one. */
+    readonly totpConfirmedAt: number | null;
+    /** The server has the Authenticator-App (one of the way back does not). */
+    readonly totpAvailable: boolean;
     readonly loadProblem: string | null;
     /** Loads that failed in a row: from the second on, the message says so. */
     readonly loadFailures: number;
@@ -48,8 +59,14 @@ interface LoginSecurityState {
     readonly deleting: string | null;
     /** The name typed for a new passkey; set, the form for it shows. */
     readonly adding: string | null;
-    /** The login is too old to add a passkey (`reauth_required`): a new login comes first. */
+    /** The login is too old to add a factor (`reauth_required`): a new login comes first. */
     readonly loginTooOld: boolean;
+    /** The change the server refused for an old login: its new login is offered in its place. */
+    readonly relogin: FactorRequest | null;
+    /** Came back from a new login for a change of the Authenticator-App: it goes on at once. */
+    readonly openTotp: TotpAction | null;
+    /** Changes when every open form closes: the Authenticator-App's are its own state. */
+    readonly totpForms: number;
     readonly confirmLogoutAll: boolean;
     readonly busy: boolean;
     readonly problem: string | null;
@@ -57,23 +74,32 @@ interface LoginSecurityState {
     readonly notice: string | null;
 }
 
-/** Added to the question before a passkey is deleted when this session is a passkey login:
- * the server ends the sessions of the passkey's logins with it. */
+/**
+ * Added to the question before a passkey is deleted when this session proved a passkey: the
+ * server ends the sessions that name the deleted one, which are those that proved it at their
+ * login or by setting it up while they had proved none, and the page does not know which one
+ * this session names.
+ */
 export const DELETE_ENDS_THIS_LOGIN =
-    "Hast du dich hier mit diesem Passkey angemeldet, wirst du dabei abgemeldet.";
+    "Wurde deine Anmeldung hier mit diesem Passkey bestätigt, beim Anmelden oder durch sein Einrichten, wirst du dabei abgemeldet.";
 
-/** "Anmeldung" on /ich: the login email, the passkeys and the logout buttons. */
+/** "Anmeldung" on /ich: the login email, the second factors and the logout buttons. */
 export default class LoginSecurity extends Component<LoginSecurityProps, LoginSecurityState> {
     state: LoginSecurityState = {
         email: null,
-        method: null,
+        secondFactor: null,
         passkeys: null,
+        totpConfirmedAt: null,
+        totpAvailable: true,
         loadProblem: null,
         loadFailures: 0,
         renaming: null,
         deleting: null,
         adding: null,
         loginTooOld: false,
+        relogin: null,
+        openTotp: null,
+        totpForms: 0,
         confirmLogoutAll: false,
         busy: false,
         problem: null,
@@ -91,8 +117,8 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     /** The control that had the focus when a request began; it gets it back when nothing else
      * takes it. */
     private focusBeforeBusy = new RememberedFocus();
-    /** Came back from "Neu anmelden und Passkey hinzufügen": the form opens at once. */
-    private openAddForm = false;
+    /** Came back from a new login for a change ("Neu anmelden und …"): it goes on once loaded. */
+    private wanted: FactorRequest | null = null;
     /** Shows the new login when the current one gets too old while the page is open. */
     private loginAgeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -108,9 +134,9 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     };
 
     componentDidMount = () => {
-        if (wantsNewPasskey(window.location.search)) {
-            // Once: a reload or a bookmark of /ich does not open it again.
-            this.openAddForm = true;
+        this.wanted = wantedFactorAction(window.location.search);
+        if (this.wanted !== null) {
+            // Once: a reload or a bookmark of /ich does not go on with it again.
             window.history.replaceState(null, "", window.location.pathname);
         }
         this.load();
@@ -151,32 +177,55 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     };
 
     /**
-     * Loads the login email and the passkeys. After a failed load, "Erneut versuchen" runs it
-     * again with the message and the button left in place (the button only disabled), so a
-     * repeated failure gives the focus back to the button; a load that works moves a lost
-     * focus to the passkeys, since the button is gone then.
+     * Loads the login email, the passkeys and the Authenticator-App. After a failed load,
+     * "Erneut versuchen" runs it again with the message and the button left in place (the
+     * button only disabled), so a repeated failure gives the focus back to the button; a load
+     * that works moves a lost focus to the passkeys, since the button is gone then.
      */
     private load = async () => {
         const client = this.props.g.qaClient;
         if (!client || this.state.busy) return;
         const again = this.state.loadProblem !== null;
         if (again) this.startBusy();
-        const [session, passkeys] = await Promise.all([client.auth_session(), client.passkeys()]);
+        const [session, passkeys, totp] = await Promise.all([
+            client.auth_session(),
+            client.passkeys(),
+            client.totp()
+        ]);
         if (this.unmounted) return;
-        if (!session.ok) return this.failed(session, true);
-        if (!passkeys.ok) return this.failed(passkeys, true);
-        const openForm = this.openAddForm && passkeysSupported();
-        this.openAddForm = false;
+        if (!session.ok) return this.failed(session, null, true);
+        if (!passkeys.ok) return this.failed(passkeys, null, true);
+        // A server from before the Authenticator-App does not know the route: none, and no setup.
+        if (!totp.ok && totp.code !== "outdated") return this.failed(totp, null, true);
+        const wanted = this.wanted;
+        this.wanted = null;
+        const openForm = wanted?.action === "passkey-add" && passkeysSupported();
+        const deleting =
+            wanted?.action === "passkey-delete" &&
+            passkeys.passkeys.some((passkey) => passkey.id === wanted.passkey)
+                ? wanted.passkey
+                : null;
+        const openTotp =
+            wanted?.action === "totp-add" || wanted?.action === "totp-delete"
+                ? wanted.action
+                : null;
         this.watchLoginAge(session.session.recent_login_left_ms);
-        // An opened form takes the focus itself (its name field).
-        if (again && !openForm && this.focusBeforeBusy.isLost()) this.focusNext = "passkeys";
+        // An opened form takes the focus itself (its name field, the setup of the app).
+        if (deleting !== null) this.focusNext = `delete-cancel-${deleting}`;
+        else if (again && !openForm && openTotp === null && this.focusBeforeBusy.isLost()) {
+            this.focusNext = "passkeys";
+        }
         this.setState({
             busy: false,
             loadProblem: null,
             loadFailures: 0,
             email: session.session.email,
-            method: session.session.method,
+            secondFactor: knownSecondFactor(session.session.second_factor),
             passkeys: passkeys.passkeys,
+            totpConfirmedAt: totp.ok ? totp.confirmed_at : null,
+            totpAvailable: totp.ok,
+            deleting,
+            openTotp,
             ...(openForm ? { adding: defaultPasskeyName(navigator.userAgent, new Date()) } : {})
         });
         this.props.onSessionLoaded(session.session.email);
@@ -197,31 +246,49 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     };
 
     /**
-     * Replaces "Passkey hinzufügen" with the new login. When that button had the focus, the
-     * focus moves to its successor, which carries the explanation as its description.
+     * Replaces "Passkey hinzufügen" and "Authenticator-App einrichten" with the new login. When
+     * one of them had the focus, the focus moves to its successor, which carries the
+     * explanation as its description.
      */
     private loginGotTooOld = () => {
-        const add = (this.base as HTMLElement | undefined)?.querySelector('[data-focus="add"]');
-        if (add && add === document.activeElement) {
-            this.setStateAndFocus({ loginTooOld: true }, "relogin");
+        const focused = (document.activeElement as HTMLElement | null)?.dataset?.focus;
+        const inHere = (this.base as HTMLElement | undefined)?.contains(document.activeElement);
+        if (inHere && focused === "add") {
+            this.setStateAndFocus({ loginTooOld: true }, "relogin-passkey-add");
+        } else if (inHere && focused === "totp-add") {
+            this.setStateAndFocus({ loginTooOld: true }, "relogin-totp-add");
         } else {
             this.setState({ loginTooOld: true });
         }
     };
 
-    /** A lost session goes to the login; anything else is shown here. */
-    private failed = (failure: AuthFailure, loading = false) => {
+    /**
+     * A lost session goes to the login; a change the server refused for an old login
+     * (`request`) offers its new login in place of every open form; anything else is shown
+     * here. Only `no_session` is a lost session: a 401 with another code (the second factor's)
+     * is a refusal like any other.
+     */
+    private failed = (failure: AuthFailure, request: FactorRequest | null, loading = false) => {
         if (failure.code === "no_session") {
             this.props.onSessionLost();
             return;
         }
-        if (failure.code === "reauth_required") {
-            // The explanation with its button replaces the form and the server's text.
+        if (failure.code === "reauth_required" && request !== null) {
+            // The explanation with its button replaces the forms and the server's text.
             clearTimeout(this.loginAgeTimer);
-            this.setStateAndFocus(
-                { busy: false, adding: null, loginTooOld: true, problem: null },
-                "relogin"
-            );
+            this.focusNext = `relogin-${request.action}`;
+            this.setState(({ totpForms }) => ({
+                busy: false,
+                adding: null,
+                renaming: null,
+                deleting: null,
+                openTotp: null,
+                totpForms: totpForms + 1,
+                loginTooOld: true,
+                relogin: request,
+                problem: null,
+                notice: null
+            }));
             return;
         }
         if (loading) {
@@ -251,7 +318,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         this.startBusy();
         const start = await client.passkey_register_start();
         if (this.unmounted) return;
-        if (!start.ok) return this.failed(start);
+        if (!start.ok) return this.failed(start, { action: "passkey-add", passkey: null });
         const created = await this.props.g.passkeyCeremonies.create(start.options);
         if (this.unmounted) return;
         if (!created.ok) {
@@ -272,12 +339,14 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
             name
         );
         if (this.unmounted) return;
-        if (!result.ok) return this.failed(result);
+        if (!result.ok) return this.failed(result, { action: "passkey-add", passkey: null });
         this.focusNext = "add";
-        this.setState(({ passkeys }) => ({
+        // The server set this session's second factor if it had none.
+        this.setState(({ passkeys, secondFactor }) => ({
             busy: false,
             adding: null,
-            passkeys: [result.passkey, ...(passkeys ?? [])]
+            passkeys: [result.passkey, ...(passkeys ?? [])],
+            secondFactor: secondFactor ?? "Passkey"
         }));
     };
 
@@ -293,7 +362,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         this.startBusy();
         const result = await client.passkey_rename(renaming.id, name);
         if (this.unmounted) return;
-        if (!result.ok) return this.failed(result);
+        if (!result.ok) return this.failed(result, null);
         this.replacePasskey(result.passkey);
         this.setStateAndFocus({ busy: false, renaming: null }, `rename-${renaming.id}`);
     };
@@ -304,17 +373,8 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         this.startBusy();
         const result = await client.passkey_delete(id);
         if (this.unmounted) return;
-        if (!result.ok) return this.failed(result);
-        if (this.state.method === "Passkey") {
-            // The server ended this session with the passkey if it logged in with it, and the
-            // answer does not say which passkey that was: the session itself does.
-            const session = await client.auth_session();
-            if (this.unmounted) return;
-            if (!session.ok && session.code === "no_session") {
-                this.leave(loginPath("/ich"));
-                return;
-            }
-        }
+        if (!result.ok) return this.failed(result, { action: "passkey-delete", passkey: id });
+        if (await this.endedWith("Passkey")) return;
         this.focusNext = "passkeys";
         this.setState(({ passkeys }) => ({
             busy: false,
@@ -324,8 +384,39 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     };
 
     /**
+     * Whether removing a factor of `kind` ended this session, which then leaves /ich: the server
+     * ends the sessions that proved the removed factor, and its answer does not say whether this
+     * was one of them (for passkeys it cannot know which one this session proved).
+     */
+    private endedWith = async (kind: SecondFactorKind): Promise<boolean> => {
+        const client = this.props.g.qaClient;
+        if (!client || this.state.secondFactor !== kind) return false;
+        const session = await client.auth_session();
+        if (this.unmounted) return true;
+        if (session.ok || session.code !== "no_session") return false;
+        this.leave(loginPath(ICH_PATH));
+        return true;
+    };
+
+    private totpConfirmed = (confirmedAt: number) =>
+        // The server set this session's second factor if it had none.
+        this.setState(({ secondFactor }) => ({
+            totpConfirmedAt: confirmedAt,
+            secondFactor: secondFactor ?? "Totp",
+            notice: TOTP_ADDED
+        }));
+
+    /** An app set up meanwhile elsewhere (`totp_exists`): shown as it is. */
+    private totpFound = (confirmedAt: number) => this.setState({ totpConfirmedAt: confirmedAt });
+
+    private totpRemoved = async () => {
+        this.setState({ totpConfirmedAt: null, notice: TOTP_REMOVED });
+        await this.endedWith("Totp");
+    };
+
+    /**
      * Ends this session (or every one), then goes to `target`: "/" after "Abmelden", the login
-     * page for a new login that comes back to the form for a new passkey.
+     * page for a new login that comes back to the change it was for.
      */
     private logout = async (everywhere: boolean, target = "/") => {
         const client = this.props.g.qaClient;
@@ -334,7 +425,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         const result = everywhere ? await client.logout_all() : await client.logout();
         if (this.unmounted) return;
         // Without a session there is nothing left to end.
-        if (!result.ok && result.code !== "no_session") return this.failed(result);
+        if (!result.ok && result.code !== "no_session") return this.failed(result, null);
         this.leave(target);
     };
 
@@ -349,10 +440,19 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         this.props.onLoggedOut();
     };
 
-    private relogin = () => this.logout(false, loginPath(ADD_PASSKEY_TARGET));
+    private relogin = (request: FactorRequest) =>
+        this.logout(false, loginPath(factorTarget(request)));
+
+    private renderRelogin = (action: FactorAction, passkey: string | null = null) => (
+        <LoginRelogin
+            action={action}
+            busy={this.state.busy}
+            onRelogin={() => this.relogin({ action, passkey })}
+        />
+    );
 
     private renderPasskey = (passkey: PasskeyInfo) => {
-        const { renaming, deleting, busy } = this.state;
+        const { renaming, deleting, busy, relogin } = this.state;
         if (renaming?.id === passkey.id) {
             return (
                 <li key={passkey.id} className="LoginPasskeyItem">
@@ -405,9 +505,10 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                 {deleting === passkey.id ? (
                     <div>
                         <p id={question}>
-                            Passkey „{passkey.name}“ wirklich löschen? Danach kannst du dich damit
-                            nicht mehr anmelden.
-                            {this.state.method === "Passkey" && ` ${DELETE_ENDS_THIS_LOGIN}`}
+                            Passkey „{passkey.name}“ wirklich löschen? Danach kannst du ihn nicht
+                            mehr für den zweiten Schritt bei der Anmeldung verwenden.
+                            {this.isLastFactor() && ` ${LAST_FACTOR_REMOVED}`}
+                            {this.state.secondFactor === "Passkey" && ` ${DELETE_ENDS_THIS_LOGIN}`}
                         </p>
                         <div className="LoginActions">
                             <Button
@@ -436,6 +537,8 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                             </Button>
                         </div>
                     </div>
+                ) : relogin?.action === "passkey-delete" && relogin.passkey === passkey.id ? (
+                    this.renderRelogin("passkey-delete", passkey.id)
                 ) : (
                     <div className="LoginActions">
                         <Button
@@ -478,40 +581,22 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         );
     };
 
+    /** Whether the account has a second factor (a passkey or a confirmed Authenticator-App). */
+    private hasFactor = () =>
+        (this.state.passkeys ?? []).length > 0 || this.state.totpConfirmedAt !== null;
+
+    /** Whether the account's only second factor is a single passkey. */
+    private isLastFactor = () =>
+        (this.state.passkeys ?? []).length === 1 && this.state.totpConfirmedAt === null;
+
     private renderAdd = () => {
         const { adding, busy, loginTooOld } = this.state;
         if (!passkeysSupported()) {
             // Passkeys made elsewhere stay listed, renamed and deleted here.
-            return (
-                <p>
-                    Dieser Browser kann keine Passkeys einrichten. Du kannst dich weiter mit einem
-                    Link per E-Mail anmelden.
-                </p>
-            );
+            return <p>Dieser Browser kann keine Passkeys einrichten.</p>;
         }
-        if (adding === null && loginTooOld) {
-            // An open form stays: the server decides when "Weiter" is pressed.
-            return (
-                <>
-                    {/* No alert: when it replaces the form, the focus goes to the button, which
-                        carries the text as its description. */}
-                    <Message showIcon type="info" role="none" className="LoginRelogin">
-                        <span id="relogin-reason">{RELOGIN_TO_ADD_PASSKEY}</span>
-                    </Message>
-                    <div className="LoginActions">
-                        <Button
-                            loading={busy}
-                            disabled={busy}
-                            aria-describedby="relogin-reason"
-                            data-focus="relogin"
-                            onClick={this.relogin}
-                        >
-                            Neu anmelden und Passkey hinzufügen
-                        </Button>
-                    </div>
-                </>
-            );
-        }
+        // An open form stays: the server decides when "Weiter" is pressed.
+        if (adding === null && loginTooOld) return this.renderRelogin("passkey-add");
         if (adding === null) {
             return (
                 <div className="LoginActions">
@@ -540,9 +625,16 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                     this.add();
                 }}
             >
+                {!this.hasFactor() && (
+                    <Message showIcon type="warning" role="none">
+                        <span id="first-factor-passkey">{firstFactorWarning("Passkey")}</span>
+                    </Message>
+                )}
                 <label htmlFor="new-passkey-name">Name des neuen Passkeys</label>
                 <Input
                     id="new-passkey-name"
+                    // The focus lands here: the warning above is read with the field.
+                    aria-describedby={this.hasFactor() ? undefined : "first-factor-passkey"}
                     ref={this.focusOnShow}
                     value={adding}
                     disabled={busy}
@@ -557,7 +649,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                         onClick={() =>
                             this.setStateAndFocus(
                                 { adding: null, problem: null, notice: null },
-                                this.state.loginTooOld ? "relogin" : "add"
+                                this.state.loginTooOld ? "relogin-passkey-add" : "add"
                             )
                         }
                     >
@@ -569,7 +661,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     };
 
     render = () => {
-        const { email, passkeys, loadProblem, problem, notice, busy, confirmLogoutAll } =
+        const { email, passkeys, loadProblem, problem, notice, busy, confirmLogoutAll, relogin } =
             this.state;
         if (loadProblem !== null) {
             const { loadFailures } = this.state;
@@ -614,10 +706,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                     Passkeys
                 </h2>
                 {passkeys.length === 0 ? (
-                    <p>
-                        Mit einem Passkey meldest du dich ohne E-Mail an, mit Fingerabdruck, Gesicht
-                        oder PIN deines Geräts.
-                    </p>
+                    <p>{PASSKEYS_INTRO}</p>
                 ) : (
                     <ul className="LoginPasskeys">{passkeys.map(this.renderPasskey)}</ul>
                 )}
@@ -636,6 +725,33 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                     )}
                 </div>
                 {this.renderAdd()}
+                {this.state.totpAvailable && (
+                    <LoginTotp
+                        // A string: Preact matches a key of 0 like none, and would make the
+                        // section anew whenever the passkeys' part above changes its shape.
+                        key={`forms-${this.state.totpForms}`}
+                        g={this.props.g}
+                        confirmedAt={this.state.totpConfirmedAt}
+                        firstFactor={!this.hasFactor()}
+                        endsThisLogin={this.state.secondFactor === "Totp"}
+                        loginTooOld={this.state.loginTooOld}
+                        relogin={
+                            relogin?.action === "totp-add" || relogin?.action === "totp-delete"
+                                ? relogin.action
+                                : null
+                        }
+                        reloginBusy={busy}
+                        openOnMount={this.state.openTotp}
+                        onRelogin={(action) => this.relogin({ action, passkey: null })}
+                        onFailed={(failure, action) =>
+                            this.failed(failure, { action, passkey: null })
+                        }
+                        onConfirmed={this.totpConfirmed}
+                        onFound={this.totpFound}
+                        onRemoved={this.totpRemoved}
+                        lastFactor={(this.state.passkeys ?? []).length === 0}
+                    />
+                )}
                 <h2>Abmelden</h2>
                 {confirmLogoutAll ? (
                     <>

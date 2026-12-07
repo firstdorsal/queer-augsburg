@@ -764,6 +764,17 @@ body,
     }
 }
 
+// "oder" between the passkey and the code in the second step of a login.
+.LoginOr {
+    margin: 16px 0px 8px;
+}
+
+// A hint below a field (the wrong tries a link allows).
+.LoginHint {
+    margin: 0px;
+    color: var(--ui-text-secondary);
+}
+
 .LoginPasskeys {
     list-style: none;
     margin: 0px 0px 12px;
@@ -788,7 +799,23 @@ body,
     margin: 8px 0px;
 }
 
-// "Neu anmelden und Passkey hinzufügen" on /ich: set apart from the list above it.
+// "Neu anmelden und …" on /ich: set apart from what is above it.
 .LoginRelogin {
     margin: 12px 0px 0px;
+}
+
+// The Authenticator-App's QR code on /ich on white with its quiet zone, which a camera needs
+// also in the dark theme; it shrinks on a narrow phone.
+.LoginTotp .QrCode {
+    display: inline-block;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 16px;
+    background: white;
+    line-height: 0;
+
+    svg {
+        max-width: 100%;
+        height: auto;
+    }
 }
