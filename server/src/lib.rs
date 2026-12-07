@@ -28,6 +28,9 @@ pub mod migrate;
 pub mod place_rules;
 pub mod router;
 pub mod state;
+// A schema of its own for the unit tests that need the database.
+#[cfg(test)]
+pub(crate) mod test_schema;
 pub mod types;
 pub mod utils;
 

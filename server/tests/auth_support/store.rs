@@ -9,7 +9,8 @@ use backend::auth::{SessionRef, CEREMONY_LIFETIME_MS};
 use backend::db::DB;
 use std::sync::Arc;
 
-pub const T0: i64 = 1_800_000_000_000;
+/// The library's, which its own unit tests count from too.
+pub const T0: i64 = backend::auth::T0;
 
 pub const MINUTE: i64 = 60_000;
 

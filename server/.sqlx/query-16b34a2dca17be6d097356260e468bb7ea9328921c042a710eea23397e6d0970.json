@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            DELETE FROM webauthn_ceremonies\n            WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3\n            RETURNING kind AS \"kind: CeremonyKind\", user_id, state, created_at\n            ",
+  "query": "\n        DELETE FROM webauthn_ceremonies\n        WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3\n            AND magic_link_token_id IS NOT DISTINCT FROM $4\n        RETURNING kind AS \"kind: CeremonyKind\", user_id, state, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -63,6 +63,7 @@
       "Left": [
         "Text",
         "Int8",
+        "Int8",
         "Int8"
       ]
     },
@@ -73,5 +74,5 @@
       false
     ]
   },
-  "hash": "bdb4f858ca9b215b9ab5693ea2891157c9fe32cb0058150bbed5adc017d4fff4"
+  "hash": "16b34a2dca17be6d097356260e468bb7ea9328921c042a710eea23397e6d0970"
 }

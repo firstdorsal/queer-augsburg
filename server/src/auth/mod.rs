@@ -20,6 +20,7 @@ pub mod rate_limit;
 pub mod redirect;
 pub mod store;
 pub mod tokens;
+pub mod totp;
 pub mod webauthn;
 
 use crate::config::{RateLimitConfig, ServerConfig, WebOrigin};
@@ -33,6 +34,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use url::Url;
+
+/// The site's name as a member's devices show it: in the passkey dialog (the name of the
+/// WebAuthn relying party) and in the code app (the issuer of the `otpauth` URL). It must
+/// contain no colon: the label of that URL splits issuer and account at one, and `totp`
+/// makes no URL with such an issuer.
+pub const SITE_NAME: &str = "Queer Augsburg";
 
 /// The time units of the login's millisecond timestamps.
 pub(crate) const MINUTE_MS: i64 = 60_000;
@@ -516,6 +523,11 @@ impl AuthContext {
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
+
+/// A fixed "now" for the tests of the login, which pass every time in: the store's unit tests
+/// and the integration tests (`tests/auth_support`) count from the same one.
+#[cfg(any(test, feature = "test-support"))]
+pub const T0: i64 = 1_800_000_000_000;
 
 #[cfg(test)]
 mod tests {

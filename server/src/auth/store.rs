@@ -23,7 +23,7 @@ use anyhow::Context;
 use rand::RngCore;
 use sqlx::postgres::PgConnection;
 use sqlx::types::Json;
-use sqlx::Connection;
+use sqlx::{Connection, Postgres, Transaction};
 use uuid::Uuid;
 use webauthn_rs::prelude::Passkey;
 
@@ -140,6 +140,48 @@ pub struct StoredPasskey {
     /// The owner's WebAuthn user handle.
     pub webauthn_user_id: Option<Uuid>,
     pub passkey: Passkey,
+}
+
+/// A passkey whose answer `verify` took ([`check_passkey`]).
+#[derive(Debug)]
+struct CheckedPasskey {
+    /// Its row (`webauthn_credentials._id`), which the session records.
+    passkey_id: String,
+    /// Its owner: a login by passkey alone learns its account from the passkey.
+    user_id: String,
+}
+
+/// What a login proved after the mailbox.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route proves a second factor yet; the one that does removes this line"
+    )
+)]
+enum SecondFactorProof<'a> {
+    /// One of the account's passkeys, by its row (`webauthn_credentials._id`): the session
+    /// names it, and ends when it is deleted.
+    Passkey { passkey_id: &'a str },
+    /// A code of the account's Authenticator-App.
+    Totp,
+}
+
+/// How a login was proven: one variant per kind of row a login makes in `sessions`
+/// ([`start_session`]), so no login records what the table's CHECKs refuse, or a passkey as
+/// second factor without the passkey.
+#[derive(Debug, Clone, Copy)]
+enum Proof<'a> {
+    /// The mailed link, and what was proven after it.
+    Link {
+        second_factor: Option<SecondFactorProof<'a>>,
+    },
+    /// A passkey by itself ([`DB::login_with_passkey`]), by its row
+    /// (`webauthn_credentials._id`).
+    PasskeyAlone { passkey_id: &'a str },
+    /// The dev login.
+    Dev,
 }
 
 /// A passkey that was deleted, and the sessions its logins had, now revoked.
@@ -502,15 +544,10 @@ impl DB {
             tx.rollback().await?;
             return Ok(Err(problem));
         };
-        let Some(session) = login(
-            &mut tx,
-            &link.email,
-            SessionMethod::MagicLink,
-            replaced,
-            now,
-        )
-        .await?
-        else {
+        let proof = Proof::Link {
+            second_factor: None,
+        };
+        let Some(session) = login(&mut tx, &link.email, proof, replaced, now).await? else {
             // The link stays unused: once the board has set the address, it works.
             tx.rollback().await?;
             return Ok(Err(LinkProblem::AccountNeedsBoard));
@@ -531,7 +568,7 @@ impl DB {
         now: i64,
     ) -> anyhow::Result<Option<NewSession>> {
         let mut tx = self.pool.begin().await?;
-        let session = login(&mut tx, email, SessionMethod::Dev, replaced, now).await?;
+        let session = login(&mut tx, email, Proof::Dev, replaced, now).await?;
         tx.commit().await?;
         Ok(session)
     }
@@ -623,7 +660,7 @@ impl DB {
         }))
     }
 
-    /// Keeps the server half of a ceremony for [`CEREMONY_LIFETIME_MS`](super::CEREMONY_LIFETIME_MS).
+    /// `store_ceremony` on a connection of the pool, for a ceremony that is bound to no link.
     pub async fn store_ceremony(
         &self,
         kind: CeremonyKind,
@@ -632,54 +669,20 @@ impl DB {
         state: &serde_json::Value,
         now: i64,
     ) -> anyhow::Result<CeremonyId> {
-        let id = CeremonyId::generate();
-        sqlx::query!(
-            r#"
-            INSERT INTO webauthn_ceremonies (_id, kind, user_id, session_id, state, created_at,
-                expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            "#,
-            id.as_str(),
-            kind as CeremonyKind,
-            user_id,
-            session.map(|session| session.id),
-            state,
-            now,
-            now + super::CEREMONY_LIFETIME_MS,
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
+        let mut connection = self.pool.acquire().await?;
+        store_ceremony(&mut connection, kind, user_id, session, None, state, now).await
     }
 
-    /// Takes a ceremony exactly once: with `session`, a registration of that session; without,
-    /// a login ceremony (registrations always have a session). `None` for an unknown,
-    /// expired, used or someone else's ceremony; a registration of another session is left in
-    /// place for its own.
+    /// `take_ceremony` on a connection of the pool, for a ceremony that is bound to no link:
+    /// one that is bound to a link is left in place.
     pub async fn take_ceremony(
         &self,
         id: &CeremonyId,
         session: Option<SessionRef>,
         now: i64,
     ) -> anyhow::Result<Option<Ceremony>> {
-        let row = sqlx::query!(
-            r#"
-            DELETE FROM webauthn_ceremonies
-            WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3
-            RETURNING kind AS "kind: CeremonyKind", user_id, state, created_at
-            "#,
-            id.as_str(),
-            now,
-            session.map(|session| session.id),
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|row| Ceremony {
-            kind: row.kind,
-            user_id: row.user_id,
-            state: row.state,
-            created_at: row.created_at,
-        }))
+        let mut connection = self.pool.acquire().await?;
+        take_ceremony(&mut connection, id, session, None, now).await
     }
 
     /// Stores a registered passkey: at most [`MAX_PASSKEYS`] per user (counted under the
@@ -841,11 +844,9 @@ impl DB {
         }))
     }
 
-    /// A passkey login: locks the stored credential of `owner` with this id, lets `verify`
-    /// check the browser's answer against it (and against the ceremony), and if `verify`
-    /// returns the updated passkey, stores it (counter, backup flags) and makes the session,
-    /// which records the passkey, all in one transaction. `Ok(None)`: the owner has no such
-    /// credential, or `verify` refused.
+    /// A login by passkey alone, in one transaction: `check_passkey`, and for a passkey
+    /// whose answer `verify` took, the session, which records the passkey. `Ok(None)`: the
+    /// owner has no such credential, or `verify` refused; nothing was written.
     pub async fn login_with_passkey<F>(
         &self,
         owner: PasskeyOwner<'_>,
@@ -857,60 +858,15 @@ impl DB {
     where
         F: FnOnce(StoredPasskey) -> Option<Passkey>,
     {
-        let (user_id, handle) = match owner {
-            PasskeyOwner::Handle(handle) => (None, Some(handle)),
-            PasskeyOwner::User(user_id) => (Some(user_id), None),
-            PasskeyOwner::Nobody => (None, None),
-        };
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query!(
-            r#"
-            SELECT c._id, c.user_id, c.passkey AS "passkey: Json<Passkey>", u.webauthn_user_id
-            FROM webauthn_credentials c JOIN users u ON u._id = c.user_id
-            WHERE c.credential_id = $1
-                AND c.user_id = COALESCE(
-                    $2::text COLLATE "C",
-                    (SELECT h._id FROM users h WHERE h.webauthn_user_id = $3::uuid)
-                )
-            FOR UPDATE OF c
-            "#,
-            credential_id,
-            user_id,
-            handle,
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
+        let Some(passkey) = check_passkey(&mut tx, owner, credential_id, now, verify).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
-        let stored = StoredPasskey {
-            user_id: row.user_id.clone(),
-            webauthn_user_id: row.webauthn_user_id,
-            passkey: row.passkey.0,
+        let proof = Proof::PasskeyAlone {
+            passkey_id: &passkey.passkey_id,
         };
-        let Some(updated) = verify(stored) else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        sqlx::query!(
-            "UPDATE webauthn_credentials SET passkey = $2, last_used_at = $3 WHERE _id = $1",
-            row._id,
-            Json(&updated) as _,
-            now
-        )
-        .execute(&mut *tx)
-        .await?;
-        let session = start_session(
-            &mut tx,
-            &row.user_id,
-            false,
-            SessionMethod::Passkey,
-            Some(&row._id),
-            replaced,
-            now,
-        )
-        .await?;
+        let session = start_session(&mut tx, &passkey.user_id, false, proof, replaced, now).await?;
         tx.commit().await?;
         Ok(Some(session))
     }
@@ -1382,6 +1338,137 @@ pub async fn fold_login_emails(
     .await
 }
 
+/// Keeps the server half of a ceremony for [`CEREMONY_LIFETIME_MS`](super::CEREMONY_LIFETIME_MS),
+/// bound to the link `magic_link_token_id` (`magic_link_tokens.id`) if one is given: then
+/// only [`take_ceremony`] for that link takes it.
+async fn store_ceremony(
+    connection: &mut PgConnection,
+    kind: CeremonyKind,
+    user_id: Option<&str>,
+    session: Option<SessionRef>,
+    magic_link_token_id: Option<i64>,
+    state: &serde_json::Value,
+    now: i64,
+) -> anyhow::Result<CeremonyId> {
+    let id = CeremonyId::generate();
+    sqlx::query!(
+        r#"
+        INSERT INTO webauthn_ceremonies (_id, kind, user_id, session_id, magic_link_token_id,
+            state, created_at, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        "#,
+        id.as_str(),
+        kind as CeremonyKind,
+        user_id,
+        session.map(|session| session.id),
+        magic_link_token_id,
+        state,
+        now,
+        now + super::CEREMONY_LIFETIME_MS,
+    )
+    .execute(&mut *connection)
+    .await?;
+    Ok(id)
+}
+
+/// Takes a ceremony exactly once: with `session`, a registration of that session; without,
+/// a login ceremony (registrations always have a session). And with `magic_link_token_id`
+/// (`magic_link_tokens.id`), a ceremony stored for that link; without, one stored for none.
+/// `None` for an unknown, expired or used ceremony and for someone else's, which is left in
+/// place for its own: a registration of another session, a ceremony of another link, of a
+/// link where none is expected, or of none where one is. The kind and the account of the
+/// ceremony taken are the caller's to check.
+async fn take_ceremony(
+    connection: &mut PgConnection,
+    id: &CeremonyId,
+    session: Option<SessionRef>,
+    magic_link_token_id: Option<i64>,
+    now: i64,
+) -> anyhow::Result<Option<Ceremony>> {
+    let row = sqlx::query!(
+        r#"
+        DELETE FROM webauthn_ceremonies
+        WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3
+            AND magic_link_token_id IS NOT DISTINCT FROM $4
+        RETURNING kind AS "kind: CeremonyKind", user_id, state, created_at
+        "#,
+        id.as_str(),
+        now,
+        session.map(|session| session.id),
+        magic_link_token_id,
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(row.map(|row| Ceremony {
+        kind: row.kind,
+        user_id: row.user_id,
+        state: row.state,
+        created_at: row.created_at,
+    }))
+}
+
+/// Checks a browser's answer against a stored passkey, in the caller's transaction: locks the
+/// credential of `owner` with this id until that transaction ends, lets `verify` check the
+/// answer against it (and against the ceremony), and if `verify` returns the updated passkey,
+/// stores it (counter, backup flags) with the time of its use. `None`: the owner has no such
+/// credential, and `verify` was not asked, or `verify` refused; nothing was written.
+async fn check_passkey<F>(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: PasskeyOwner<'_>,
+    credential_id: &[u8],
+    now: i64,
+    verify: F,
+) -> anyhow::Result<Option<CheckedPasskey>>
+where
+    F: FnOnce(StoredPasskey) -> Option<Passkey>,
+{
+    let (user_id, handle) = match owner {
+        PasskeyOwner::Handle(handle) => (None, Some(handle)),
+        PasskeyOwner::User(user_id) => (Some(user_id), None),
+        PasskeyOwner::Nobody => (None, None),
+    };
+    let row = sqlx::query!(
+        r#"
+        SELECT c._id, c.user_id, c.passkey AS "passkey: Json<Passkey>", u.webauthn_user_id
+        FROM webauthn_credentials c JOIN users u ON u._id = c.user_id
+        WHERE c.credential_id = $1
+            AND c.user_id = COALESCE(
+                $2::text COLLATE "C",
+                (SELECT h._id FROM users h WHERE h.webauthn_user_id = $3::uuid)
+            )
+        FOR UPDATE OF c
+        "#,
+        credential_id,
+        user_id,
+        handle,
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stored = StoredPasskey {
+        user_id: row.user_id.clone(),
+        webauthn_user_id: row.webauthn_user_id,
+        passkey: row.passkey.0,
+    };
+    let Some(updated) = verify(stored) else {
+        return Ok(None);
+    };
+    sqlx::query!(
+        "UPDATE webauthn_credentials SET passkey = $2, last_used_at = $3 WHERE _id = $1",
+        row._id,
+        Json(&updated) as _,
+        now
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(Some(CheckedPasskey {
+        passkey_id: row._id,
+        user_id: row.user_id,
+    }))
+}
+
 /// Writes a notice of `change` for the account (to `to_email`, else to its login email when
 /// the mail goes out), in the caller's transaction, so the change and its notice are one.
 async fn add_notice(
@@ -1444,25 +1531,30 @@ async fn set_login_email_if_free(
 }
 
 /// Finds or creates the account of `email` (verifying the address), then
-/// [`start_session`]. For a used link and the dev login. `None`: the address belongs to a
-/// member without login email ([`LinkProblem::AccountNeedsBoard`]); nothing was written.
+/// [`start_session`] with `proof`. For a used link and the dev login. Both steps write (the
+/// account if the address has none, `email_verified_at`, `last_login_at`, the session), so
+/// this runs after the proof is judged: a login that is refused has not come here, or rolls
+/// it back. `None`: the address belongs to a member without login email
+/// ([`LinkProblem::AccountNeedsBoard`]); nothing was written.
 async fn login(
     tx: &mut PgConnection,
     email: &str,
-    method: SessionMethod,
+    proof: Proof<'_>,
     replaced: Option<SessionRef>,
     now: i64,
 ) -> anyhow::Result<Option<NewSession>> {
     let Some((user_id, created)) = account_of_email(tx, email, now).await? else {
         return Ok(None);
     };
-    let session = start_session(tx, &user_id, created, method, None, replaced, now).await?;
+    let session = start_session(tx, &user_id, created, proof, replaced, now).await?;
     Ok(Some(session))
 }
 
 /// The account whose login email is `email`, or a new one (`generate_id(16)`, as Interossea
 /// made them). Marks the address verified and the login time. `None` instead of a new account
-/// when the SQL function `login_needs_board` says so.
+/// when the SQL function `login_needs_board` says so. Whatever it finds, it writes (the new
+/// account, `email_verified_at`, `last_login_at`): it is part of a login whose proof was
+/// accepted, not a way to look an account up before that.
 async fn account_of_email(
     tx: &mut PgConnection,
     email: &str,
@@ -1521,17 +1613,35 @@ async fn upsert_account(
 }
 
 /// The session of a login: the login time, the old session of the request's cookie revoked,
-/// the new session stored (with the passkey of a passkey login). `last_login_at` is set here
-/// for a passkey login too (a link login sets it in [`account_of_email`] already).
+/// the new session stored with its `proof`: the method, the second factor with `now` as the
+/// time it was proven (both columns null without one), and in `credential_id` the passkey of
+/// a login that used one, by itself or as its second factor. `last_login_at` is set here for
+/// a passkey login too (a link login sets it in [`account_of_email`] already).
 async fn start_session(
     tx: &mut PgConnection,
     user_id: &str,
     created: bool,
-    method: SessionMethod,
-    credential_id: Option<&str>,
+    proof: Proof<'_>,
     replaced: Option<SessionRef>,
     now: i64,
 ) -> anyhow::Result<NewSession> {
+    let (method, second_factor, passkey_id) = match proof {
+        Proof::Link {
+            second_factor: None,
+        } => (SessionMethod::MagicLink, None, None),
+        Proof::Link {
+            second_factor: Some(SecondFactorProof::Totp),
+        } => (SessionMethod::MagicLink, Some(SecondFactorKind::Totp), None),
+        Proof::Link {
+            second_factor: Some(SecondFactorProof::Passkey { passkey_id }),
+        } => (
+            SessionMethod::MagicLink,
+            Some(SecondFactorKind::Passkey),
+            Some(passkey_id),
+        ),
+        Proof::PasskeyAlone { passkey_id } => (SessionMethod::Passkey, None, Some(passkey_id)),
+        Proof::Dev => (SessionMethod::Dev, None, None),
+    };
     sqlx::query!(
         "UPDATE users SET last_login_at = $2 WHERE _id = $1",
         user_id,
@@ -1563,15 +1673,17 @@ async fn start_session(
     let expires_at = now + SESSION_IDLE_MS;
     let id = sqlx::query_scalar!(
         r#"
-        INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at,
-            last_seen_at, idle_expires_at, absolute_expires_at)
-        VALUES ($1, $2, $3, $4, $5, $5, $6, $7)
+        INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor,
+            second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)
         RETURNING id
         "#,
         &hash[..],
         user_id,
         method as SessionMethod,
-        credential_id,
+        passkey_id,
+        second_factor as Option<SecondFactorKind>,
+        second_factor.map(|_| now),
         now,
         expires_at,
         now + SESSION_ABSOLUTE_MS,
@@ -1595,4 +1707,245 @@ async fn start_session(
 fn is_unique_violation(error: &sqlx::Error, constraint: &str) -> bool {
     matches!(error, sqlx::Error::Database(db)
         if db.is_unique_violation() && db.constraint() == Some(constraint))
+}
+
+/// The helpers of this file with the inputs that no method of `DB` passes them yet: a session
+/// with a second factor, a ceremony bound to a link. The other tests of the store are in
+/// `tests/auth_store.rs`.
+#[cfg(test)]
+mod tests {
+    use super::super::T0;
+    use super::*;
+    use crate::test_schema::{in_a_schema_of_its_own, migrated};
+    use sqlx::PgPool;
+
+    const EMAIL: &str = "anna@example.org";
+    const PASSKEY_ID: &str = "passkey-of-anna1";
+
+    /// A login of [`EMAIL`] at `at`, in a transaction of its own.
+    async fn logged_in(db: &DB, proof: Proof<'_>, at: i64) -> NewSession {
+        let mut tx = db.pool.begin().await.unwrap();
+        let session = login(&mut tx, EMAIL, proof, None, at)
+            .await
+            .unwrap()
+            .expect("the address needs no board");
+        tx.commit().await.unwrap();
+        session
+    }
+
+    /// What the session's row says of its login: method, second factor, when that was proven,
+    /// passkey.
+    async fn proof_of(
+        pool: &PgPool,
+        session: &NewSession,
+    ) -> (
+        SessionMethod,
+        Option<SecondFactorKind>,
+        Option<i64>,
+        Option<String>,
+    ) {
+        sqlx::query_as(
+            "SELECT method, second_factor, second_factor_at, credential_id FROM sessions \
+             WHERE id = $1",
+        )
+        .bind(session.session.id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_records_the_second_factor_its_login_proved_and_when() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 1).await;
+            let link = |second_factor| Proof::Link { second_factor };
+            // Each login at a time of its own, so the factor's time is that login's.
+            for (at, proof, method, second_factor) in [
+                (T0 + 1, link(None), SessionMethod::MagicLink, None),
+                (
+                    T0 + 2,
+                    link(Some(SecondFactorProof::Totp)),
+                    SessionMethod::MagicLink,
+                    Some(SecondFactorKind::Totp),
+                ),
+                (T0 + 3, Proof::Dev, SessionMethod::Dev, None),
+            ] {
+                let session = logged_in(&db, proof, at).await;
+                assert_eq!(
+                    proof_of(&db.pool, &session).await,
+                    (method, second_factor, second_factor.map(|_| at), None),
+                    "{proof:?}"
+                );
+                assert_eq!(session.session.method, method);
+                assert_eq!(session.session.created_at, at);
+            }
+        })
+        .await;
+    }
+
+    /// A passkey as the second factor is in the session's row, so the session ends when the
+    /// passkey is deleted, as one of a login by that passkey alone does.
+    #[tokio::test]
+    async fn a_session_with_a_passkey_as_second_factor_names_it_and_ends_with_it() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 1).await;
+            let by_link = logged_in(
+                &db,
+                Proof::Link {
+                    second_factor: None,
+                },
+                T0,
+            )
+            .await;
+            let user = by_link.user_id.clone();
+            // The passkey's row; no login here reads the passkey itself.
+            sqlx::query(
+                "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, \
+                 created_at) VALUES ($1, $2, $3, '{}', 'Handy', $4)",
+            )
+            .bind(PASSKEY_ID)
+            .bind(&user)
+            .bind(&[7u8; 16][..])
+            .bind(T0)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let second_factor = Some(SecondFactorProof::Passkey {
+                passkey_id: PASSKEY_ID,
+            });
+            let with_passkey = logged_in(&db, Proof::Link { second_factor }, T0 + 1).await;
+            assert_eq!(
+                proof_of(&db.pool, &with_passkey).await,
+                (
+                    SessionMethod::MagicLink,
+                    Some(SecondFactorKind::Passkey),
+                    Some(T0 + 1),
+                    Some(PASSKEY_ID.to_string())
+                )
+            );
+
+            let id = PasskeyId::parse(PASSKEY_ID).unwrap();
+            let deleted = db
+                .delete_passkey(&user, &id, T0 + 2)
+                .await
+                .unwrap()
+                .expect("the passkey was there");
+            assert_eq!(deleted.revoked_sessions, [with_passkey.session.id]);
+            let ended: Vec<(i64, Option<i64>)> =
+                sqlx::query_as("SELECT id, revoked_at FROM sessions ORDER BY id")
+                    .fetch_all(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                ended,
+                [
+                    (by_link.session.id, None),
+                    (with_passkey.session.id, Some(T0 + 2))
+                ]
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_ceremony_is_taken_only_for_the_link_it_was_stored_for() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 2).await;
+            let user = logged_in(
+                &db,
+                Proof::Link {
+                    second_factor: None,
+                },
+                T0,
+            )
+            .await
+            .user_id;
+            let mut links = Vec::new();
+            for hash in [[1u8; 32], [2u8; 32]] {
+                let link: i64 = sqlx::query_scalar(
+                    "INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, \
+                     created_at, expires_at) VALUES ($1, $2, '/ich', $3, $4, $5) RETURNING id",
+                )
+                .bind(&hash[..])
+                .bind(EMAIL)
+                .bind(&[3u8; 32][..])
+                .bind(T0)
+                .bind(T0 + MAGIC_LINK_LIFETIME_MS)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                links.push(link);
+            }
+            let (link, other_link) = (links[0], links[1]);
+            let state = serde_json::json!({"x": 1});
+            let kind = CeremonyKind::Authentication;
+            let left = "SELECT count(*) FROM webauthn_ceremonies";
+
+            let mut connection = db.pool.acquire().await.unwrap();
+            let bound = store_ceremony(
+                &mut connection,
+                kind,
+                Some(&user),
+                None,
+                Some(link),
+                &state,
+                T0,
+            )
+            .await
+            .unwrap();
+            let free = store_ceremony(&mut connection, kind, Some(&user), None, None, &state, T0)
+                .await
+                .unwrap();
+
+            // Left in place: the link's ceremony for no link (also as the method of `DB`
+            // takes one) and for another link, the free one for a link.
+            for (id, expected) in [
+                (&bound, None),
+                (&bound, Some(other_link)),
+                (&free, Some(link)),
+            ] {
+                let taken = take_ceremony(&mut connection, id, None, expected, T0 + 1)
+                    .await
+                    .unwrap();
+                assert!(taken.is_none(), "{expected:?}");
+            }
+            assert!(db
+                .take_ceremony(&bound, None, T0 + 1)
+                .await
+                .unwrap()
+                .is_none());
+            let count: i64 = sqlx::query_scalar(left)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+
+            // Taken, once: each for what it was stored for.
+            let taken = take_ceremony(&mut connection, &bound, None, Some(link), T0 + 1)
+                .await
+                .unwrap()
+                .expect("the link's ceremony");
+            assert_eq!(taken.kind, kind);
+            assert_eq!(taken.user_id.as_deref(), Some(user.as_str()));
+            assert_eq!(taken.state, state);
+            assert_eq!(taken.created_at, T0);
+            assert!(
+                take_ceremony(&mut connection, &bound, None, Some(link), T0 + 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(db
+                .take_ceremony(&free, None, T0 + 1)
+                .await
+                .unwrap()
+                .is_some());
+            let count: i64 = sqlx::query_scalar(left)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        })
+        .await;
+    }
 }

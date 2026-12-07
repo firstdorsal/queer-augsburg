@@ -134,6 +134,14 @@ sha2 = "0.11.1"
 hmac = "0.13.0"
 # The mail templates of the login (`auth/mail/`), checked at compile time, HTML escaped.
 askama = { version = "0.16.1", default-features = false, features = ["config", "derive", "std"] }
+# The codes of an Authenticator-App, the second factor next to the passkey (`auth::totp`):
+# TOTP per RFC 6238. `otpauth` makes the URL of the setup's QR code. Without the default
+# features: `std` only adds the functions that read the system clock (the login passes its
+# time in), `migration` the names of the 5.x API.
+totp-rs = { version = "6", default-features = false, features = ["otpauth"] }
+# Compares a typed code with the expected ones in constant time (`auth::totp`); the version
+# and the features totp-rs locks.
+constant_time_eq = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 # This package with its test doubles, for the integration tests (`test-support` above).

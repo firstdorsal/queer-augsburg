@@ -1948,3 +1948,156 @@ async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirme
     assert!(db.second_factors_of("nobody").await.unwrap().is_empty());
     test.drop().await;
 }
+
+/// What the store's methods make for the routes of the login: a session by link, by the dev
+/// login or by a passkey alone records no second factor and no time of one, and a ceremony is
+/// bound to no link. With a second factor or a link, the same statements are tested where they
+/// are (`auth/store.rs`).
+#[tokio::test]
+async fn the_logins_record_no_second_factor_and_their_ceremonies_no_link() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    let (session, user, _) = session_of(db, "anna@example.org", T0).await;
+    db.dev_login("anna@example.org", None, T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let passkey = software_passkey();
+    db.register_passkey(&user, &passkey, "Handy", T0)
+        .await
+        .unwrap()
+        .unwrap();
+    db.login_with_passkey(
+        PasskeyOwner::User(&user),
+        passkey.cred_id(),
+        None,
+        T0 + 2,
+        |stored: StoredPasskey| Some(stored.passkey),
+    )
+    .await
+    .unwrap()
+    .expect("the passkey logs in");
+    let sessions: Vec<(String, bool, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT method::text, credential_id IS NOT NULL, second_factor::text, second_factor_at \
+         FROM sessions ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sessions,
+        [
+            ("MagicLink".to_string(), false, None, None),
+            ("Dev".to_string(), false, None, None),
+            ("Passkey".to_string(), true, None, None),
+        ]
+    );
+
+    let state = serde_json::json!({"x": 1});
+    for (kind, user_id, session) in [
+        (CeremonyKind::DiscoverableAuthentication, None, None),
+        (CeremonyKind::Authentication, Some(user.as_str()), None),
+        (
+            CeremonyKind::Registration,
+            Some(user.as_str()),
+            Some(session),
+        ),
+    ] {
+        let id = db
+            .store_ceremony(kind, user_id, session, &state, T0)
+            .await
+            .unwrap();
+        let bound: Option<i64> = test
+            .scalar("SELECT magic_link_token_id FROM webauthn_ceremonies")
+            .await;
+        assert_eq!(bound, None, "{kind:?}");
+        let taken = db
+            .take_ceremony(&id, session, T0 + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken.kind, kind);
+    }
+    test.drop().await;
+}
+
+/// `passkey` with its signature counter at `counter`, as an assertion that counted moves it.
+fn with_counter(
+    passkey: &webauthn_rs::prelude::Passkey,
+    counter: u64,
+) -> webauthn_rs::prelude::Passkey {
+    let mut json = serde_json::to_value(passkey).unwrap();
+    json["cred"]["counter"] = counter.into();
+    serde_json::from_value(json).unwrap()
+}
+
+/// The check of a passkey writes only for an answer `verify` took: then the passkey is stored
+/// as `verify` returned it, with the time of its use. A refusal by `verify` and a credential
+/// the owner does not have leave the passkey, the account and the sessions as they were.
+#[tokio::test]
+async fn a_passkey_is_stored_as_verify_returned_it_and_a_refusal_writes_nothing() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    let (_, user, _) = session_of(db, "anna@example.org", T0).await;
+    let passkey = software_passkey();
+    db.register_passkey(&user, &passkey, "Handy", T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let written = "SELECT (SELECT passkey::text || coalesce(last_used_at::text, ' unused') \
+                   FROM webauthn_credentials) || ' ' || (SELECT last_login_at::text FROM users) \
+                   || ' ' || (SELECT count(*)::text FROM sessions)";
+    let before: String = test.scalar(written).await;
+
+    let refused = db
+        .login_with_passkey(
+            PasskeyOwner::User(&user),
+            passkey.cred_id(),
+            None,
+            T0 + 1,
+            |_| None,
+        )
+        .await
+        .unwrap();
+    assert!(refused.is_none());
+    let unknown = db
+        .login_with_passkey(PasskeyOwner::User(&user), &[9; 16], None, T0 + 1, |_| {
+            panic!("verify was asked")
+        })
+        .await
+        .unwrap();
+    assert!(unknown.is_none());
+    assert_eq!(test.scalar::<String>(written).await, before);
+
+    assert_eq!(counter_of(&passkey), 0);
+    let session = db
+        .login_with_passkey(
+            PasskeyOwner::User(&user),
+            passkey.cred_id(),
+            None,
+            T0 + 2,
+            |stored: StoredPasskey| Some(with_counter(&stored.passkey, 7)),
+        )
+        .await
+        .unwrap()
+        .expect("the passkey logs in");
+    assert_eq!(session.user_id, user);
+    let (counter, last_used_at): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT (passkey #>> '{cred,counter}')::bigint, last_used_at FROM webauthn_credentials",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((counter, last_used_at), (7, Some(T0 + 2)));
+    // The session names the passkey's row.
+    let passkey_id: String = test.scalar("SELECT _id FROM webauthn_credentials").await;
+    let recorded: Option<String> = test
+        .scalar("SELECT credential_id FROM sessions WHERE method = 'Passkey'")
+        .await;
+    assert_eq!(recorded, Some(passkey_id));
+    test.drop().await;
+}

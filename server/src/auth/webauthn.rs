@@ -1,6 +1,7 @@
 //! The WebAuthn relying party and what the browser gets of a ceremony.
 
 use super::tokens::{hmac256, HmacPurpose};
+use super::SITE_NAME;
 use crate::types::{
     PasskeyAlgorithm, PasskeyAttestation, PasskeyAuthenticatorSelection, PasskeyCreationOptions,
     PasskeyCredentialProtection, PasskeyCredentialType, PasskeyDescriptor,
@@ -21,8 +22,6 @@ use webauthn_rs_proto::{
     RequestAuthenticationExtensions, RequestRegistrationExtensions, User, UserVerificationPolicy,
 };
 
-pub const RP_NAME: &str = "Queer Augsburg";
-
 /// The relying party of the website: its host is the RP id, its origin the only one allowed.
 /// A passkey made for one website (the dev domain, localhost) never works on another.
 pub fn relying_party(ui_origin: &Url) -> anyhow::Result<Webauthn> {
@@ -30,7 +29,7 @@ pub fn relying_party(ui_origin: &Url) -> anyhow::Result<Webauthn> {
         anyhow::bail!("uiOrigin has no host");
     };
     Ok(WebauthnBuilder::new(rp_id, ui_origin)?
-        .rp_name(RP_NAME)
+        .rp_name(SITE_NAME)
         .build()?)
 }
 
