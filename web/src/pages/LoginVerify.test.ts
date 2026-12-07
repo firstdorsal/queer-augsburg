@@ -87,7 +87,7 @@ describe("/login/verify", () => {
         await click(button("Als a@example.org anmelden"));
         expect(router.route).not.toHaveBeenCalled();
         expect(root.querySelector('[role="alert"]')?.textContent).toBe(
-            loginNotLoadedMessage("loggedOut", true)
+            loginNotLoadedMessage("loggedOut")
         );
         expect(document.activeElement).toBe(button("Neuen Link anfordern"));
         await click(button("Neuen Link anfordern"));
@@ -103,7 +103,7 @@ describe("/login/verify", () => {
         await flush();
         await click(button("Als a@example.org anmelden"));
         expect(root.querySelector('[role="alert"]')?.textContent).toBe(
-            loginNotLoadedMessage("unreachable", true)
+            loginNotLoadedMessage("unreachable")
         );
         expect(router.route).not.toHaveBeenCalled();
         await click(button("Erneut versuchen"));
@@ -139,7 +139,7 @@ describe("/login/verify", () => {
 
     it("gives the focus back to Erneut versuchen and says so when the retry fails too", async () => {
         const { retry, fail } = await unreachableAfterLogin();
-        expect(alert()?.textContent).toBe(loginNotLoadedMessage("unreachable", true));
+        expect(alert()?.textContent).toBe(loginNotLoadedMessage("unreachable"));
         for (let attempt = 0; attempt < 2; attempt++) {
             const before = alert();
             await retry();
@@ -149,7 +149,7 @@ describe("/login/verify", () => {
             // A new alert, so a screen reader announces it again, and its text says it.
             expect(alert()).not.toBe(before);
             expect(alert()?.textContent).toBe(
-                `${RETRY_FAILED} ${loginNotLoadedMessage("unreachable", true)}`
+                `${RETRY_FAILED} ${loginNotLoadedMessage("unreachable")}`
             );
         }
     });

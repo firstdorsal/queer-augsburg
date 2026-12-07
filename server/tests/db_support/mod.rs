@@ -73,7 +73,7 @@ pub fn settings() -> AuthSettings {
 pub fn auth_context() -> Arc<AuthContext> {
     Arc::new(
         AuthContext::builder(settings(), Arc::new(RecordingMailer::default()))
-            .build([0; 32])
+            .build()
             .unwrap(),
     )
 }

@@ -5,10 +5,9 @@
 //!
 //! Three layers: per client (an IPv4 address or an IPv6 /64), per IPv6 /48 (a site: whoever
 //! holds a whole /48, e.g. from a tunnel broker, has 65,536 /64s, but only one /48), and for
-//! the whole server (passkey login starts, and the link mails, which go through the mailcow
-//! of every other service of the owner and must never turn it into a spam source). The mail
-//! that confirms saved member data has a fourth instead of the server's: per account
-//! ([`RateLimits::take_member_mail`]).
+//! the whole server (the link mails, which go through the mailcow of every other service of
+//! the owner and must never turn it into a spam source). The mail that confirms saved member
+//! data has a fourth instead of the server's: per account ([`RateLimits::take_member_mail`]).
 //!
 //! A request counts only where every layer it passes through lets it pass: one that a layer
 //! refuses takes nothing from the others, and a client its site refuses is not remembered. So
@@ -33,8 +32,7 @@
 //! bounds the server's total, since anyone can make accounts, one link each: what remains is
 //! bounded by the per-client limits, e.g. one IPv4 client asking for links to accounts it
 //! made, ten a minute, gets up to 600 mails an hour into its own mailboxes (an owner's
-//! trade-off). The login-ceremony cap is set far above what a handful of clients can reach
-//! within their own allowances.
+//! trade-off).
 //!
 //! Each limit is the generic cell rate algorithm (GCRA): `n` per period at once, then one more
 //! every `period / n`. A client whose allowance is full again has nothing left to remember and
@@ -321,7 +319,6 @@ pub struct RateLimits {
     clock: LimitClock,
     per_client: PerLimit<PerClient>,
     member_mail_accounts: PerAccount,
-    login_ceremonies: Shared,
     mails: MailBudgets,
     held_back_log: Shared,
     held_back: AtomicU64,
@@ -353,7 +350,6 @@ impl RateLimits {
                 rate: Rate::new(config.member_mails_per_hour, MEMBER_MAIL_PERIOD),
                 next_free: Mutex::default(),
             },
-            login_ceremonies: Shared::new(per_minute(config.login_ceremonies_per_minute)),
             mails: MailBudgets {
                 minute: per_minute(config.mails_per_minute),
                 hour: Rate::new(config.mails_per_hour, HOUR),
@@ -370,17 +366,6 @@ impl RateLimits {
         self.per_client
             .get(limit)
             .check(client, self.clock.now(), || Ok(()))
-            .map_err(whole_seconds)
-    }
-
-    /// Counts one passkey login start: a passkey step of the client (and its site), and one of
-    /// the whole server's login starts, all of them or none. A start the server's cap refuses
-    /// leaves the client's steps as they were.
-    pub fn check_login_start(&self, client: ClientKey) -> Result<(), u64> {
-        let now = self.clock.now();
-        self.per_client
-            .get(Limit::PasskeyStep)
-            .check(client, now, || self.login_ceremonies.check(now))
             .map_err(whole_seconds)
     }
 
@@ -488,7 +473,6 @@ mod tests {
     const LINK_USES_PER_MINUTE: u32 = 30;
     const PASSKEY_STEPS_PER_MINUTE: u32 = 20;
     const SITE_FACTOR: u32 = 3;
-    const LOGIN_CEREMONIES_PER_MINUTE: u32 = 3000;
     const MAILS_PER_MINUTE: u32 = 30;
     const MAILS_PER_HOUR: u32 = 200;
     const MEMBER_MAILS_PER_HOUR: u32 = 6;
@@ -501,10 +485,6 @@ mod tests {
             (config.link_uses_per_minute, LINK_USES_PER_MINUTE),
             (config.passkey_steps_per_minute, PASSKEY_STEPS_PER_MINUTE),
             (config.site_factor, SITE_FACTOR),
-            (
-                config.login_ceremonies_per_minute,
-                LOGIN_CEREMONIES_PER_MINUTE,
-            ),
             (config.mails_per_minute, MAILS_PER_MINUTE),
             (config.mails_per_hour, MAILS_PER_HOUR),
             (config.member_mails_per_hour, MEMBER_MAILS_PER_HOUR),
@@ -551,7 +531,6 @@ mod tests {
             link_uses_per_minute: n(4),
             passkey_steps_per_minute: n(3),
             site_factor: n(2),
-            login_ceremonies_per_minute: n(6),
             mails_per_minute: n(1),
             mails_per_hour: n(2),
             member_mails_per_hour: n(5),
@@ -574,12 +553,6 @@ mod tests {
             passed += u32::from(limits.check(Limit::LinkRequest, key).is_ok());
         }
         assert_eq!(passed, 4);
-        for i in 0..6 {
-            limits
-                .check_login_start(client(&format!("192.0.2.{i}")))
-                .unwrap();
-        }
-        assert!(limits.check_login_start(client("192.0.2.6")).is_err());
         assert_eq!(limits.take_mail(MailTo::NoAccount), MailBudget::Send);
         assert!(matches!(
             limits.take_mail(MailTo::NoAccount),
@@ -711,6 +684,24 @@ mod tests {
             }
         }
         assert_eq!(passed, MEMBER_MAILS_PER_HOUR * SITE_FACTOR);
+        // An account used up takes nothing from the IPv6 client that asks for it, nor from its
+        // site: afterwards the /64 has its whole allowance, and its /48 three clients' worth.
+        let asking = client("2001:db8:a:1::");
+        for _ in 0..10 {
+            assert!(!limits.take_member_mail(asking, "u1"));
+        }
+        for j in 0..MEMBER_MAILS_PER_HOUR {
+            assert!(limits.take_member_mail(asking, &format!("a1-{j}")));
+        }
+        assert!(!limits.take_member_mail(asking, "a1-more"));
+        let mut passed = MEMBER_MAILS_PER_HOUR;
+        for i in 2..10u32 {
+            let key = client(&format!("2001:db8:a:{i:x}::"));
+            for j in 0..MEMBER_MAILS_PER_HOUR {
+                passed += u32::from(limits.take_member_mail(key, &format!("a{i}-{j}")));
+            }
+        }
+        assert_eq!(passed, MEMBER_MAILS_PER_HOUR * SITE_FACTOR);
         clock.advance(Duration::from_secs(600));
         assert!(limits.take_member_mail(a, "u1"));
         assert!(!limits.take_member_mail(a, "u1"));
@@ -718,51 +709,6 @@ mod tests {
         clock.advance(HOUR);
         limits.retain_recent();
         assert!(limits.is_empty());
-    }
-
-    /// A client of its own per start, `i` of up to 65,536.
-    fn nth_client(i: u32) -> ClientKey {
-        client(&format!("10.0.{}.{}", i / 256, i % 256))
-    }
-
-    #[test]
-    fn the_server_starts_at_most_so_many_login_ceremonies_a_minute() {
-        let (limits, clock) = stopped();
-        for i in 0..LOGIN_CEREMONIES_PER_MINUTE {
-            assert_eq!(limits.check_login_start(nth_client(i)), Ok(()));
-        }
-        assert_eq!(limits.check_login_start(nth_client(60_000)), Err(1));
-        // One more every 20 ms.
-        clock.advance(Duration::from_millis(20));
-        assert_eq!(limits.check_login_start(nth_client(60_001)), Ok(()));
-        assert!(limits.check_login_start(nth_client(60_002)).is_err());
-    }
-
-    /// A start the server's cap refuses takes nothing from the client or its site: afterwards
-    /// it still has every passkey step of its minute.
-    #[test]
-    fn a_start_the_server_refuses_takes_no_step_of_the_client() {
-        let (limits, _clock) = stopped();
-        for i in 0..LOGIN_CEREMONIES_PER_MINUTE {
-            limits.check_login_start(nth_client(i)).unwrap();
-        }
-        let refused = client("2001:db8:5:1::");
-        for _ in 0..3 {
-            assert!(limits.check_login_start(refused).is_err());
-        }
-        for _ in 0..PASSKEY_STEPS_PER_MINUTE {
-            assert_eq!(limits.check(Limit::PasskeyStep, refused), Ok(()));
-        }
-        assert!(limits.check(Limit::PasskeyStep, refused).is_err());
-        // Its site's other two clients' worth is untouched too.
-        let mut others = 0;
-        for i in 2..10u32 {
-            let key = client(&format!("2001:db8:5:{i:x}::"));
-            for _ in 0..PASSKEY_STEPS_PER_MINUTE {
-                others += u32::from(limits.check(Limit::PasskeyStep, key).is_ok());
-            }
-        }
-        assert_eq!(others, PASSKEY_STEPS_PER_MINUTE * (SITE_FACTOR - 1));
     }
 
     #[test]
@@ -911,46 +857,6 @@ mod tests {
             assert_eq!(account, MailBudget::Send, "{state:?}");
             assert_eq!(after_account, after_nobody, "{state:?}");
         }
-    }
-
-    /// Fifteen IPv4 clients at their full passkey allowance do not take the whole server's
-    /// login starts: a member's start still passes while they do, for ten minutes, and the
-    /// flooders get as many starts as without any server cap (their own limit is what stops
-    /// them).
-    #[test]
-    fn a_few_clients_cannot_take_every_members_passkey_login() {
-        let flood = |config: &RateLimitConfig| -> u32 {
-            let (limits, clock) = stopped_with(config);
-            let flooders: Vec<ClientKey> = (1..=15u8)
-                .map(|last| client(&format!("198.51.100.{last}")))
-                .collect();
-            let member = client("203.0.113.5");
-            let (mut flooder_starts, mut member_started) = (0u32, 0u32);
-            // A tick of 50 ms: every flooder retries at once, each gets one start per 3 s.
-            for tick in 0..12_000u32 {
-                clock.advance(Duration::from_millis(50));
-                for flooder in &flooders {
-                    flooder_starts += u32::from(limits.check_login_start(*flooder).is_ok());
-                }
-                if tick % 200 == 0 {
-                    assert_eq!(limits.check_login_start(member), Ok(()), "tick {tick}");
-                    member_started += 1;
-                }
-            }
-            assert_eq!(member_started, 60);
-            flooder_starts
-        };
-        let uncapped = RateLimitConfig {
-            login_ceremonies_per_minute: n(u32::MAX),
-            ..defaults()
-        };
-        assert_eq!(flood(&defaults()), flood(&uncapped));
-        // What it takes to reach the cap within one minute's allowances.
-        assert_eq!(LOGIN_CEREMONIES_PER_MINUTE, 150 * PASSKEY_STEPS_PER_MINUTE);
-        assert_eq!(
-            LOGIN_CEREMONIES_PER_MINUTE,
-            50 * PASSKEY_STEPS_PER_MINUTE * SITE_FACTOR
-        );
     }
 
     /// The server's limits run on the real clock, a route test's on one that moves only when

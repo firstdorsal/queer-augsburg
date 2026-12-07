@@ -1,6 +1,6 @@
-//! Where a login sends the member afterwards. Only paths of the website itself, so a link or
-//! a passkey login can never be turned into a redirect to another site. The rules are shared
-//! with the web (`web/src/auth.ts`) through `redirect_cases.json`.
+//! Where a login sends the member afterwards. Only paths of the website itself, so a login
+//! can never be turned into a redirect to another site. The rules are shared with the web
+//! (`web/src/auth.ts`) through `redirect_cases.json`.
 
 use url::Url;
 

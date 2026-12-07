@@ -1410,7 +1410,7 @@ step 1, on a file changed since the compare, and on a staged compose file that w
 ## The own login
 
 The server logs members in itself (`server/src/auth`): a link to the login email (10 minutes,
-one use), or a passkey. Sessions are rows of `sessions` in `qa-pg`, named by the cookie
+one use). Sessions are rows of `sessions` in `qa-pg`, named by the cookie
 `__Host-qa_session`; a deploy logs nobody out. Interossea (`qa-interossea-web`,
 `qa-interossea-server`) is stopped at the rollout and removed 30 days later ("After the
 window").
@@ -1511,8 +1511,8 @@ prefix broader than /24 (IPv4) or /64 (IPv6) unless `auth.allowBroadTrustedProxi
 which the template renders only for `routing: local` (the local stack's proxy has an address
 from Docker's pools, `deployment/local-config.sh`). A wrong list counts every request as
 traefik's: the whole site would share one allowance. Beyond the clients, the whole server
-has a budget of 30 link mails a minute and 200 an hour and starts at most 3000 passkey logins
-a minute. Every link takes from the mail budget while it lasts; past it a link to an address
+has a budget of 30 link mails a minute and 200 an hour. Every link takes from the mail
+budget while it lasts; past it a link to an address
 **without an account** still gets its 202 but no mail, and the log says `auth: mail budget
 used up` (at most once a minute): somebody floods the login with made-up addresses, look at
 the traefik access log. A link whose mail it held back is kept like a mailed one (it expires
@@ -1532,7 +1532,9 @@ knows members' addresses could use it up and lock them out; the owner keeps this
 Saving member data ("Meine Daten") sends a confirmation to the account's **login email**, never
 to the contact address in the form, at most `auth.limits.memberMailsPerHour` (default 6) an
 hour per account and per client; past that the data is saved without a mail, so a member who
-saved often within the hour gets no further confirmation.
+saved often within the hour gets no further confirmation. The key
+`auth.limits.loginCeremoniesPerMinute` is gone: a `qa-server.yml` that still has it stops the
+start, with `unknown field` in the log before `Listening on`; the release before accepts it.
 
 **Mail connections.** `mail.concurrentSends` (default 4) applies twice: the login's mails
 (links, account notices) and all other mails (member data, the rest of the API) each have that
@@ -1796,9 +1798,7 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
         so further changes within them come together up to about 11 minutes later (the
         server's minute timer), one change as "Neuer Passkey …" or "Passkey … entfernt",
         several as "Passkeys deines Kontos bei Queer Augsburg geändert" naming each. A second
-        mail that comes only then is no failure. Log out; log in with an empty field (the
-        browser offers the passkey) and with the address (also with a security key); in
-        Safari, Firefox and Chrome.
+        mail that comes only then is no failure.
     -   Open a document in one browser, "Überall abmelden" in another: the editor says
         "Bitte melde dich neu an" within a second.
     -   A browser still on the old bundle shows "logged out", and its "Login" lands on
@@ -2008,9 +2008,9 @@ prints addresses (contact addresses, to your terminal):
     server's next permission check.
 -   `bash deployment/own-auth/on-turing.sh login-support delete-passkey <user id> <passkey id>`:
     deletes one passkey (a lost device) as the server does when the member deletes it: it locks
-    the passkey first, so a login with it that runs at that moment finishes before, and then
-    ends the sessions its logins made, that one's included, and queues the "Passkey … entfernt"
-    mail.
+    the passkey first, so a login that checks the passkey at that moment finishes before, and
+    then ends the sessions that name the passkey, that one's included, and queues the
+    "Passkey … entfernt" mail.
 -   `bash deployment/own-auth/on-turing.sh login-support delete-account <user id>`: the deletion
     the privacy notice promises on request for an account without membership. In one
     transaction: the `users` row with its sessions, passkeys, ceremonies and account notices,
@@ -2141,10 +2141,10 @@ before:
     all), day step 4's question to `_sqlx_migrations`, `abandon` (afterwards the schema is the
     one of `0001` alone, object for object: with every migration applied, with the later rows
     parked before migration 2's, and with migration 2 alone), and login support on rows of
-    every kind, values that would break SQL included; also `delete-passkey` while a login with
-    the passkey holds its row, and `delete-account` on a member record of every status, while
-    a membership of the account is being saved, and while a passkey login or a link login of
-    the account holds its row.
+    every kind, values that would break SQL included; also `delete-passkey` while a login that
+    checks the passkey holds its row, and `delete-account` on a member record of every status,
+    while a membership of the account is being saved, and while a login that checks the passkey
+    or a link login of the account holds its row.
 -   `deployment/tests/templates.sh`: the templates of this section; its rendered part needs
     mows-cli and is a merge precondition (`--render`). It also renders the tree production's
     files come from (`1f60178`) and stops on any difference O2's list above does not have.

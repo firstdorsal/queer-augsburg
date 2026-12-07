@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 mod auth_support;
 mod db_support;
 mod drop_guard;
-use auth_support::{passkeys, AuthTest, Call, COOKIE, UI_ORIGIN};
+use auth_support::{AuthTest, Call, COOKIE, UI_ORIGIN};
 
 /// How fast a pushed logout must reach the socket.
 const PUSHED: Duration = Duration::from_secs(2);
@@ -197,8 +197,8 @@ async fn logging_out_everywhere_from_another_device_closes_every_editor() {
     test.drop().await;
 }
 
-/// A login in a browser that still has a session (a link opened there, or a passkey) ends that
-/// session, and an editor open on it closes at once, not at its next periodic check.
+/// A login in a browser that still has a session (a link opened there) ends that session, and
+/// an editor open on it closes at once, not at its next periodic check.
 #[tokio::test]
 async fn a_new_login_in_the_same_browser_closes_the_editor_of_the_old_session() {
     let Some(test) = AuthTest::new().await else {
@@ -211,7 +211,6 @@ async fn a_new_login_in_the_same_browser_closes_the_editor_of_the_old_session() 
         .await
         .unwrap()
         ._id;
-    // By link.
     let old = editor(&test, "anna@example.org").await;
     let mut socket = open(address, &document, Some(&old)).await.unwrap();
     assert_eq!(
@@ -227,29 +226,6 @@ async fn a_new_login_in_the_same_browser_closes_the_editor_of_the_old_session() 
     let token = test.link_token(sent + 1);
     let answer = test
         .call(Call::post("/api/auth/magic_link_verify/", json!({"token": token})).cookie(&old))
-        .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    assert_eq!(closed_with(&mut socket, PUSHED).await, Some(CLOSE_SESSION));
-
-    // By passkey, email first.
-    let cookie = answer.session_cookie().unwrap();
-    let mut key = passkeys::authenticator();
-    passkeys::register(&test, &cookie, &mut key, "Handy").await;
-    let mut socket = open(address, &document, Some(&cookie)).await.unwrap();
-    assert_eq!(
-        closed_with(&mut socket, Duration::from_millis(300)).await,
-        None
-    );
-    let start = passkeys::login_start(&test, Some("anna@example.org")).await;
-    let assertion = passkeys::assert_with(&mut key, &start["options"], None, None);
-    let answer = test
-        .call(
-            Call::post(
-                "/api/auth/passkey_login_finish/",
-                json!({"ceremony_id": start["ceremony_id"], "credential": assertion}),
-            )
-            .cookie(&cookie),
-        )
         .await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
     assert_eq!(closed_with(&mut socket, PUSHED).await, Some(CLOSE_SESSION));

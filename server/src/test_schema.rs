@@ -7,7 +7,7 @@ use crate::db::DB;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a login may take, and how long the removal waits for the schema's locks, as in
 /// `tests/db_support`.
@@ -102,4 +102,34 @@ pub(crate) async fn migrated(options: PgConnectOptions, max_connections: u32) ->
     let db = DB::new(pool);
     db.migrate().await.unwrap();
     db
+}
+
+/// How long [`until_lock_waits`] waits for the statements to reach their lock, as the
+/// integration tests wait for a condition (`tests/auth_support`'s `DEADLINE`): long enough
+/// for a slow runner, the state is polled.
+const LOCK_WAIT: Duration = Duration::from_secs(20);
+
+/// Waits until exactly `count` statements of the schema's sessions wait for a lock (a row's,
+/// or an advisory one): they have done everything up to it, and nothing after it. `db` is of
+/// that schema; `what` names the wait in the failure after [`LOCK_WAIT`].
+pub(crate) async fn until_lock_waits(db: &DB, count: i64, what: &str) {
+    let started = Instant::now();
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE application_name = current_setting('application_name') \
+             AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting == count {
+            return;
+        }
+        assert!(
+            started.elapsed() < LOCK_WAIT,
+            "{what}: {waiting} of {count} wait for a lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

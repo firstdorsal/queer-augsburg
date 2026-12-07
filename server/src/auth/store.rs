@@ -20,7 +20,6 @@ use crate::types::{
 };
 use crate::utils::generate_id;
 use anyhow::Context;
-use rand::RngCore;
 use sqlx::postgres::PgConnection;
 use sqlx::types::Json;
 use sqlx::{Connection, Postgres, Transaction};
@@ -77,7 +76,8 @@ pub enum EditorSession {
     NoPermission,
 }
 
-/// Mirrors the Postgres enum `webauthn_ceremony_kind`.
+/// Mirrors the Postgres enum `webauthn_ceremony_kind`: every label a row can carry, also
+/// `DiscoverableAuthentication`, which only a release with a login by passkey alone stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "webauthn_ceremony_kind")]
 pub enum CeremonyKind {
@@ -93,13 +93,6 @@ pub struct Ceremony {
     pub user_id: Option<String>,
     pub state: serde_json::Value,
     pub created_at: i64,
-}
-
-/// An address for an email-first login: folded, and its account with the account's passkeys.
-#[derive(Debug)]
-pub struct EmailFirstTarget {
-    pub folded_email: String,
-    pub account: Option<(String, Vec<Passkey>)>,
 }
 
 /// What a registration needs to know about the user.
@@ -121,21 +114,9 @@ pub enum RegisterProblem {
     Exists,
 }
 
-/// Whose passkey a login looks for. A credential id is unique per user only, so a login never
-/// looks one up without the user it expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasskeyOwner<'a> {
-    /// A discoverable login: the user handle the authenticator returned.
-    Handle(Uuid),
-    /// An email-first login: the account the ceremony was started for.
-    User(&'a str),
-    /// The ceremony of an email-first decoy: the lookup runs and finds nothing.
-    Nobody,
-}
-
 /// A stored passkey as the login sees it, locked until the login is decided.
 #[derive(Debug)]
-pub struct StoredPasskey {
+pub(crate) struct StoredPasskey {
     pub user_id: String,
     /// The owner's WebAuthn user handle.
     pub webauthn_user_id: Option<Uuid>,
@@ -144,11 +125,16 @@ pub struct StoredPasskey {
 
 /// A passkey whose answer `verify` took ([`check_passkey`]).
 #[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route asks for a passkey yet; the one that does removes this line"
+    )
+)]
 struct CheckedPasskey {
     /// Its row (`webauthn_credentials._id`), which the session records.
     passkey_id: String,
-    /// Its owner: a login by passkey alone learns its account from the passkey.
-    user_id: String,
 }
 
 /// What a login proved after the mailbox.
@@ -177,9 +163,6 @@ enum Proof<'a> {
     Link {
         second_factor: Option<SecondFactorProof<'a>>,
     },
-    /// A passkey by itself ([`DB::login_with_passkey`]), by its row
-    /// (`webauthn_credentials._id`).
-    PasskeyAlone { passkey_id: &'a str },
     /// The dev login.
     Dev,
 }
@@ -278,27 +261,6 @@ pub enum LoginEmailChanged {
 }
 
 impl DB {
-    // keys -------------------------------------------------------------------------------
-
-    /// The key `name` of `auth_keys`, made from 32 random bytes by the first caller; every
-    /// later caller (and every later start) reads the same one.
-    pub async fn auth_key(&self, name: &str) -> anyhow::Result<[u8; 32]> {
-        let mut fresh = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut fresh);
-        sqlx::query!(
-            "INSERT INTO auth_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
-            name,
-            &fresh[..]
-        )
-        .execute(&self.pool)
-        .await?;
-        let key = sqlx::query_scalar!("SELECT key FROM auth_keys WHERE name = $1", name)
-            .fetch_one(&self.pool)
-            .await?;
-        key.try_into()
-            .map_err(|_| anyhow::anyhow!("auth key {name} is not 32 bytes"))
-    }
-
     // sessions ---------------------------------------------------------------------------
 
     /// The live session of a cookie and its user, in one round trip; moves the idle expiry on
@@ -575,38 +537,6 @@ impl DB {
 
     // passkeys ---------------------------------------------------------------------------
 
-    /// The folded address, its account and the account's passkeys (email-first login). One
-    /// statement whatever the address; reading an account's passkeys still takes longer than
-    /// finding none, which the handler's answer floor hides (`http::AnswerFloor`).
-    pub async fn passkeys_of_email(&self, email: &str) -> anyhow::Result<EmailFirstTarget> {
-        let rows = sqlx::query!(
-            r#"
-            SELECT f.email AS "folded!", u._id AS "user_id?",
-                c.passkey AS "passkey?: Json<Passkey>"
-            FROM (SELECT fold_login_email($1) COLLATE "C" AS email) f
-                LEFT JOIN users u ON u.email = f.email
-                LEFT JOIN webauthn_credentials c ON c.user_id = u._id
-            ORDER BY c.created_at DESC, c._id
-            "#,
-            email
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let first = rows.first().context("the folded address")?;
-        let folded_email = first.folded.clone();
-        let account = first.user_id.clone().map(|user_id| {
-            let passkeys = rows
-                .into_iter()
-                .filter_map(|row| row.passkey.map(|passkey| passkey.0))
-                .collect();
-            (user_id, passkeys)
-        });
-        Ok(EmailFirstTarget {
-            folded_email,
-            account,
-        })
-    }
-
     /// The user's passkeys for `GET /api/auth/passkeys/`, newest first.
     pub async fn passkey_list(&self, user_id: &str) -> anyhow::Result<Vec<PasskeyInfo>> {
         let rows = sqlx::query_as!(
@@ -660,29 +590,38 @@ impl DB {
         }))
     }
 
-    /// `store_ceremony` on a connection of the pool, for a ceremony that is bound to no link.
-    pub async fn store_ceremony(
+    /// Keeps the server half of a passkey registration that `user_id` started in `session`
+    /// (`store_ceremony` on a connection of the pool, bound to no link).
+    pub async fn store_registration_ceremony(
         &self,
-        kind: CeremonyKind,
-        user_id: Option<&str>,
-        session: Option<SessionRef>,
+        user_id: &str,
+        session: SessionRef,
         state: &serde_json::Value,
         now: i64,
     ) -> anyhow::Result<CeremonyId> {
         let mut connection = self.pool.acquire().await?;
+        let kind = CeremonyKind::Registration;
+        let (user_id, session) = (Some(user_id), Some(session));
         store_ceremony(&mut connection, kind, user_id, session, None, state, now).await
     }
 
-    /// `take_ceremony` on a connection of the pool, for a ceremony that is bound to no link:
-    /// one that is bound to a link is left in place.
-    pub async fn take_ceremony(
+    /// Takes the ceremony of a passkey registration that `user_id` started in `session`
+    /// (`take_ceremony` on a connection of the pool, bound to no link). `None` also for a
+    /// ceremony of that session that is no registration of this account: it is gone all the
+    /// same.
+    pub async fn take_registration_ceremony(
         &self,
         id: &CeremonyId,
-        session: Option<SessionRef>,
+        user_id: &str,
+        session: SessionRef,
         now: i64,
     ) -> anyhow::Result<Option<Ceremony>> {
         let mut connection = self.pool.acquire().await?;
-        take_ceremony(&mut connection, id, session, None, now).await
+        let taken = take_ceremony(&mut connection, id, Some(session), None, now).await?;
+        Ok(taken.filter(|ceremony| {
+            ceremony.kind == CeremonyKind::Registration
+                && ceremony.user_id.as_deref() == Some(user_id)
+        }))
     }
 
     /// Stores a registered passkey: at most [`MAX_PASSKEYS`] per user (counted under the
@@ -842,33 +781,6 @@ impl DB {
             name,
             revoked_sessions,
         }))
-    }
-
-    /// A login by passkey alone, in one transaction: `check_passkey`, and for a passkey
-    /// whose answer `verify` took, the session, which records the passkey. `Ok(None)`: the
-    /// owner has no such credential, or `verify` refused; nothing was written.
-    pub async fn login_with_passkey<F>(
-        &self,
-        owner: PasskeyOwner<'_>,
-        credential_id: &[u8],
-        replaced: Option<SessionRef>,
-        now: i64,
-        verify: F,
-    ) -> anyhow::Result<Option<NewSession>>
-    where
-        F: FnOnce(StoredPasskey) -> Option<Passkey>,
-    {
-        let mut tx = self.pool.begin().await?;
-        let Some(passkey) = check_passkey(&mut tx, owner, credential_id, now, verify).await? else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        let proof = Proof::PasskeyAlone {
-            passkey_id: &passkey.passkey_id,
-        };
-        let session = start_session(&mut tx, &passkey.user_id, false, proof, replaced, now).await?;
-        tx.commit().await?;
-        Ok(Some(session))
     }
 
     // second factors ---------------------------------------------------------------------
@@ -1132,8 +1044,8 @@ impl DB {
         now: i64,
     ) -> anyhow::Result<LoginEmailChanged> {
         let mut tx = self.pool.begin().await?;
-        // The account's passkeys: the order of a passkey login (its credential, then the
-        // session's update of the user) and of a passkey delete.
+        // The account's passkeys: the order of a login that checks one of them (`check_passkey`,
+        // then the account) and of a passkey delete.
         sqlx::query!(
             "SELECT 1 AS one FROM webauthn_credentials WHERE user_id = $1 FOR UPDATE",
             user_id
@@ -1304,11 +1216,7 @@ impl DB {
     }
 
     /// Removes expired ceremonies. Every minute (`housekeeping`), so the table holds the
-    /// ceremonies of their lifetime and one minute more, not of an hour. The largest, an
-    /// email-first start for an account with 20 passkeys of the longest credential id, stores
-    /// up to ~40 kB (`the_largest_email_first_start_stays_within_its_bound`): at the server's
-    /// cap of 3000 starts a minute ~120 MB a minute, ~0.85 GB over those seven minutes; an
-    /// hour's would be ~7 GB.
+    /// ceremonies of their lifetime and one minute more, not of an hour.
     pub async fn purge_ceremonies(&self, now: i64) -> anyhow::Result<u64> {
         let removed = sqlx::query!(
             "DELETE FROM webauthn_ceremonies WHERE expires_at <= $1",
@@ -1408,13 +1316,22 @@ async fn take_ceremony(
 }
 
 /// Checks a browser's answer against a stored passkey, in the caller's transaction: locks the
-/// credential of `owner` with this id until that transaction ends, lets `verify` check the
-/// answer against it (and against the ceremony), and if `verify` returns the updated passkey,
-/// stores it (counter, backup flags) with the time of its use. `None`: the owner has no such
-/// credential, and `verify` was not asked, or `verify` refused; nothing was written.
+/// credential of the account `user_id` with this id until that transaction ends, lets `verify`
+/// check the answer against it (and against the ceremony), and if `verify` returns the updated
+/// passkey, stores it (counter, backup flags) with the time of its use. `None`: the account
+/// has no such credential, and `verify` was not asked, or `verify` refused; nothing was
+/// written. A credential id is unique per user only, so a login never looks one up without
+/// the user it expects.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route asks for a passkey yet; the one that does removes this line"
+    )
+)]
 async fn check_passkey<F>(
     tx: &mut Transaction<'_, Postgres>,
-    owner: PasskeyOwner<'_>,
+    user_id: &str,
     credential_id: &[u8],
     now: i64,
     verify: F,
@@ -1422,25 +1339,15 @@ async fn check_passkey<F>(
 where
     F: FnOnce(StoredPasskey) -> Option<Passkey>,
 {
-    let (user_id, handle) = match owner {
-        PasskeyOwner::Handle(handle) => (None, Some(handle)),
-        PasskeyOwner::User(user_id) => (Some(user_id), None),
-        PasskeyOwner::Nobody => (None, None),
-    };
     let row = sqlx::query!(
         r#"
         SELECT c._id, c.user_id, c.passkey AS "passkey: Json<Passkey>", u.webauthn_user_id
         FROM webauthn_credentials c JOIN users u ON u._id = c.user_id
-        WHERE c.credential_id = $1
-            AND c.user_id = COALESCE(
-                $2::text COLLATE "C",
-                (SELECT h._id FROM users h WHERE h.webauthn_user_id = $3::uuid)
-            )
+        WHERE c.credential_id = $1 AND c.user_id = $2
         FOR UPDATE OF c
         "#,
         credential_id,
         user_id,
-        handle,
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -1448,7 +1355,7 @@ where
         return Ok(None);
     };
     let stored = StoredPasskey {
-        user_id: row.user_id.clone(),
+        user_id: row.user_id,
         webauthn_user_id: row.webauthn_user_id,
         passkey: row.passkey.0,
     };
@@ -1465,7 +1372,6 @@ where
     .await?;
     Ok(Some(CheckedPasskey {
         passkey_id: row._id,
-        user_id: row.user_id,
     }))
 }
 
@@ -1612,11 +1518,10 @@ async fn upsert_account(
     Ok((row._id, row.created))
 }
 
-/// The session of a login: the login time, the old session of the request's cookie revoked,
-/// the new session stored with its `proof`: the method, the second factor with `now` as the
-/// time it was proven (both columns null without one), and in `credential_id` the passkey of
-/// a login that used one, by itself or as its second factor. `last_login_at` is set here for
-/// a passkey login too (a link login sets it in [`account_of_email`] already).
+/// The session of a login: the old session of the request's cookie revoked, the new session
+/// stored with its `proof`: the method, the second factor with `now` as the time it was
+/// proven (both columns null without one), and in `credential_id` the passkey that was the
+/// second factor. The login time of the account is [`account_of_email`]'s to set.
 async fn start_session(
     tx: &mut PgConnection,
     user_id: &str,
@@ -1639,16 +1544,8 @@ async fn start_session(
             Some(SecondFactorKind::Passkey),
             Some(passkey_id),
         ),
-        Proof::PasskeyAlone { passkey_id } => (SessionMethod::Passkey, None, Some(passkey_id)),
         Proof::Dev => (SessionMethod::Dev, None, None),
     };
-    sqlx::query!(
-        "UPDATE users SET last_login_at = $2 WHERE _id = $1",
-        user_id,
-        now
-    )
-    .execute(&mut *tx)
-    .await?;
     let replaced = match replaced {
         Some(session) => sqlx::query!(
             r#"
@@ -1709,15 +1606,18 @@ fn is_unique_violation(error: &sqlx::Error, constraint: &str) -> bool {
         if db.is_unique_violation() && db.constraint() == Some(constraint))
 }
 
-/// The helpers of this file with the inputs that no method of `DB` passes them yet: a session
-/// with a second factor, a ceremony bound to a link. The other tests of the store are in
-/// `tests/auth_store.rs`.
+/// The helpers of this file that no method of `DB` calls yet, or with inputs none passes them
+/// yet: a session with a second factor, a ceremony bound to a link, the check of a passkey's
+/// answer. The other tests of the store are in `tests/auth_store.rs`.
 #[cfg(test)]
 mod tests {
-    use super::super::T0;
+    use super::super::webauthn::tests::{counter_of, software_passkey, website, with_counter};
+    use super::super::webauthn::{accept_answer, relying_party};
+    use super::super::{CEREMONY_LIFETIME_MS, T0};
     use super::*;
-    use crate::test_schema::{in_a_schema_of_its_own, migrated};
+    use crate::test_schema::{in_a_schema_of_its_own, migrated, until_lock_waits};
     use sqlx::PgPool;
+    use std::sync::Arc;
 
     const EMAIL: &str = "anna@example.org";
     const PASSKEY_ID: &str = "passkey-of-anna1";
@@ -1784,7 +1684,7 @@ mod tests {
     }
 
     /// A passkey as the second factor is in the session's row, so the session ends when the
-    /// passkey is deleted, as one of a login by that passkey alone does.
+    /// passkey is deleted.
     #[tokio::test]
     async fn a_session_with_a_passkey_as_second_factor_names_it_and_ends_with_it() {
         in_a_schema_of_its_own(|options| async move {
@@ -1897,8 +1797,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Left in place: the link's ceremony for no link (also as the method of `DB`
-            // takes one) and for another link, the free one for a link.
+            // Left in place: the link's ceremony for no link and for another link, the free
+            // one for a link.
             for (id, expected) in [
                 (&bound, None),
                 (&bound, Some(other_link)),
@@ -1909,11 +1809,6 @@ mod tests {
                     .unwrap();
                 assert!(taken.is_none(), "{expected:?}");
             }
-            assert!(db
-                .take_ceremony(&bound, None, T0 + 1)
-                .await
-                .unwrap()
-                .is_none());
             let count: i64 = sqlx::query_scalar(left)
                 .fetch_one(&mut *connection)
                 .await
@@ -1935,8 +1830,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(db
-                .take_ceremony(&free, None, T0 + 1)
+            assert!(take_ceremony(&mut connection, &free, None, None, T0 + 1)
                 .await
                 .unwrap()
                 .is_some());
@@ -1945,6 +1839,475 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(count, 0);
+        })
+        .await;
+    }
+
+    /// A login ceremony as a release with a login by passkey alone stored it (no session, no
+    /// link; for an account, or discoverable and so for none) is read and taken as any other,
+    /// its kind too, which this server stores for nothing. The take of a registration, which
+    /// names its session, leaves it in place.
+    #[tokio::test]
+    async fn a_login_ceremony_of_an_older_release_is_read_and_taken() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 2).await;
+            let link = Proof::Link {
+                second_factor: None,
+            };
+            let login = logged_in(&db, link, T0).await;
+            let user = login.user_id.as_str();
+            let mut connection = db.pool.acquire().await.unwrap();
+            for (kind, label, account) in [
+                (CeremonyKind::Authentication, "Authentication", Some(user)),
+                (
+                    CeremonyKind::DiscoverableAuthentication,
+                    "DiscoverableAuthentication",
+                    None,
+                ),
+            ] {
+                let id = CeremonyId::generate();
+                sqlx::query(
+                    "INSERT INTO webauthn_ceremonies (_id, kind, user_id, state, created_at, \
+                     expires_at) VALUES ($1, $2::webauthn_ceremony_kind, $3, '{\"x\": 1}', $4, $5)",
+                )
+                .bind(id.as_str())
+                .bind(label)
+                .bind(account)
+                .bind(T0)
+                .bind(T0 + CEREMONY_LIFETIME_MS)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+                let for_a_registration = Some(login.session);
+                let taken = take_ceremony(&mut connection, &id, for_a_registration, None, T0 + 1)
+                    .await
+                    .unwrap();
+                assert!(taken.is_none(), "{label}");
+                let taken = take_ceremony(&mut connection, &id, None, None, T0 + 1)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("the {label} ceremony is taken"));
+                assert_eq!(taken.kind, kind);
+                assert_eq!(taken.user_id.as_deref(), account);
+                assert_eq!(taken.state, serde_json::json!({"x": 1}));
+                let again = take_ceremony(&mut connection, &id, None, None, T0 + 1)
+                    .await
+                    .unwrap();
+                assert!(again.is_none(), "{label}");
+            }
+        })
+        .await;
+    }
+
+    /// A passkey of a software authenticator, as a registration stores it.
+    fn passkey() -> Passkey {
+        software_passkey(&relying_party(&website()).unwrap(), &website()).1
+    }
+
+    /// The account of [`EMAIL`] with `passkey` registered: the user, and the passkey's row.
+    async fn account_with(db: &DB, passkey: &Passkey) -> (String, String) {
+        let link = Proof::Link {
+            second_factor: None,
+        };
+        let user = logged_in(db, link, T0).await.user_id;
+        let info = db
+            .register_passkey(&user, passkey, "Handy", T0)
+            .await
+            .unwrap()
+            .expect("the passkey is stored");
+        (user, info.id)
+    }
+
+    /// [`check_passkey`] in a transaction of its own, which is committed whatever the answer:
+    /// what a refused check leaves behind is what it wrote.
+    async fn checked<F>(
+        db: &DB,
+        user: &str,
+        credential_id: &[u8],
+        now: i64,
+        verify: F,
+    ) -> Option<CheckedPasskey>
+    where
+        F: FnOnce(StoredPasskey) -> Option<Passkey>,
+    {
+        let mut tx = db.pool.begin().await.unwrap();
+        let checked = check_passkey(&mut tx, user, credential_id, now, verify)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        checked
+    }
+
+    /// The check reads the stored passkey under a row lock: a check that waits behind another
+    /// transaction sees the counter that one wrote, never the one from before.
+    #[tokio::test]
+    async fn a_passkey_is_checked_as_it_is_under_its_row_lock() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = Arc::new(migrated(options, 3).await);
+            let passkey = passkey();
+            let (user, passkey_id) = account_with(&db, &passkey).await;
+
+            let mut holder = db.pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM webauthn_credentials FOR UPDATE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let check = {
+                let (db, user) = (db.clone(), user.clone());
+                let credential_id = passkey.cred_id().to_vec();
+                tokio::spawn(async move {
+                    let mut seen = None;
+                    let verify = |stored: StoredPasskey| {
+                        seen = Some(counter_of(&stored.passkey));
+                        Some(stored.passkey)
+                    };
+                    let checked = checked(&db, &user, &credential_id, T0 + 1, verify).await;
+                    (seen, checked)
+                })
+            };
+            until_lock_waits(&db, 1, "the check").await;
+            sqlx::query(
+                "UPDATE webauthn_credentials \
+                 SET passkey = jsonb_set(passkey, '{cred,counter}', '41')",
+            )
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+            holder.commit().await.unwrap();
+            let (seen, checked) = check.await.unwrap();
+            assert_eq!(seen, Some(41));
+            assert_eq!(checked.expect("verify took it").passkey_id, passkey_id);
+            let last_used: Option<i64> =
+                sqlx::query_scalar("SELECT last_used_at FROM webauthn_credentials")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(last_used, Some(T0 + 1));
+        })
+        .await;
+    }
+
+    /// The check of a passkey writes only for an answer `verify` took: then the passkey is
+    /// stored as `verify` returned it, with the time of its use. A refusal by `verify` and a
+    /// credential the owner does not have leave the passkey, the account and the sessions as
+    /// they were, also when the caller commits.
+    #[tokio::test]
+    async fn a_passkey_is_stored_as_verify_returned_it_and_a_refusal_writes_nothing() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 1).await;
+            let passkey = passkey();
+            let (user, passkey_id) = account_with(&db, &passkey).await;
+            let written =
+                "SELECT (SELECT passkey::text || coalesce(last_used_at::text, ' unused') \
+                           FROM webauthn_credentials) || ' ' \
+                           || (SELECT last_login_at::text FROM users) || ' ' \
+                           || (SELECT count(*)::text FROM sessions)";
+            let state = || async {
+                sqlx::query_scalar::<_, String>(written)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap()
+            };
+            let before = state().await;
+
+            let refused = checked(&db, &user, passkey.cred_id(), T0 + 1, |_| None).await;
+            assert!(refused.is_none());
+            let unknown = checked(&db, &user, &[9; 16], T0 + 1, |_| {
+                panic!("verify was asked about a credential the account does not have")
+            })
+            .await;
+            assert!(unknown.is_none());
+            assert_eq!(state().await, before);
+
+            assert_eq!(counter_of(&passkey), 0);
+            let taken = checked(&db, &user, passkey.cred_id(), T0 + 2, |stored| {
+                assert_eq!(stored.user_id, user);
+                Some(with_counter(&stored.passkey, 7))
+            })
+            .await
+            .expect("verify took it");
+            assert_eq!(taken.passkey_id, passkey_id);
+            let (counter, last_used_at): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT (passkey #>> '{cred,counter}')::bigint, last_used_at \
+                 FROM webauthn_credentials",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!((counter, last_used_at), (7, Some(T0 + 2)));
+
+            // A deleted passkey is a credential the account does not have.
+            let id = PasskeyId::parse(&passkey_id).unwrap();
+            db.delete_passkey(&user, &id, T0 + 3)
+                .await
+                .unwrap()
+                .expect("the passkey was there");
+            let deleted = checked(&db, &user, passkey.cred_id(), T0 + 4, |_| {
+                panic!("verify was asked about a deleted passkey")
+            })
+            .await;
+            assert!(deleted.is_none());
+        })
+        .await;
+    }
+
+    /// A credential id is unique per user only (a client that registers with attestation
+    /// "none" picks its id, also one another account has): the check finds the passkey of the
+    /// owner it is asked for and never another account's with the same id.
+    #[tokio::test]
+    async fn a_credential_id_finds_only_the_passkey_of_the_owner_asked_for() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 1).await;
+            let passkey = passkey();
+            let (anna, annas_row) = account_with(&db, &passkey).await;
+            let mut tx = db.pool.begin().await.unwrap();
+            let (mallory, _) = account_of_email(&mut tx, "mallory@example.org", T0)
+                .await
+                .unwrap()
+                .expect("the address needs no board");
+            let (nobody, _) = account_of_email(&mut tx, "ohne@example.org", T0)
+                .await
+                .unwrap()
+                .expect("the address needs no board");
+            tx.commit().await.unwrap();
+            // Mallory's copy of the id; the counter tells the two rows apart.
+            let copy = db
+                .register_passkey(&mallory, &with_counter(&passkey, 500), "Kopie", T0)
+                .await
+                .unwrap()
+                .expect("another account may have the same credential id");
+
+            for (owner, row, counter) in [(&anna, &annas_row, 0), (&mallory, &copy.id, 500)] {
+                let mut seen = None;
+                let taken = checked(&db, owner, passkey.cred_id(), T0 + 1, |stored| {
+                    seen = Some((stored.user_id.clone(), counter_of(&stored.passkey)));
+                    Some(stored.passkey)
+                })
+                .await
+                .expect("verify took it");
+                assert_eq!(seen, Some((owner.clone(), counter)));
+                assert_eq!(&taken.passkey_id, row);
+            }
+            let found = checked(&db, &nobody, passkey.cred_id(), T0 + 1, |_| {
+                panic!("an account without passkeys found another account's")
+            })
+            .await;
+            assert!(found.is_none());
+        })
+        .await;
+    }
+
+    /// The two halves of a passkey's check together, as a login composes them: the store's
+    /// lookup under the row lock with the check of the answer as its `verify`. A signed
+    /// answer of the account's passkey is taken, with its counter and the time of its use
+    /// stored. An answer whose ceremony started before the stored counter was raised is
+    /// refused and writes nothing: the counter is judged against the locked row, not against
+    /// the copy the ceremony took at its start.
+    #[tokio::test]
+    async fn a_signed_answer_is_checked_against_the_locked_row_and_stored() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = migrated(options, 1).await;
+            let webauthn = relying_party(&website()).unwrap();
+            let (mut key, passkey) = software_passkey(&webauthn, &website());
+            let (user, passkey_id) = account_with(&db, &passkey).await;
+            let stored_passkey = || async {
+                sqlx::query_as::<_, (Json<Passkey>, Option<i64>)>(
+                    "SELECT passkey, last_used_at FROM webauthn_credentials",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+            };
+            let mut answered = |stored: &Passkey| {
+                use webauthn_authenticator_rs::WebauthnAuthenticator;
+                let (challenge, ceremony) = webauthn
+                    .start_passkey_authentication(std::slice::from_ref(stored))
+                    .unwrap();
+                let answer = key.do_authentication(website(), challenge).unwrap();
+                (answer, ceremony)
+            };
+
+            let (answer, ceremony) = answered(&passkey);
+            let taken = checked(&db, &user, passkey.cred_id(), T0 + 1, |stored| {
+                accept_answer(&webauthn, &answer, &ceremony, &user, stored)
+            })
+            .await
+            .expect("the answer is taken");
+            assert_eq!(taken.passkey_id, passkey_id);
+            let (Json(moved), last_used_at) = stored_passkey().await;
+            assert_eq!((counter_of(&moved), last_used_at), (1, Some(T0 + 1)));
+
+            // The ceremony takes its copy of the passkey with the counter at 1, and its
+            // answer counts 2: only the row, raised meanwhile, refuses it.
+            let (answer, ceremony) = answered(&moved);
+            sqlx::query(
+                "UPDATE webauthn_credentials \
+                 SET passkey = jsonb_set(passkey, '{cred,counter}', '1000')",
+            )
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let (Json(raised), _) = stored_passkey().await;
+            let refused = checked(&db, &user, passkey.cred_id(), T0 + 2, |stored| {
+                assert_eq!(counter_of(&stored.passkey), 1000);
+                accept_answer(&webauthn, &answer, &ceremony, &user, stored)
+            })
+            .await;
+            assert!(refused.is_none());
+            let (Json(unchanged), last_used_at) = stored_passkey().await;
+            assert_eq!(
+                serde_json::to_value(&unchanged).unwrap(),
+                serde_json::to_value(&raised).unwrap()
+            );
+            assert_eq!(last_used_at, Some(T0 + 1));
+            // The same answer is taken once the row says what the ceremony's copy says.
+            sqlx::query(
+                "UPDATE webauthn_credentials \
+                 SET passkey = jsonb_set(passkey, '{cred,counter}', '1')",
+            )
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let taken = checked(&db, &user, passkey.cred_id(), T0 + 3, |stored| {
+                accept_answer(&webauthn, &answer, &ceremony, &user, stored)
+            })
+            .await;
+            assert!(taken.is_some());
+        })
+        .await;
+    }
+
+    /// Stands in for a login that checks a passkey, which no route performs in this commit:
+    /// the commit of the verify flow replaces it with the real path. What it does in that
+    /// login's place: a login of [`EMAIL`] with the passkey as its second factor that holds
+    /// the passkey's row lock inside `verify` until the returned sender sends, once the
+    /// returned receiver said it is there; its session.
+    fn login_held_in_verify(
+        db: &Arc<DB>,
+        user: &str,
+        credential_id: &[u8],
+        now: i64,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<NewSession>,
+    ) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, in_verify) = tokio::sync::oneshot::channel();
+        let db = db.clone();
+        let user = user.to_string();
+        let credential_id = credential_id.to_vec();
+        let login = tokio::spawn(async move {
+            let mut tx = db.pool.begin().await.unwrap();
+            let verify = move |stored: StoredPasskey| {
+                // Blocks this thread, which hands its other tasks to another worker first:
+                // the test's own task, which `entered` wakes, would otherwise wait in this
+                // worker's queue behind the block.
+                tokio::task::block_in_place(move || {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                });
+                Some(stored.passkey)
+            };
+            let passkey = check_passkey(&mut tx, &user, &credential_id, now, verify)
+                .await
+                .unwrap()
+                .expect("verify took it");
+            let second_factor = Some(SecondFactorProof::Passkey {
+                passkey_id: &passkey.passkey_id,
+            });
+            let session = super::login(&mut tx, EMAIL, Proof::Link { second_factor }, None, now)
+                .await
+                .unwrap()
+                .expect("the address needs no board");
+            tx.commit().await.unwrap();
+            session
+        });
+        (release, in_verify, login)
+    }
+
+    /// A passkey deleted while a login checks an answer of it: the delete waits for the login,
+    /// and the session the login made then ends with the passkey and is named among the
+    /// revoked ones (so open editors of it are closed). It never stays live without its
+    /// passkey.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_login_racing_a_passkey_delete_loses_its_session_with_the_passkey() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = Arc::new(migrated(options, 3).await);
+            let passkey = passkey();
+            let (user, passkey_id) = account_with(&db, &passkey).await;
+            let id = PasskeyId::parse(&passkey_id).unwrap();
+
+            let (release, in_verify, login) =
+                login_held_in_verify(&db, &user, passkey.cred_id(), T0 + 1);
+            in_verify.await.unwrap();
+            let delete = {
+                let (db, user) = (db.clone(), user.clone());
+                tokio::spawn(async move { db.delete_passkey(&user, &id, T0 + 2).await.unwrap() })
+            };
+            until_lock_waits(&db, 1, "the delete").await;
+            release.send(()).unwrap();
+            let session = login.await.unwrap().session;
+            let deleted = delete.await.unwrap().expect("the passkey was there");
+            assert_eq!(deleted.revoked_sessions, [session.id]);
+            let (revoked_at, credential_id): (Option<i64>, Option<String>) =
+                sqlx::query_as("SELECT revoked_at, credential_id FROM sessions WHERE id = $1")
+                    .bind(session.id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!((revoked_at, credential_id), (Some(T0 + 2), None));
+        })
+        .await;
+    }
+
+    /// The owner removes an account's passkeys (`change-login-email --remove-passkeys`) while
+    /// a login checks an answer of one of them: both lock the passkey before the account, so
+    /// the change waits for the login instead of deadlocking with it, and the login's session
+    /// ends with the passkeys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn removing_the_passkeys_waits_for_a_login_with_one_of_them() {
+        in_a_schema_of_its_own(|options| async move {
+            let db = Arc::new(migrated(options, 3).await);
+            let passkey = passkey();
+            let (user, _) = account_with(&db, &passkey).await;
+
+            let (release, in_verify, login) =
+                login_held_in_verify(&db, &user, passkey.cred_id(), T0 + 1);
+            in_verify.await.unwrap();
+            let change = {
+                let (db, user) = (db.clone(), user.clone());
+                let change = LoginEmailChange {
+                    revoke_sessions: false,
+                    remove_passkeys: true,
+                };
+                tokio::spawn(async move {
+                    db.change_login_email(&user, "neu@example.org", change, T0 + 2)
+                        .await
+                })
+            };
+            until_lock_waits(&db, 1, "the change").await;
+            release.send(()).unwrap();
+            let session = login.await.unwrap().session;
+            let changed = change.await.unwrap().expect("no deadlock");
+            assert!(
+                matches!(
+                    changed,
+                    LoginEmailChanged::Changed {
+                        sessions_revoked: 1,
+                        passkeys_removed: 1,
+                        ..
+                    }
+                ),
+                "{changed:?}"
+            );
+            let revoked_at: Option<i64> =
+                sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+                    .bind(session.id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(revoked_at, Some(T0 + 2));
         })
         .await;
     }

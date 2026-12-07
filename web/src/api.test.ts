@@ -95,49 +95,6 @@ describe.each([
         result: { ok: true, redirect_to: "/ich", created: true }
     },
     {
-        name: "passkey_login_start (discoverable)",
-        call: (c: QaClient) => c.passkey_login_start(null),
-        method: "POST",
-        path: "passkey_login_start",
-        body: { email: null },
-        answer: json(200, { ceremony_id: "c1", options: requestOptions() }),
-        result: { ok: true, ceremony_id: "c1", options: requestOptions() }
-    },
-    {
-        name: "passkey_login_start (email first)",
-        call: (c: QaClient) => c.passkey_login_start("a@example.org"),
-        method: "POST",
-        path: "passkey_login_start",
-        body: { email: "a@example.org" },
-        answer: json(200, { ceremony_id: "c1", options: requestOptions() }),
-        result: { ok: true, ceremony_id: "c1", options: requestOptions() }
-    },
-    {
-        name: "passkey_login_finish",
-        call: (c: QaClient) =>
-            c.passkey_login_finish("c1", {
-                id: "id",
-                rawId: "id",
-                type: "public-key",
-                response: { authenticatorData: "a", clientDataJSON: "c", signature: "s" },
-                clientExtensionResults: {}
-            }),
-        method: "POST",
-        path: "passkey_login_finish",
-        body: {
-            ceremony_id: "c1",
-            credential: {
-                id: "id",
-                rawId: "id",
-                type: "public-key",
-                response: { authenticatorData: "a", clientDataJSON: "c", signature: "s" },
-                clientExtensionResults: {}
-            }
-        },
-        answer: json(200, {}),
-        result: { ok: true }
-    },
-    {
         name: "passkeys",
         call: (c: QaClient) => c.passkeys(),
         method: "GET",
@@ -364,7 +321,7 @@ describe("auth errors", () => {
             fetchMock.mockImplementation(async () => response());
             for (const call of [
                 () => client().request_magic_link("a@example.org", null),
-                () => client().passkey_login_start(null),
+                () => client().passkey_register_start(),
                 () => client().auth_session()
             ]) {
                 expect(await call()).toEqual({
@@ -418,41 +375,6 @@ describe("passkey start answers the browser could not take", () => {
     };
     const login = requestOptions();
     const creation = creationOptions();
-
-    it.each([
-        ["no ceremony", { options: login }],
-        ["an empty ceremony", { ceremony_id: "", options: login }],
-        ["no options", { ceremony_id: "c1" }],
-        [
-            "a challenge that is no base64url",
-            { ceremony_id: "c1", options: { ...login, challenge: "a+b/c=" } }
-        ],
-        ["no relying party", { ceremony_id: "c1", options: { ...login, rpId: "" } }],
-        [
-            "no list of passkeys",
-            { ceremony_id: "c1", options: { ...login, allowCredentials: null } }
-        ],
-        [
-            "a passkey id that is no base64url",
-            {
-                ceremony_id: "c1",
-                options: { ...login, allowCredentials: [{ type: "public-key", id: "a b" }] }
-            }
-        ],
-        [
-            "an unknown verification",
-            { ceremony_id: "c1", options: { ...login, userVerification: "always" } }
-        ],
-        [
-            "a timeout that is no number",
-            { ceremony_id: "c1", options: { ...login, timeout: "300000" } }
-        ],
-        ["registration options", { ceremony_id: "c1", options: creation }]
-    ])("refuses a login start with %s", async (_name, answer) => {
-        fetchMock.mockResolvedValue(json(200, answer));
-        expect(await client().passkey_login_start(null)).toEqual(unexpected);
-        expect(console.error).toHaveBeenCalledOnce();
-    });
 
     it.each([
         ["no ceremony", { options: creation }],
@@ -509,13 +431,6 @@ describe("passkey start answers the browser could not take", () => {
     });
 
     it("takes the options without the optional members", async () => {
-        const { timeout: _loginTimeout, ...loginOptions } = login;
-        fetchMock.mockResolvedValueOnce(json(200, { ceremony_id: "c1", options: loginOptions }));
-        expect(await client().passkey_login_start(null)).toEqual({
-            ok: true,
-            ceremony_id: "c1",
-            options: loginOptions
-        });
         const {
             timeout: _timeout,
             excludeCredentials: _excluded,

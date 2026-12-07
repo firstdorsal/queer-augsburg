@@ -764,10 +764,6 @@ body,
     }
 }
 
-.LoginOr {
-    margin: 24px 0px 8px;
-}
-
 .LoginPasskeys {
     list-style: none;
     margin: 0px 0px 12px;
@@ -790,12 +786,6 @@ body,
 // The always-present live region of a page's passkey hints; empty, it takes no space.
 .LoginNotice > * {
     margin: 8px 0px;
-}
-
-// The hint below "Mit Passkey anmelden".
-.LoginHint {
-    margin-top: 8px;
-    color: var(--ui-text-secondary);
 }
 
 // "Neu anmelden und Passkey hinzufügen" on /ich: set apart from the list above it.

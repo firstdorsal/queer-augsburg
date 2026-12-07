@@ -58,7 +58,6 @@ describe("passkey errors", () => {
             wrapped("ConstraintError", "ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT")
         ],
         ["unsupported browser", new Error("WebAuthn is not supported in this browser")],
-        ["autofill without input", new Error('No <input> with "webauthn" …')],
         ["not an error", "text"],
         ["nothing", undefined]
     ])("%s fails", (_name, error) => {
@@ -78,26 +77,19 @@ describe("ceremonies", () => {
         vi.spyOn(console, "error").mockImplementation(() => {});
     });
 
-    it("hands the server's options on unchanged", async () => {
+    it("hands the server's options on unchanged, for a dialog of the browser", async () => {
         const credential = { id: "abc", type: "public-key" };
         ceremonies.startAuthentication.mockResolvedValue(credential);
-        expect(await owner.getAssertion(options, true)).toEqual({ ok: true, credential });
-        expect(ceremonies.startAuthentication).toHaveBeenCalledWith({
-            optionsJSON: options,
-            useBrowserAutofill: true
-        });
-        await owner.getAssertion(options, false);
-        expect(ceremonies.startAuthentication).toHaveBeenLastCalledWith({
-            optionsJSON: options,
-            useBrowserAutofill: false
-        });
+        expect(await owner.getAssertion(options)).toEqual({ ok: true, credential });
+        // Nothing but the options: no autofill of an input is asked for.
+        expect(ceremonies.startAuthentication).toHaveBeenCalledWith({ optionsJSON: options });
     });
 
     it("leaves the text of a cancel to the caller", async () => {
         ceremonies.startAuthentication.mockRejectedValue(
             wrapped("NotAllowedError", "ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY")
         );
-        expect(await owner.getAssertion(options, false)).toEqual({
+        expect(await owner.getAssertion(options)).toEqual({
             ok: false,
             kind: "cancelled",
             message: ""
@@ -109,7 +101,7 @@ describe("ceremonies", () => {
         ceremonies.startAuthentication.mockRejectedValue(
             wrapped("UnknownError", "ERROR_AUTHENTICATOR_GENERAL_ERROR")
         );
-        const result = await owner.getAssertion(options, false);
+        const result = await owner.getAssertion(options);
         expect(result.ok).toBe(false);
         expect(!result.ok && result.kind).toBe("failed");
         expect(!result.ok && result.message).toMatch(/Link per E-Mail/);
@@ -142,100 +134,29 @@ describe("ceremonies", () => {
     });
 });
 
-describe("one browser request at a time", () => {
-    const options = requestOptions();
-    const newOptions = creationOptions();
-    const events: string[] = [];
-    let owner: PasskeyCeremonies;
-
-    /** A request as Chrome handles it: pending until aborted, and the abort is reported a
-     * moment later (until then a new request fails with "A request is already pending"). */
-    const browserRequest = (name: string) => () => {
-        events.push(`${name} started`);
-        const signal = WebAuthnAbortService.createNewAbortSignal();
-        return new Promise((_resolve, reject) => {
-            signal.addEventListener("abort", () =>
-                setTimeout(() => {
-                    events.push(`${name} ended`);
-                    reject(wrapped("AbortError", "ERROR_CEREMONY_ABORTED"));
-                }, 20)
-            );
-        });
-    };
-
-    beforeEach(() => {
-        owner = new PasskeyCeremonies();
-        events.length = 0;
+describe("leaving a page", () => {
+    it("cancel ends the request that waits in the browser", async () => {
+        const events: string[] = [];
+        // A request as Chrome handles it: pending until aborted, and the abort is reported a
+        // moment later.
         ceremonies.startAuthentication.mockReset();
-        ceremonies.startRegistration.mockReset();
-    });
-
-    it("ends a waiting autofill request before a dialog starts", async () => {
-        ceremonies.startAuthentication.mockImplementationOnce(browserRequest("autofill"));
         ceremonies.startAuthentication.mockImplementationOnce(() => {
-            events.push("dialog started");
-            return Promise.resolve({ id: "x" });
+            events.push("started");
+            const signal = WebAuthnAbortService.createNewAbortSignal();
+            return new Promise((_resolve, reject) => {
+                signal.addEventListener("abort", () =>
+                    setTimeout(() => {
+                        events.push("ended");
+                        reject(wrapped("AbortError", "ERROR_CEREMONY_ABORTED"));
+                    }, 20)
+                );
+            });
         });
-        const autofill = owner.getAssertion(options, true);
-        const dialog = await owner.getAssertion(options, false);
-        expect(dialog).toEqual({ ok: true, credential: { id: "x" } });
-        expect(events).toEqual(["autofill started", "autofill ended", "dialog started"]);
-        // The login page ended the autofill request itself: no hint, no restart.
-        expect(await autofill).toMatchObject({ ok: false, kind: "aborted", message: "" });
-    });
-
-    it("also before a registration", async () => {
-        ceremonies.startAuthentication.mockImplementationOnce(browserRequest("autofill"));
-        ceremonies.startRegistration.mockImplementationOnce(() => {
-            events.push("registration started");
-            return Promise.resolve({ id: "new" });
-        });
-        void owner.getAssertion(options, true);
-        expect(await owner.create(newOptions)).toEqual({ ok: true, credential: { id: "new" } });
-        expect(events).toEqual(["autofill started", "autofill ended", "registration started"]);
-    });
-
-    it("starts at once when no autofill request waits", async () => {
-        ceremonies.startAuthentication.mockResolvedValueOnce({ id: "a" });
-        await owner.getAssertion(options, true);
-        ceremonies.startAuthentication.mockImplementationOnce(() => {
-            events.push("dialog started");
-            return Promise.resolve({ id: "b" });
-        });
-        const cancel = vi.spyOn(WebAuthnAbortService, "cancelCeremony");
-        expect(await owner.getAssertion(options, false)).toEqual({
-            ok: true,
-            credential: { id: "b" }
-        });
-        expect(cancel).not.toHaveBeenCalled();
-        expect(events).toEqual(["dialog started"]);
-        cancel.mockRestore();
-    });
-
-    it("waits only for the autofill request of its own owner", async () => {
-        ceremonies.startAuthentication.mockImplementationOnce(browserRequest("autofill"));
-        ceremonies.startRegistration.mockImplementationOnce(() => {
-            events.push("registration started");
-            return Promise.resolve({ id: "new" });
-        });
-        const autofill = owner.getAssertion(options, true);
-        const cancel = vi.spyOn(WebAuthnAbortService, "cancelCeremony");
-        expect(await new PasskeyCeremonies().create(newOptions)).toEqual({
-            ok: true,
-            credential: { id: "new" }
-        });
-        expect(cancel).not.toHaveBeenCalled();
-        expect(events).toEqual(["autofill started", "registration started"]);
-        cancel.mockRestore();
+        const owner = new PasskeyCeremonies();
+        const waiting = owner.getAssertion(requestOptions());
         owner.cancel();
-        await autofill;
-    });
-
-    it("cancel ends the waiting autofill request", async () => {
-        ceremonies.startAuthentication.mockImplementationOnce(browserRequest("autofill"));
-        const autofill = owner.getAssertion(options, true);
-        owner.cancel();
-        expect(await autofill).toMatchObject({ ok: false, kind: "aborted" });
-        expect(events).toEqual(["autofill started", "autofill ended"]);
+        // Ended by the page itself: no hint.
+        expect(await waiting).toEqual({ ok: false, kind: "aborted", message: "" });
+        expect(events).toEqual(["started", "ended"]);
     });
 });

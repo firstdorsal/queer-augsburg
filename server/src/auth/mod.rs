@@ -1,5 +1,5 @@
-//! The own login: a link mailed to the login email, or a passkey, makes a session in Postgres,
-//! which the cookie `__Host-qa_session` names (`cookie.rs`).
+//! The own login: a link mailed to the login email makes a session in Postgres, which the
+//! cookie `__Host-qa_session` names (`cookie.rs`).
 //!
 //! The handlers are in `methods/auth_*.rs`, their shared parts in `http.rs`, every query in
 //! `store.rs`. Nothing here logs an address, a token or a cookie: ids and counts only.
@@ -24,7 +24,6 @@ pub mod totp;
 pub mod webauthn;
 
 use crate::config::{RateLimitConfig, ServerConfig, WebOrigin};
-use crate::db::DB;
 use crate::types::SessionMethod;
 use client_ip::ClientKey;
 use ipnet::IpNet;
@@ -67,18 +66,6 @@ pub const MAGIC_LINKS_PER_ADDRESS_HOUR: i64 = 20;
 pub const RECENT_LOGIN_MS: i64 = 15 * MINUTE_MS;
 /// Longer than the browser's own timeout (webauthn-rs asks for 300 s).
 pub const CEREMONY_LIFETIME_MS: i64 = 6 * MINUTE_MS;
-/// An email-first passkey login start, and a passkey login finish that is refused, answer no
-/// earlier than this after the request reached its handler (`http::AnswerFloor`). What the
-/// server does for an address depends on what the address has (an account's passkeys are read,
-/// go into the ceremony and are checked at the finish; a decoy has none), and without the wait
-/// that work would show in how long the answer takes. Far above that work, which takes a few
-/// milliseconds with a commit to disk; an answer that takes longer than this (a stalled
-/// database) is not held back and is not made alike. The wait hides the time of the work, not
-/// every trace of it in the process: on glibc, which the tests run on, the allocator tidies the
-/// memory the work freed with the next large allocation, so the request that follows at once
-/// takes some microseconds longer after more work. The server's image is built with musl,
-/// whose allocator shows no such difference.
-pub const EMAIL_FIRST_ANSWER_TIME: Duration = Duration::from_millis(50);
 pub const MAX_PASSKEYS: i64 = 20;
 pub const MAX_PASSKEY_NAME_CHARS: usize = 64;
 /// How often ended sessions, old links and old account notices are removed.
@@ -125,8 +112,6 @@ pub const MAGIC_LINK_RETENTION_MS: i64 = DAY_MS;
 /// database, neither of which can push: the one deliberate poll. Logouts in this server are
 /// pushed (`Revocation`).
 pub const EDITOR_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// The name of the key of the decoy credential ids in `auth_keys`.
-pub const DECOY_KEY_NAME: &str = "email_first_decoy";
 
 /// Who a request is from, as the handlers see it: a live session and its user, or nobody.
 /// `AuthExtractor` and the extractors of `http.rs` fill it from the cookie.
@@ -270,8 +255,8 @@ pub fn trusted_proxies_log_line(trusted_proxies: &[IpNet]) -> String {
 }
 
 /// Everything the login needs at run time, built once by `main` ([`AuthContext::builder`] and
-/// [`AuthContextBuilder::load`]) and by each test. Its fields are private: the keys and the
-/// origins are set once, from the database and the config, and read through methods only.
+/// [`AuthContextBuilder::build`]) and by each test. Its fields are private: the key and the
+/// origins are set once and read through methods only.
 ///
 /// **One server process.** Several things of the login live in this process and nowhere else:
 /// the rate limits and the server's mail budget (`rate_limit.rs`), the key of
@@ -284,7 +269,6 @@ pub fn trusted_proxies_log_line(trusted_proxies: &[IpNet]) -> String {
 pub struct AuthContext {
     webauthn: ::webauthn_rs::Webauthn,
     limits: RateLimits,
-    decoy_key: [u8; 32],
     mailer: Arc<dyn Mailer>,
     ui_origin: Url,
     /// `uiOrigin` as an `Origin` header spells it (no trailing slash).
@@ -306,8 +290,8 @@ pub struct AuthContext {
     editor_check_interval: Duration,
 }
 
-/// How an [`AuthContext`] is made. In production: [`AuthContext::builder`], then
-/// [`Self::load`]. The test-only settings exist with the `test-support` feature only.
+/// How an [`AuthContext`] is made: [`AuthContext::builder`], then [`Self::build`]. The
+/// test-only settings exist with the `test-support` feature only.
 pub struct AuthContextBuilder {
     settings: AuthSettings,
     mailer: Arc<dyn Mailer>,
@@ -316,13 +300,8 @@ pub struct AuthContextBuilder {
 }
 
 impl AuthContextBuilder {
-    /// The context with the decoy key from the database (made there at the first start).
-    pub async fn load(self, db: &DB) -> anyhow::Result<AuthContext> {
-        let decoy_key = db.auth_key(DECOY_KEY_NAME).await?;
-        self.build_with_key(decoy_key)
-    }
-
-    fn build_with_key(self, decoy_key: [u8; 32]) -> anyhow::Result<AuthContext> {
+    /// The context of these settings; an error for a `uiOrigin` no relying party can have.
+    pub fn build(self) -> anyhow::Result<AuthContext> {
         let Self {
             settings,
             mailer,
@@ -343,7 +322,6 @@ impl AuthContextBuilder {
             webauthn: webauthn::relying_party(&settings.ui_origin)?,
             verify_page: settings.ui_origin.join(mail::VERIFY_PATH)?,
             limits: RateLimits::with_clock(&settings.limits, limit_clock),
-            decoy_key,
             mailer,
             secure_cookie: settings.ui_origin.scheme() == "https",
             ui_origin: settings.ui_origin,
@@ -361,11 +339,6 @@ impl AuthContextBuilder {
 
 #[cfg(any(test, feature = "test-support"))]
 impl AuthContextBuilder {
-    /// The context with `decoy_key`, without a database.
-    pub fn build(self, decoy_key: [u8; 32]) -> anyhow::Result<AuthContext> {
-        self.build_with_key(decoy_key)
-    }
-
     /// The mails go to `mailer` instead.
     pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
         self.mailer = mailer;
@@ -463,18 +436,6 @@ impl AuthContext {
         self.editor_check_interval
     }
 
-    /// The decoy key, for a test that checks it is kept across starts.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn decoy_key(&self) -> [u8; 32] {
-        self.decoy_key
-    }
-
-    /// The credential ids an email-first login names for an address without an account or
-    /// without passkeys (`webauthn::decoy_credential_ids` under this server's decoy key).
-    pub fn decoy_credential_ids(&self, folded_email: &str) -> Vec<Vec<u8>> {
-        webauthn::decoy_credential_ids(&self.decoy_key, folded_email)
-    }
-
     pub fn client_key(&self, peer: std::net::IpAddr, headers: &axum::http::HeaderMap) -> ClientKey {
         client_ip::client_key(peer, headers, &self.trusted_proxies)
     }
@@ -552,7 +513,7 @@ mod tests {
             settings(ui_origin, allowed),
             Arc::new(mail::RecordingMailer::default()),
         )
-        .build([0; 32])
+        .build()
         .unwrap()
     }
 

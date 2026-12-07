@@ -48,7 +48,8 @@ const NOTICE_OF_TABLE: Record<string, string | null> = {
         "zu jedem Hinzufügen und Entfernen eines Passkeys seinen Namen und den Zeitpunkt, und wenn deine Anmelde-E-Mail-Adresse geändert wird, die bisherige Adresse und den Zeitpunkt",
     webauthn_ceremonies:
         "während einer Anmeldung mit Passkey und beim Einrichten eines Passkeys eine Prüfaufgabe",
-    // The server's own keys (the decoys' HMAC key).
+    // The server's own keys: the one a release with a login by passkey alone made at its
+    // start, random bytes.
     auth_keys: null
 };
 /**

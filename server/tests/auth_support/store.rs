@@ -3,7 +3,7 @@
 //! wait for a lock, and the rows of the account notices.
 
 use super::{AuthTest, DEADLINE};
-use backend::auth::store::CeremonyKind;
+use backend::auth::ids::CeremonyId;
 use backend::auth::tokens::new_token;
 use backend::auth::{SessionRef, CEREMONY_LIFETIME_MS};
 use backend::db::DB;
@@ -107,7 +107,7 @@ pub async fn until_lock_waits(test: &AuthTest, count: i64, what: &str) {
     }
 }
 
-/// A stored passkey made by a software authenticator, for the counter test.
+/// A stored passkey made by a software authenticator.
 pub fn software_passkey() -> webauthn_rs::prelude::Passkey {
     use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
     let origin = url::Url::parse("https://queer-augsburg.de").unwrap();
@@ -123,18 +123,27 @@ pub fn software_passkey() -> webauthn_rs::prelude::Passkey {
         .unwrap()
 }
 
+/// A login ceremony as a release with a login by passkey alone stored it (discoverable: no
+/// account, no session, no link), started at `created_at`. No method of this server stores
+/// one, so the row is written as that release wrote it. Its id.
+pub async fn older_login_ceremony(db: &DB, created_at: i64) -> String {
+    let id = CeremonyId::generate();
+    sqlx::query(
+        "INSERT INTO webauthn_ceremonies (_id, kind, state, created_at, expires_at) \
+         VALUES ($1, 'DiscoverableAuthentication', '{}', $2, $3)",
+    )
+    .bind(id.as_str())
+    .bind(created_at)
+    .bind(created_at + CEREMONY_LIFETIME_MS)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    id.to_string()
+}
+
 /// An expired ceremony stored now; its id.
 pub async fn expired_ceremony(db: &DB, now: i64) -> String {
-    db.store_ceremony(
-        CeremonyKind::DiscoverableAuthentication,
-        None,
-        None,
-        &serde_json::json!({}),
-        now - CEREMONY_LIFETIME_MS - MINUTE,
-    )
-    .await
-    .unwrap()
-    .to_string()
+    older_login_ceremony(db, now - CEREMONY_LIFETIME_MS - MINUTE).await
 }
 
 pub async fn ceremony_left(db: &DB, id: &str) -> bool {

@@ -15,7 +15,7 @@ use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::auth::error::AuthError;
-use crate::auth::http::{rate_limit, Limited, RouteLimit};
+use crate::auth::http::{rate_limit, Limited};
 use crate::auth::origin_guard::origin_guard;
 use crate::auth::rate_limit::Limit;
 use crate::auth::AuthContext;
@@ -27,8 +27,7 @@ use crate::methods::auth_legacy::{
 };
 use crate::methods::auth_magic_link::{magic_link_inspect, magic_link_request, magic_link_verify};
 use crate::methods::auth_passkeys::{
-    passkey_delete, passkey_login_finish, passkey_login_start, passkey_register_finish,
-    passkey_register_start, passkey_rename, passkeys,
+    passkey_delete, passkey_register_finish, passkey_register_start, passkey_rename, passkeys,
 };
 use crate::methods::auth_session::{logout, logout_all, session};
 use crate::methods::confirm_send_email::confirm_send_email;
@@ -89,8 +88,6 @@ use crate::types::AuthErrorCode;
         crate::methods::auth_magic_link::magic_link_request,
         crate::methods::auth_magic_link::magic_link_inspect,
         crate::methods::auth_magic_link::magic_link_verify,
-        crate::methods::auth_passkeys::passkey_login_start,
-        crate::methods::auth_passkeys::passkey_login_finish,
         crate::methods::auth_passkeys::passkeys,
         crate::methods::auth_passkeys::passkey_register_start,
         crate::methods::auth_passkeys::passkey_register_finish,
@@ -166,8 +163,6 @@ use crate::types::AuthErrorCode;
         crate::types::MagicLinkTokenBody,
         crate::types::MagicLinkInspectResponseBody,
         crate::types::MagicLinkVerifyResponseBody,
-        crate::types::PasskeyLoginStartRequestBody,
-        crate::types::PasskeyLoginStartResponseBody,
         crate::types::PasskeyRegisterStartResponseBody,
         crate::types::PasskeyRequestOptions,
         crate::types::PasskeyCreationOptions,
@@ -182,7 +177,6 @@ use crate::types::AuthErrorCode;
         crate::types::PasskeyAttestation,
         crate::types::PasskeyRegistrationExtensions,
         crate::types::PasskeyCredentialProtection,
-        crate::types::PasskeyLoginFinishRequestBody,
         crate::types::PasskeyRegisterFinishRequestBody,
         crate::types::SessionMethod,
         crate::types::SessionResponseBody,
@@ -202,7 +196,7 @@ use crate::types::AuthErrorCode;
         (name = "members", description = "Member management endpoints"),
         (name = "email", description = "Email sending endpoints"),
         (name = "documents", description = "Internal documents for members"),
-        (name = "auth", description = "Login by mailed link or passkey, sessions"),
+        (name = "auth", description = "Login by mailed link, sessions, passkeys"),
     )
 )]
 pub struct ApiDoc;
@@ -245,7 +239,7 @@ pub fn build(state: AppState) -> Router {
         .expose_headers([header::RETRY_AFTER])
         .allow_origin(AllowOrigin::predicate(allowed(auth.clone())));
 
-    let limited = |route: MethodRouter<AppState>, limit: RouteLimit| {
+    let limited = |route: MethodRouter<AppState>, limit: Limit| {
         route.route_layer(middleware::from_fn_with_state(
             Limited {
                 auth: auth.clone(),
@@ -254,29 +248,18 @@ pub fn build(state: AppState) -> Router {
             rate_limit,
         ))
     };
-    let link_request = RouteLimit::Client(Limit::LinkRequest);
-    let link_use = RouteLimit::Client(Limit::LinkUse);
-    let passkey_step = RouteLimit::Client(Limit::PasskeyStep);
     let mut auth_routes = Router::new()
         .route(
             "/magic_link_request/",
-            limited(post(magic_link_request), link_request),
+            limited(post(magic_link_request), Limit::LinkRequest),
         )
         .route(
             "/magic_link_inspect/",
-            limited(post(magic_link_inspect), link_use),
+            limited(post(magic_link_inspect), Limit::LinkUse),
         )
         .route(
             "/magic_link_verify/",
-            limited(post(magic_link_verify), link_use),
-        )
-        .route(
-            "/passkey_login_start/",
-            limited(post(passkey_login_start), RouteLimit::LoginStart),
-        )
-        .route(
-            "/passkey_login_finish/",
-            limited(post(passkey_login_finish), passkey_step),
+            limited(post(magic_link_verify), Limit::LinkUse),
         )
         .route("/session/", get(session))
         .route("/logout/", post(logout))
@@ -284,19 +267,19 @@ pub fn build(state: AppState) -> Router {
         .route("/passkeys/", get(passkeys))
         .route(
             "/passkey_register_start/",
-            limited(post(passkey_register_start), passkey_step),
+            limited(post(passkey_register_start), Limit::PasskeyStep),
         )
         .route(
             "/passkey_register_finish/",
-            limited(post(passkey_register_finish), passkey_step),
+            limited(post(passkey_register_finish), Limit::PasskeyStep),
         )
         .route(
             "/passkey_rename/",
-            limited(post(passkey_rename), passkey_step),
+            limited(post(passkey_rename), Limit::PasskeyStep),
         )
         .route(
             "/passkey_delete/",
-            limited(post(passkey_delete), passkey_step),
+            limited(post(passkey_delete), Limit::PasskeyStep),
         );
     if auth.dev_enabled() {
         auth_routes = auth_routes.route("/dev_login/", post(dev_login));
@@ -406,8 +389,6 @@ mod tests {
             "/api/auth/magic_link_request/",
             "/api/auth/magic_link_inspect/",
             "/api/auth/magic_link_verify/",
-            "/api/auth/passkey_login_start/",
-            "/api/auth/passkey_login_finish/",
             "/api/auth/session/",
             "/api/auth/logout/",
             "/api/auth/logout_all/",
@@ -428,7 +409,6 @@ mod tests {
             "AuthErrorBody",
             "AuthErrorCode",
             "SessionResponseBody",
-            "PasskeyLoginStartResponseBody",
             "PasskeyRegisterStartResponseBody",
             "PasskeyRequestOptions",
             "PasskeyCreationOptions",
@@ -436,6 +416,38 @@ mod tests {
         ] {
             assert!(schemas.contains_key(schema), "{schema}");
         }
+    }
+
+    /// The routes under `/api/auth/` that the API documents, all of them: a route the login
+    /// gains or loses changes this list, on purpose.
+    #[test]
+    fn the_documented_auth_routes_are_exactly_these() {
+        let api = ApiDoc::openapi();
+        let mut routes: Vec<&str> = api
+            .paths
+            .paths
+            .keys()
+            .map(String::as_str)
+            .filter(|path| path.starts_with("/api/auth/"))
+            .collect();
+        routes.sort_unstable();
+        assert_eq!(
+            routes,
+            [
+                "/api/auth/dev_login/",
+                "/api/auth/logout/",
+                "/api/auth/logout_all/",
+                "/api/auth/magic_link_inspect/",
+                "/api/auth/magic_link_request/",
+                "/api/auth/magic_link_verify/",
+                "/api/auth/passkey_delete/",
+                "/api/auth/passkey_register_finish/",
+                "/api/auth/passkey_register_start/",
+                "/api/auth/passkey_rename/",
+                "/api/auth/passkeys/",
+                "/api/auth/session/",
+            ]
+        );
     }
 
     /// The dev login is documented as what a server without `dev.enabled` answers too: the

@@ -71,10 +71,10 @@ impl AuthErrorCode {
                 "Dieser Anmeldelink wurde schon benutzt. Bitte fordere einen neuen an."
             }
             AuthErrorCode::CeremonyInvalid => {
-                "Die Anmeldung hat zu lange gedauert. Bitte versuche es noch einmal."
+                "Das hat zu lange gedauert. Bitte versuche es noch einmal."
             }
             AuthErrorCode::PasskeyRejected => {
-                "Dieser Passkey wurde nicht erkannt. Melde dich mit einem Link per E-Mail an."
+                "Dieser Passkey konnte nicht eingerichtet werden. Bitte versuche es noch einmal."
             }
             AuthErrorCode::PasskeyExists => "Dieser Passkey ist schon eingerichtet.",
             AuthErrorCode::TooManyPasskeys => {
@@ -205,6 +205,27 @@ mod tests {
             assert_eq!(code.status().as_u16(), status, "{code:?}");
             assert_eq!(serde_json::to_value(code).unwrap(), spelling);
             assert!(code.message().ends_with('.'), "{code:?}");
+        }
+    }
+
+    /// The two refusals of a passkey step answer a member who is logged in and sets a passkey
+    /// up: their texts speak of that, and send nobody to a login.
+    #[test]
+    fn the_texts_of_a_refused_passkey_step_fit_a_registration() {
+        assert_eq!(
+            AuthErrorCode::PasskeyRejected.message(),
+            "Dieser Passkey konnte nicht eingerichtet werden. Bitte versuche es noch einmal."
+        );
+        assert_eq!(
+            AuthErrorCode::CeremonyInvalid.message(),
+            "Das hat zu lange gedauert. Bitte versuche es noch einmal."
+        );
+        for code in [
+            AuthErrorCode::PasskeyRejected,
+            AuthErrorCode::CeremonyInvalid,
+        ] {
+            let text = code.message().to_lowercase();
+            assert!(!text.contains("anmeld") && !text.contains("link"), "{text}");
         }
     }
 

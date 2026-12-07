@@ -12,8 +12,6 @@ mod auth_support;
 mod db_support;
 mod drop_guard;
 use auth_support::{still_limited, token_in, until_limited, AuthTest, Call, COOKIE, UI_ORIGIN};
-use backend::auth::client_ip::ClientKey;
-use backend::auth::rate_limit::Limit;
 use backend::config::WebOrigin;
 
 #[tokio::test]
@@ -1156,63 +1154,6 @@ async fn a_link_to_a_member_without_login_email_asks_for_the_board() {
     test.drop().await;
 }
 
-/// The server-wide cap on passkey login starts is wired into the route. The cap's numbers are
-/// `auth::rate_limit`'s tests (with a fake clock). Here the server's own limiter is used up
-/// directly (3000 real starts would each write a ceremony row), and then a start from a client
-/// that never asked, from a site of its own, gets 429 with `Retry-After`; before, the same
-/// start passes. The limits stand still: on the real clock the cap gives a start back every
-/// 20 ms, which a loaded runner could spend between the drain and the call.
-#[tokio::test]
-async fn the_server_caps_passkey_login_starts() {
-    let login_ceremonies_per_minute = auth_support::limits().login_ceremonies_per_minute.get();
-    let Some((test, _clock)) = AuthTest::with_stopped_limits().await else {
-        return;
-    };
-    let start = |site: u32| {
-        Call::post("/api/auth/passkey_login_start/", json!({"email": null}))
-            .peer(&format!("[2001:db8:{site:x}::1]:1"))
-    };
-    let answer = test.call(start(0x8000)).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    let limits = test.state.auth.limits();
-    let mut taken = 0;
-    while limits.check_login_start(nth_client(taken)).is_ok() {
-        taken += 1;
-        assert!(taken <= 2 * login_ceremonies_per_minute, "never limited");
-    }
-    assert_eq!(
-        taken,
-        login_ceremonies_per_minute - 1,
-        "the first start took one"
-    );
-    let limited = test.call(start(0x8001)).await;
-    assert_eq!(
-        limited.status,
-        StatusCode::TOO_MANY_REQUESTS,
-        "{}",
-        limited.text()
-    );
-    assert_eq!(limited.code(), "rate_limited");
-    let wait: u64 = limited.headers["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(wait >= 1);
-    // An email-first start is the same server-wide start.
-    let limited = test
-        .call(
-            Call::post(
-                "/api/auth/passkey_login_start/",
-                json!({"email": "anna@example.org"}),
-            )
-            .peer("[2001:db8:8002::1]:1"),
-        )
-        .await;
-    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
-    test.drop().await;
-}
-
 /// Saved member data is confirmed by a mail to the account's login email, never to the
 /// contact address in the request, and at most `memberMailsPerHour` per account and per client:
 /// past that the data is still saved, without a mail.
@@ -1318,8 +1259,7 @@ async fn the_servers_member_data_mails_leave_the_login_connections_free() {
         auth_support::settings(),
         Arc::new(backend::auth::mail::RecordingMailer::default()),
     )
-    .load(&db)
-    .await
+    .build()
     .unwrap();
     // Takes the connection and never answers, so the mail keeps it.
     let relay = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
@@ -1362,55 +1302,6 @@ async fn the_servers_member_data_mails_leave_the_login_connections_free() {
     drop((held, state));
     db.pool.close().await;
     schema.drop().await;
-}
-
-/// A client of its own for each `i` of up to 65,536, as the limits key it.
-fn nth_client(i: u32) -> ClientKey {
-    ClientKey::Address(std::net::IpAddr::from([
-        10,
-        0,
-        (i / 256) as u8,
-        (i % 256) as u8,
-    ]))
-}
-
-/// A passkey login start that the server's cap refuses takes none of the client's passkey
-/// steps: once the cap is used up by others, a client's refused starts leave it every step of
-/// its minute for its logins, registrations, renames and deletes.
-#[tokio::test]
-async fn a_start_refused_by_the_server_cap_takes_no_step_of_the_client() {
-    let steps = auth_support::limits().passkey_steps_per_minute.get();
-    let Some((test, _clock)) = AuthTest::with_stopped_limits().await else {
-        return;
-    };
-    let limits = test.state.auth.limits();
-    let mut taken = 0;
-    while limits.check_login_start(nth_client(taken)).is_ok() {
-        taken += 1;
-    }
-    let peer = "[2001:db8:9000::1]:1";
-    for _ in 0..3 {
-        let refused = test
-            .call(Call::post("/api/auth/passkey_login_start/", json!({"email": null})).peer(peer))
-            .await;
-        assert_eq!(
-            refused.status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "{}",
-            refused.text()
-        );
-    }
-    let client = test.state.auth.client_key(
-        "2001:db8:9000::1".parse().unwrap(),
-        &axum::http::HeaderMap::new(),
-    );
-    let mut left = 0;
-    while limits.check(Limit::PasskeyStep, client).is_ok() {
-        left += 1;
-        assert!(left <= 2 * steps, "never limited");
-    }
-    assert_eq!(left, steps);
-    test.drop().await;
 }
 
 /// The website calls the API from another origin, where a response header that is not
@@ -1547,8 +1438,6 @@ async fn every_refusal_of_the_login_is_its_error_body() {
         ),
         ("/api/auth/magic_link_inspect/", json!({"token": 7})),
         ("/api/auth/magic_link_verify/", json!([])),
-        ("/api/auth/passkey_login_start/", json!({"email": false})),
-        ("/api/auth/passkey_login_finish/", json!({})),
         ("/api/auth/passkey_register_finish/", json!({"name": "x"})),
         ("/api/auth/passkey_rename/", json!({"id": "x"})),
         ("/api/auth/passkey_delete/", json!({"name": 1})),
@@ -1588,6 +1477,17 @@ async fn every_refusal_of_the_login_is_its_error_body() {
             .await,
         "path",
     );
+    // Among them the two routes of a login by passkey alone, with the bodies a cached page of
+    // a release that had them sends.
+    for (route, body) in [
+        ("/api/auth/passkey_login_start/", json!({"email": null})),
+        (
+            "/api/auth/passkey_login_finish/",
+            json!({"ceremony_id": "x", "credential": {}}),
+        ),
+    ] {
+        invalid_request(test.call(Call::post(route, body)).await, route);
+    }
     invalid_request(
         test.call(Call::get("/api/auth/magic_link_request/")).await,
         "method",

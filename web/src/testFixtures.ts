@@ -33,7 +33,7 @@ export const storedMeeting = (overrides: Partial<Meeting> = {}): Meeting => ({
 
 export const zoom = { platform: "Zoom", url: null, members_only: true, url_hidden: false };
 
-/** Login options as the server sends them for an email-first start (one passkey). */
+/** Assertion options as the server sends them for an account with one passkey. */
 export const requestOptions = (): PasskeyRequestOptions => ({
     challenge: "Y2hhbGxlbmdlLW9mLTMyLWJ5dGVzLWZvci10aGUtbG9naW4",
     timeout: 300000,

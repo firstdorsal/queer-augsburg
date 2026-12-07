@@ -46,7 +46,7 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if settings.legacy_routes {
         println!("{LEGACY_ROUTES_LOG_LINE}");
     }
-    let auth = AuthContext::builder(settings, mailer).load(&db).await?;
+    let auth = AuthContext::builder(settings, mailer).build()?;
 
     let db = Arc::new(db);
     let state = AppState::new(db.clone(), Arc::new(auth), smtp);

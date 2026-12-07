@@ -4,7 +4,6 @@
 // @simplewebauthn/browser's job.
 import {
     browserSupportsWebAuthn,
-    browserSupportsWebAuthnAutofill,
     startAuthentication,
     startRegistration,
     WebAuthnAbortService,
@@ -25,6 +24,7 @@ export type PasskeyResult<T> =
     | { readonly ok: true; readonly credential: T }
     | { readonly ok: false; readonly kind: PasskeyFailure; readonly message: string };
 
+// For `getAssertion`, which the second step of the login calls.
 const LOGIN_FAILED =
     "Der Passkey konnte nicht verwendet werden. Bitte versuche es noch einmal oder melde dich mit einem Link per E-Mail an.";
 const REGISTER_FAILED =
@@ -33,7 +33,8 @@ const REGISTER_FAILED =
 export const PASSKEY_ALREADY_ON_DEVICE =
     "Auf diesem Gerät ist schon ein Passkey für dein Konto eingerichtet.";
 
-/** A login dialog ended without a passkey (`cancelled`); a hint, not an error. */
+/** A login dialog ended without a passkey (`cancelled`); a hint, not an error. The second step
+ * of the login shows it. */
 export const PASSKEY_NOT_USED =
     "Kein Passkey verwendet. Versuche es noch einmal oder melde dich mit einem Link an.";
 /** A registration dialog ended without a passkey (`cancelled`); a hint, not an error. */
@@ -45,7 +46,7 @@ export const PASSKEY_NOT_CREATED = "Kein Passkey eingerichtet. Versuche es noch 
  * permissions-policy forbids all as NotAllowedError (on purpose, so a page cannot tell the
  * first three apart); SimpleWebAuthn keeps that name on its wrapper. Not every one of them is
  * the member's doing, so a ceremony started by a button says that nothing happened
- * (`PASSKEY_NOT_USED`, `PASSKEY_NOT_CREATED`); only the autofill stays silent.
+ * (`PASSKEY_NOT_USED`, `PASSKEY_NOT_CREATED`).
  */
 export const passkeyFailure = (error: unknown): PasskeyFailure => {
     const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
@@ -66,61 +67,21 @@ const failure = (error: unknown, failedMessage: string) => {
 
 export const passkeysSupported = (): boolean => browserSupportsWebAuthn();
 
-/** Passkeys offered in the email field's autofill (conditional mediation). */
-export const passkeyAutofillSupported = (): Promise<boolean> =>
-    browserSupportsWebAuthnAutofill().catch(() => false);
-
 /**
- * The browser's passkey requests. One browser request at a time: Chrome refuses a new one
- * ("OperationError: A request is already pending") until a waiting autofill request has really
- * ended, and the abort signal SimpleWebAuthn sends for a new ceremony does not wait for that.
- * So a dialog ceremony ends the autofill request and waits for it first. App makes one for the
- * whole page and hands it to the components in `G`: a passkey dialog on /ich then also waits
- * for an autofill request that the login page ended just before.
+ * The browser's passkey requests, each in a dialog of the browser. App makes one for the whole
+ * page and hands it to the components in `G`.
  */
 export class PasskeyCeremonies {
-    /** The autofill request while it waits for a choice; settles, never rejects. */
-    private waitingAutofill: Promise<void> | null = null;
-
-    /**
-     * Ends the waiting autofill request and returns it. Null when none waits: the caller then
-     * starts its request without yielding, so an autofill request is registered before
-     * anything else runs.
-     */
-    private endWaitingAutofill = (): Promise<void> | null => {
-        const waiting = this.waitingAutofill;
-        if (waiting === null) return null;
-        WebAuthnAbortService.cancelCeremony();
-        return waiting;
-    };
-
-    /**
-     * Asks the browser for an assertion. With `autofill` the browser offers the passkeys in
-     * the autofill of the input with `autocomplete="… webauthn"` instead of opening a dialog;
-     * that request stays open until a passkey is chosen or another ceremony starts.
-     */
+    /** Asks the browser for an assertion by one of the passkeys the options name. The second
+     * step of the login calls it. */
     getAssertion = async (
-        options: PasskeyRequestOptions,
-        autofill: boolean
+        options: PasskeyRequestOptions
     ): Promise<PasskeyResult<AuthenticationResponseJSON>> => {
-        const ending = this.endWaitingAutofill();
-        if (ending !== null) await ending;
-        const request = startAuthentication({
-            optionsJSON: options,
-            useBrowserAutofill: autofill
-        });
-        if (autofill) {
-            const settled = request.then(
-                () => undefined,
-                () => undefined
-            );
-            this.waitingAutofill = settled;
-            settled.then(() => {
-                if (this.waitingAutofill === settled) this.waitingAutofill = null;
-            });
-        }
         try {
-            return { ok: true, credential: await request };
+            const credential = await startAuthentication({
+                optionsJSON: options
+            });
+            return { ok: true, credential };
         } catch (error) {
             return failure(error, LOGIN_FAILED);
         }
@@ -129,8 +90,6 @@ export class PasskeyCeremonies {
     create = async (
         options: PasskeyCreationOptions
     ): Promise<PasskeyResult<RegistrationResponseJSON>> => {
-        const ending = this.endWaitingAutofill();
-        if (ending !== null) await ending;
         try {
             const credential = await startRegistration({
                 optionsJSON: options
@@ -141,6 +100,7 @@ export class PasskeyCeremonies {
         }
     };
 
-    /** Ends a running ceremony, e.g. the autofill request when the page is left. */
+    /** Ends a running ceremony, e.g. when the page is left. The second step of the login calls
+     * it. */
     cancel = (): void => WebAuthnAbortService.cancelCeremony();
 }

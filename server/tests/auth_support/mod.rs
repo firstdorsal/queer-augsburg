@@ -84,7 +84,7 @@ impl AuthTest {
     }
 
     /// [`Self::with`], and `change_context` sets the test-only settings of the
-    /// `AuthContext` (e.g. a shorter `editor_check_interval`) before it is loaded. It gets the
+    /// `AuthContext` (e.g. a shorter `editor_check_interval`) before it is built. It gets the
     /// recording mailer, for a mailer that wraps it.
     pub async fn with_context(
         change: impl FnOnce(&mut AuthSettings),
@@ -106,10 +106,7 @@ impl AuthTest {
         change(&mut settings);
         let mailer = Arc::new(RecordingMailer::default());
         let builder = AuthContext::builder(settings, mailer.clone());
-        let auth = change_context(builder, mailer.clone())
-            .load(&db)
-            .await
-            .unwrap();
+        let auth = change_context(builder, mailer.clone()).build().unwrap();
         let member_mails = Arc::new(RecordingMailer::default());
         let state = AppState::new(db.clone(), Arc::new(auth), crate::db_support::smtp_mail())
             .with_member_mailer(member_mails.clone());

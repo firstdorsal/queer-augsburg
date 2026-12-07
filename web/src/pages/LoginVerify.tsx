@@ -242,7 +242,7 @@ export default class LoginVerify extends Component<LoginVerifyProps, LoginVerify
                 );
             }
             case "notLoaded": {
-                const message = loginNotLoadedMessage(state.account, true);
+                const message = loginNotLoadedMessage(state.account);
                 return (
                     <>
                         {/* Keyed by the failures: a retry that fails again inserts a new alert,

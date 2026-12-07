@@ -1,6 +1,7 @@
 //! Passkeys end to end through the real router, with a software authenticator
-//! (`webauthn-authenticator-rs` `SoftPasskey`) in the browser's place: register, list, log in
-//! email first and discoverable, and every way a login or registration must fail.
+//! (`webauthn-authenticator-rs` `SoftPasskey`) in the browser's place: register, list, rename
+//! and delete, and every way a registration must fail. No route asks for a passkey's answer:
+//! the check of one is tested where it is (`methods/auth_passkeys.rs`, `auth/store.rs`).
 
 #![forbid(unsafe_code)]
 
@@ -12,14 +13,14 @@ mod auth_support;
 mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{
-    allow_entry, assert_on, assert_with, authenticator, create, create_on, flags, handle_of,
-    login_finish, login_start, next_peer, register, register_finish, register_start,
+    authenticator, create, create_on, flags, next_peer, register, register_finish, register_start,
+    session_with_passkey,
 };
-use auth_support::{until_limited, Answer, AuthTest, Call, PASSKEY_ADDED, PASSKEY_REMOVED};
+use auth_support::{AuthTest, Call, PASSKEY_ADDED, PASSKEY_REMOVED};
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 #[tokio::test]
-async fn register_list_and_log_in_email_first_and_discoverable() {
+async fn register_and_list() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
@@ -48,7 +49,7 @@ async fn register_list_and_log_in_email_first_and_discoverable() {
         options["authenticatorSelection"]["userVerification"],
         "required"
     );
-    // So that the browser can offer it for a login with an empty field.
+    // A discoverable credential where the authenticator can make one.
     assert_eq!(
         options["authenticatorSelection"]["residentKey"],
         "preferred"
@@ -84,275 +85,6 @@ async fn register_list_and_log_in_email_first_and_discoverable() {
     assert_eq!(
         again["options"]["excludeCredentials"][0]["id"],
         credential["rawId"]
-    );
-    test.call(Call::post("/api/auth/logout/", json!({})).cookie(&cookie))
-        .await;
-
-    // Email first: the address's credential is named.
-    let start = login_start(&test, Some("ANNA@example.org")).await;
-    assert_eq!(
-        start["options"]["allowCredentials"],
-        allow_entry(&credential)
-    );
-    let assertion = assert_with(&mut phone, &start["options"], None, None);
-    let answer = login_finish(&test, &start, assertion).await;
-    assert_eq!(
-        (answer.status, answer.text().as_str()),
-        (StatusCode::OK, "{}")
-    );
-    let session_cookie = answer.session_cookie().unwrap();
-    let session = test
-        .call(Call::get("/api/auth/session/").cookie(&session_cookie))
-        .await
-        .json();
-    assert_eq!(session["method"], "Passkey");
-    assert_eq!(session["email"], "anna@example.org");
-    let used: Option<i64> = test
-        .scalar("SELECT last_used_at FROM webauthn_credentials")
-        .await;
-    assert!(used.is_some());
-    let counter: i64 = test
-        .scalar("SELECT (passkey->'cred'->>'counter')::bigint FROM webauthn_credentials")
-        .await;
-    assert_eq!(counter, 1, "the authenticator's counter is stored");
-
-    // Discoverable: no address, the browser offers the passkey and names its user.
-    let start = login_start(&test, None).await;
-    assert_eq!(start["options"]["allowCredentials"], json!([]));
-    assert!(start["options"].get("mediation").is_none());
-    let handle = handle_of(&test, "anna@example.org").await;
-    let assertion = assert_with(
-        &mut phone,
-        &start["options"],
-        Some(&allow_entry(&credential)),
-        Some(&handle),
-    );
-    let answer = login_finish(&test, &start, assertion).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    let own = test
-        .call(Call::get("/api/get_own_user/").cookie(&answer.session_cookie().unwrap()))
-        .await
-        .json();
-    assert_eq!(own["_id"], session["user_id"]);
-    test.drop().await;
-}
-
-/// Every address gets an answer of the same shape: an account's passkeys, or for an address
-/// without an account or without passkeys decoy entries of the fixed decoy distribution, all
-/// without transports.
-#[tokio::test]
-async fn every_address_gets_the_same_answer_with_stable_entries() {
-    use backend::auth::webauthn::{DECOY_COUNTS, DECOY_LENGTHS};
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let cookie = test.login_by_link("has@example.org").await;
-    let credential = register(&test, &cookie, &mut authenticator(), "Handy").await;
-    test.login_by_link("none@example.org").await;
-    let shape = |value: &Value| -> Value {
-        let mut keys: Vec<&String> = value["options"].as_object().unwrap().keys().collect();
-        keys.sort();
-        let mut entries: Vec<Vec<&String>> = value["options"]["allowCredentials"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| {
-                let mut keys: Vec<&String> = entry.as_object().unwrap().keys().collect();
-                keys.sort();
-                keys
-            })
-            .collect();
-        entries.dedup();
-        json!({
-            "top": value.as_object().unwrap().keys().collect::<Vec<_>>(),
-            "options": keys,
-            "entries": entries,
-        })
-    };
-    let lengths = |value: &Value| -> Vec<usize> {
-        value["options"]["allowCredentials"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| {
-                URL_SAFE_NO_PAD
-                    .decode(entry["id"].as_str().unwrap())
-                    .unwrap()
-                    .len()
-            })
-            .collect()
-    };
-    let has = login_start(&test, Some("has@example.org")).await;
-    let none = login_start(&test, Some("none@example.org")).await;
-    let unknown = login_start(&test, Some("unknown@example.org")).await;
-    assert_eq!(shape(&none), shape(&unknown));
-    assert_eq!(shape(&has), shape(&unknown));
-    assert_eq!(has["options"]["allowCredentials"], allow_entry(&credential));
-    for decoy in [&none, &unknown] {
-        let lengths = lengths(decoy);
-        assert!(
-            DECOY_COUNTS
-                .entries()
-                .iter()
-                .any(|(count, _)| *count == lengths.len()),
-            "{lengths:?}"
-        );
-        for length in &lengths {
-            assert!(
-                DECOY_LENGTHS
-                    .entries()
-                    .iter()
-                    .any(|(value, _)| value == length),
-                "{lengths:?}"
-            );
-        }
-    }
-    // An account without passkeys is stored like an address without an account: no user, the
-    // same state but for the challenge.
-    let stored = |answer: &Value| {
-        let id = answer["ceremony_id"].as_str().unwrap().to_string();
-        let test = &test;
-        async move {
-            sqlx::query_as::<_, (Option<String>, Value)>(
-                "SELECT user_id, state #- '{ast,challenge}' FROM webauthn_ceremonies WHERE _id = $1",
-            )
-            .bind(id)
-            .fetch_one(&test.db.pool)
-            .await
-            .unwrap()
-        }
-    };
-    let (none_user, none_state) = stored(&none).await;
-    assert_eq!((none_user, none_state), stored(&unknown).await);
-    assert!(stored(&has).await.0.is_some());
-    assert_eq!(
-        shape(&has)["entries"],
-        json!([["id", "type"]]),
-        "no transports"
-    );
-    // The decoy is stable per address, and differs between addresses.
-    let again = login_start(&test, Some(" Unknown@Example.org ")).await;
-    assert_eq!(
-        again["options"]["allowCredentials"],
-        unknown["options"]["allowCredentials"]
-    );
-    assert_ne!(
-        none["options"]["allowCredentials"],
-        unknown["options"]["allowCredentials"]
-    );
-    assert_ne!(again["ceremony_id"], unknown["ceremony_id"]);
-    let answer = test
-        .call(Call::post(
-            "/api/auth/passkey_login_start/",
-            json!({"email": "kaputt"}),
-        ))
-        .await;
-    assert_eq!(
-        (answer.status, answer.code()),
-        (StatusCode::BAD_REQUEST, "invalid_email".to_string())
-    );
-    test.drop().await;
-}
-
-#[tokio::test]
-async fn logins_that_must_fail_are_one_answer() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let anna = test.login_by_link("anna@example.org").await;
-    let bob = test.login_by_link("bob@example.org").await;
-    let mut annas_phone = authenticator();
-    let annas = register(&test, &anna, &mut annas_phone, "Anna").await;
-    let mut bobs_phone = authenticator();
-    register(&test, &bob, &mut bobs_phone, "Bob").await;
-    let rejected = |answer: &Answer| {
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{}",
-            answer.text()
-        )
-    };
-
-    // A decoy ceremony (no account), signed by a real authenticator.
-    let start = login_start(&test, Some("unknown@example.org")).await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        Some(&allow_entry(&annas)),
-        None,
-    );
-    rejected(&login_finish(&test, &start, assertion).await);
-    // An account without passkeys: its list is empty, any credential fails.
-    test.login_by_link("ohne@example.org").await;
-    let start = login_start(&test, Some("ohne@example.org")).await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        Some(&allow_entry(&annas)),
-        None,
-    );
-    rejected(&login_finish(&test, &start, assertion).await);
-    // Bob's address, Anna's passkey.
-    let start = login_start(&test, Some("bob@example.org")).await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        Some(&allow_entry(&annas)),
-        None,
-    );
-    rejected(&login_finish(&test, &start, assertion).await);
-    // Discoverable: Anna's passkey claiming to be Bob.
-    let start = login_start(&test, None).await;
-    let bobs_handle = handle_of(&test, "bob@example.org").await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        Some(&allow_entry(&annas)),
-        Some(&bobs_handle),
-    );
-    rejected(&login_finish(&test, &start, assertion).await);
-    // Discoverable without a user handle, or with garbage.
-    for handle in [None, Some("AAAA")] {
-        let start = login_start(&test, None).await;
-        let assertion = assert_with(
-            &mut annas_phone,
-            &start["options"],
-            Some(&allow_entry(&annas)),
-            handle,
-        );
-        rejected(&login_finish(&test, &start, assertion).await);
-    }
-    // A counter that went back: a cloned authenticator.
-    test.execute("UPDATE webauthn_credentials SET passkey = jsonb_set(passkey, '{cred,counter}', '1000') WHERE name = 'Anna'").await;
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(&mut annas_phone, &start["options"], None, None);
-    rejected(&login_finish(&test, &start, assertion).await);
-    // Not a credential at all.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    rejected(&login_finish(&test, &start, json!({"id": "x"})).await);
-    // A signature for another challenge (replayed from an earlier ceremony).
-    let first = login_start(&test, Some("bob@example.org")).await;
-    let replayed = assert_with(&mut bobs_phone, &first["options"], None, None);
-    let second = login_start(&test, Some("bob@example.org")).await;
-    rejected(&login_finish(&test, &second, replayed.clone()).await);
-    // The ceremony is gone after one try, whatever its outcome.
-    let answer = login_finish(&test, &second, replayed).await;
-    assert_eq!(
-        (answer.status, answer.code()),
-        (StatusCode::BAD_REQUEST, "ceremony_invalid".to_string())
-    );
-    // Expired.
-    let start = login_start(&test, Some("bob@example.org")).await;
-    test.execute("UPDATE webauthn_ceremonies SET expires_at = 0")
-        .await;
-    let assertion = assert_with(&mut bobs_phone, &start["options"], None, None);
-    let answer = login_finish(&test, &start, assertion).await;
-    assert_eq!(answer.code(), "ceremony_invalid");
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions WHERE method = 'Passkey'")
-            .await,
-        0
     );
     test.drop().await;
 }
@@ -653,10 +385,53 @@ async fn the_passkey_steps_of_a_session_are_rate_limited() {
     test.drop().await;
 }
 
-/// `@simplewebauthn/browser` 14 sends more than webauthn-rs's own structs: every field of its
-/// `RegistrationResponseJSON` and `AuthenticationResponseJSON` must be accepted.
+/// The four passkey routes draw from one allowance per client: a client that goes through
+/// them in turn is refused after as many calls in total as the allowance has, on each of them.
 #[tokio::test]
-async fn the_json_of_simplewebauthn_browser_is_accepted() {
+async fn the_passkey_routes_share_one_allowance_per_client() {
+    let Some((test, _clock)) = AuthTest::with_stopped_limits().await else {
+        return;
+    };
+    let anna = test.login_by_link("anna@example.org").await;
+    let routes = [
+        ("/api/auth/passkey_delete/", json!({"id": "unknown"})),
+        (
+            "/api/auth/passkey_rename/",
+            json!({"id": "unknown", "name": "x"}),
+        ),
+        ("/api/auth/passkey_register_start/", json!({})),
+        (
+            "/api/auth/passkey_register_finish/",
+            json!({"ceremony_id": "x", "name": "n", "credential": {}}),
+        ),
+    ];
+    let peer = "198.51.100.60:1";
+    let step = |(route, body): &(&str, Value)| {
+        test.call(Call::post(route, body.clone()).cookie(&anna).peer(peer))
+    };
+    let allowed = auth_support::limits().passkey_steps_per_minute.get() as usize;
+    for call in 0..allowed {
+        let route = &routes[call % routes.len()];
+        let answer = step(route).await;
+        assert_ne!(
+            answer.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "call {call}, {}",
+            route.0
+        );
+    }
+    for route in &routes {
+        let answer = step(route).await;
+        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS, "{}", route.0);
+        assert_eq!(answer.code(), "rate_limited");
+    }
+    test.drop().await;
+}
+
+/// `@simplewebauthn/browser` 14 sends more than webauthn-rs's own struct: every field of its
+/// `RegistrationResponseJSON` must be accepted.
+#[tokio::test]
+async fn the_registration_json_of_simplewebauthn_browser_is_accepted() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
@@ -688,193 +463,6 @@ async fn the_json_of_simplewebauthn_browser_is_accepted() {
     )
     .await;
     assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
-
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let asserted = assert_with(&mut phone, &start["options"], None, None);
-    let authentication = json!({
-        "id": asserted["id"],
-        "rawId": asserted["rawId"],
-        "response": {
-            "clientDataJSON": asserted["response"]["clientDataJSON"],
-            "authenticatorData": asserted["response"]["authenticatorData"],
-            "signature": asserted["response"]["signature"],
-            "userHandle": handle_of(&test, "anna@example.org").await
-        },
-        "authenticatorAttachment": "cross-platform",
-        "clientExtensionResults": {},
-        "type": "public-key"
-    });
-    let answer = login_finish(&test, &start, authentication).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    test.drop().await;
-}
-
-/// An email-first start, and a finish that is refused, answer no earlier than the fixed time
-/// after the request came, whatever the address has: an account with passkeys (whose passkeys
-/// are read, go into the ceremony and are locked and checked at the finish), an account
-/// without, no account. The finish is the cheapest wrong answer there is: the named id and
-/// nothing valid. On the real clock; without the wait each answer takes a few milliseconds.
-#[tokio::test]
-async fn email_first_answers_take_their_fixed_time_whatever_the_address_has() {
-    use backend::auth::EMAIL_FIRST_ANSWER_TIME;
-    use std::time::Instant;
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let cookie = test.login_by_link("has@example.org").await;
-    for name in ["Handy", "Laptop", "Schlüssel"] {
-        register(&test, &cookie, &mut authenticator(), name).await;
-    }
-    test.login_by_link("none@example.org").await;
-    for address in ["has@example.org", "none@example.org", "unknown@example.org"] {
-        let call = Call::post("/api/auth/passkey_login_start/", json!({"email": address}))
-            .peer(&next_peer());
-        let router = test.router();
-        let came = Instant::now();
-        let answer = call.send(router).await;
-        let took = came.elapsed();
-        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-        assert!(
-            took >= EMAIL_FIRST_ANSWER_TIME,
-            "start for {address}: {took:?}"
-        );
-
-        let start = answer.json();
-        let named = start["options"]["allowCredentials"][0]["id"].clone();
-        let credential = json!({
-            "id": named, "rawId": named, "type": "public-key", "extensions": {},
-            "response": {"authenticatorData": "AAAA", "clientDataJSON": "AAAA",
-                "signature": "AAAA", "userHandle": null},
-        });
-        let call = Call::post(
-            "/api/auth/passkey_login_finish/",
-            json!({"ceremony_id": start["ceremony_id"], "credential": credential}),
-        )
-        .peer(&next_peer());
-        let router = test.router();
-        let came = Instant::now();
-        let answer = call.send(router).await;
-        let took = came.elapsed();
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string())
-        );
-        assert!(
-            took >= EMAIL_FIRST_ANSWER_TIME,
-            "finish for {address}: {took:?}"
-        );
-    }
-    // A ceremony nobody started is refused no faster.
-    let call = Call::post(
-        "/api/auth/passkey_login_finish/",
-        json!({"ceremony_id": "x", "credential": {}}),
-    )
-    .peer(&next_peer());
-    let router = test.router();
-    let came = Instant::now();
-    let answer = call.send(router).await;
-    let took = came.elapsed();
-    assert_eq!(answer.code(), "ceremony_invalid");
-    assert!(took >= EMAIL_FIRST_ANSWER_TIME, "{took:?}");
-    test.drop().await;
-}
-
-#[tokio::test]
-async fn passkey_steps_are_rate_limited() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    until_limited(&test, 20, |i| {
-        if i % 2 == 0 {
-            Call::post("/api/auth/passkey_login_start/", json!({"email": null}))
-                .peer("198.51.100.1:1")
-        } else {
-            Call::post(
-                "/api/auth/passkey_login_finish/",
-                json!({"ceremony_id": "x", "credential": {}}),
-            )
-            .peer("198.51.100.1:1")
-        }
-    })
-    .await;
-    let answer = test
-        .call(
-            Call::post(
-                "/api/auth/passkey_login_finish/",
-                json!({"ceremony_id": "x", "credential": {}}),
-            )
-            .peer("198.51.100.2:1"),
-        )
-        .await;
-    assert_eq!(answer.code(), "ceremony_invalid");
-    test.drop().await;
-}
-
-/// The `allowCredentials` of an email-first start for each address.
-async fn allowed_for(test: &AuthTest, addresses: &[String]) -> Vec<Value> {
-    let mut allowed = Vec::new();
-    for address in addresses {
-        allowed.push(login_start(test, Some(address)).await["options"]["allowCredentials"].clone());
-    }
-    allowed
-}
-
-/// No passkey anyone stores moves a decoy: neither one registered through the server (with
-/// attestation "none" a logged-in client picks its credential ids, here 19 of an unusual
-/// length) nor one written by SQL, also not after the minute's housekeeping. A decoy that
-/// moved while the members' answers stay would tell the two apart.
-#[tokio::test]
-async fn no_stored_passkey_moves_a_decoy() {
-    use auth_support::passkeys::with_claimed_id;
-    use backend::auth::housekeeping::every_minute;
-    use backend::auth::now_ms;
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let members: Vec<String> = (0..5).map(|i| format!("m{i}@example.org")).collect();
-    for member in &members {
-        let cookie = test.login_by_link(member).await;
-        register(&test, &cookie, &mut authenticator(), "Handy").await;
-    }
-    let strangers: Vec<String> = (0..40).map(|i| format!("x{i}@example.org")).collect();
-    let members_before = allowed_for(&test, &members).await;
-    let strangers_before = allowed_for(&test, &strangers).await;
-
-    let prober = test.login_by_link("prober@example.org").await;
-    let mut key = authenticator();
-    for i in 0..19u8 {
-        let start = register_start(&test, &prober).await.json();
-        let created = create(&mut key, &start["options"]);
-        let answer = register_finish(
-            &test,
-            &prober,
-            start["ceremony_id"].as_str().unwrap(),
-            with_claimed_id(&created, &[i; 1000]),
-            "Sonde",
-        )
-        .await;
-        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
-    }
-    let prober_id: String = test
-        .scalar("SELECT _id FROM users WHERE email = 'prober@example.org'")
-        .await;
-    sqlx::query(
-        "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) \
-         VALUES ('sql', $1, $2, '{}', 'x', 0)",
-    )
-    .bind(&prober_id)
-    .bind(vec![7u8; 17])
-    .execute(&test.db.pool)
-    .await
-    .unwrap();
-    every_minute(&test.db, &test.state.auth, now_ms())
-        .await
-        .unwrap()
-        .finished()
-        .await;
-
-    assert_eq!(allowed_for(&test, &strangers).await, strangers_before);
-    assert_eq!(allowed_for(&test, &members).await, members_before);
     test.drop().await;
 }
 
@@ -919,127 +507,6 @@ async fn credential_ids_outside_16_to_1023_bytes_are_refused() {
             assert_eq!(again.code(), "ceremony_invalid", "{length}");
         }
     }
-    test.drop().await;
-}
-
-/// The largest email-first start: an account with the most passkeys, each with the longest
-/// credential id a registration stores. What its ceremony row and its answer take is the bound
-/// the ceremony purge is sized by (`DB::purge_ceremonies`).
-#[tokio::test]
-async fn the_largest_email_first_start_stays_within_its_bound() {
-    use auth_support::passkeys::with_claimed_id;
-    use backend::auth::MAX_PASSKEYS;
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let cookie = test.login_by_link("anna@example.org").await;
-    let mut key = authenticator();
-    for _ in 0..MAX_PASSKEYS {
-        let start = register_start(&test, &cookie).await.json();
-        // Random, as an authenticator's are: the database compresses a repeated byte away.
-        let id: Vec<u8> = (0..1023).map(|_| rand::random::<u8>()).collect();
-        let credential = with_claimed_id(&create(&mut key, &start["options"]), &id);
-        let answer = register_finish(
-            &test,
-            &cookie,
-            start["ceremony_id"].as_str().unwrap(),
-            credential,
-            "Schlüssel",
-        )
-        .await;
-        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
-    }
-    let answer = test
-        .call(
-            Call::post(
-                "/api/auth/passkey_login_start/",
-                json!({"email": "anna@example.org"}),
-            )
-            .peer(&next_peer()),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::OK);
-    let start = answer.json();
-    assert_eq!(
-        start["options"]["allowCredentials"]
-            .as_array()
-            .unwrap()
-            .len(),
-        MAX_PASSKEYS as usize
-    );
-    let stored: i32 = test
-        .scalar(&format!(
-            "SELECT pg_column_size(state) FROM webauthn_ceremonies WHERE _id = '{}'",
-            start["ceremony_id"].as_str().unwrap()
-        ))
-        .await;
-    assert!(stored <= 41_000, "{stored} bytes stored");
-    assert!(
-        answer.body.len() <= 30_000,
-        "{} bytes answered",
-        answer.body.len()
-    );
-    test.drop().await;
-}
-
-/// The signature counter is checked against the stored passkey as it is when the login ends, not as
-/// it was when the ceremony started: a cloned authenticator cannot slip in a login while another
-/// one moved the counter on. Both login paths.
-#[tokio::test]
-async fn a_counter_raised_during_the_ceremony_is_checked_at_its_end() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let cookie = test.login_by_link("anna@example.org").await;
-    let mut key = authenticator();
-    let credential = register(&test, &cookie, &mut key, "Schlüssel").await;
-    let set_counter = |value: u32| {
-        let sql = format!(
-            "UPDATE webauthn_credentials SET passkey = jsonb_set(passkey, '{{cred,counter}}', '{value}')"
-        );
-        let test = &test;
-        async move { test.execute(&sql).await }
-    };
-    let rejected = |answer: Answer| {
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{}",
-            answer.text()
-        )
-    };
-    // Email first: started at 0, raised to 1000 before the end.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(&mut key, &start["options"], None, None);
-    set_counter(1000).await;
-    rejected(login_finish(&test, &start, assertion).await);
-    // Discoverable, the same.
-    set_counter(0).await;
-    let handle = handle_of(&test, "anna@example.org").await;
-    let start = login_start(&test, None).await;
-    let assertion = assert_with(
-        &mut key,
-        &start["options"],
-        Some(&allow_entry(&credential)),
-        Some(&handle),
-    );
-    set_counter(1000).await;
-    rejected(login_finish(&test, &start, assertion).await);
-    // Two email-first ceremonies started together; the one signed first (lower counter) is
-    // finished last, after the other moved the counter past it.
-    set_counter(0).await;
-    let first = login_start(&test, Some("anna@example.org")).await;
-    let second = login_start(&test, Some("anna@example.org")).await;
-    let lower = assert_with(&mut key, &second["options"], None, None);
-    let higher = assert_with(&mut key, &first["options"], None, None);
-    let answer = login_finish(&test, &first, higher).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    rejected(login_finish(&test, &second, lower).await);
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions WHERE method = 'Passkey'")
-            .await,
-        1
-    );
     test.drop().await;
 }
 
@@ -1113,302 +580,12 @@ async fn adding_a_passkey_needs_a_recent_login() {
         (answer.status, answer.code()),
         (StatusCode::FORBIDDEN, "reauth_required".to_string())
     );
-    // A passkey login is a fresh login too.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(&mut phone, &start["options"], None, None);
-    let answer = login_finish(&test, &start, assertion).await;
-    let by_passkey = answer.session_cookie().unwrap();
-    assert_eq!(
-        register_start(&test, &by_passkey).await.status,
-        StatusCode::OK
-    );
     assert_eq!(
         test.scalar::<i64>("SELECT count(*) FROM webauthn_credentials")
             .await,
         1
     );
     test.drop().await;
-}
-
-/// An email-first assertion carries an unsigned user handle if the authenticator sends one; it
-/// must be the owner's. Anna's own passkey with Bob's handle is refused, with her own handle it
-/// logs her in.
-#[tokio::test]
-async fn an_email_first_login_naming_another_users_handle_is_refused() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let anna = test.login_by_link("anna@example.org").await;
-    let bob = test.login_by_link("bob@example.org").await;
-    let mut annas_phone = authenticator();
-    register(&test, &anna, &mut annas_phone, "Anna").await;
-    register(&test, &bob, &mut authenticator(), "Bob").await;
-    let bobs_handle = handle_of(&test, "bob@example.org").await;
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        None,
-        Some(&bobs_handle),
-    );
-    let answer = login_finish(&test, &start, assertion).await;
-    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.text());
-    assert_eq!(answer.code(), "passkey_rejected");
-    let annas_handle = handle_of(&test, "anna@example.org").await;
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(
-        &mut annas_phone,
-        &start["options"],
-        None,
-        Some(&annas_handle),
-    );
-    let answer = login_finish(&test, &start, assertion).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions WHERE method = 'Passkey'")
-            .await,
-        1
-    );
-    test.drop().await;
-}
-
-/// The finish of a decoy ceremony looks the credential up like any other, with the same
-/// statement and its row lock. It finds nothing: no user owns a decoy's credential (what it
-/// then does less than a real finish, the fixed answer time hides). With the table locked
-/// against row locks by another transaction, the decoy finish waits for it, as a real one
-/// does; it is refused once the lock is gone.
-#[tokio::test]
-async fn a_decoy_finish_looks_the_credential_up_like_a_real_one() {
-    use sqlx::Connection;
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let anna = test.login_by_link("anna@example.org").await;
-    let mut annas_phone = authenticator();
-    let annas = register(&test, &anna, &mut annas_phone, "Anna").await;
-    for decoy in ["unknown@example.org", "ohne@example.org"] {
-        if decoy == "ohne@example.org" {
-            test.login_by_link(decoy).await;
-        }
-        let start = login_start(&test, Some(decoy)).await;
-        let assertion = assert_with(
-            &mut annas_phone,
-            &start["options"],
-            Some(&allow_entry(&annas)),
-            None,
-        );
-        let mut holder = test.schema.connection().await;
-        let mut tx = holder.begin().await.unwrap();
-        sqlx::query("LOCK TABLE webauthn_credentials IN EXCLUSIVE MODE")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let finish = {
-            let router = test.router();
-            let call = auth_support::Call::post(
-                "/api/auth/passkey_login_finish/",
-                json!({"ceremony_id": start["ceremony_id"], "credential": assertion}),
-            )
-            .peer(&next_peer());
-            tokio::spawn(async move { call.send(router).await })
-        };
-        let started = std::time::Instant::now();
-        loop {
-            let waiting: i64 = test
-                .scalar(&format!(
-                    "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{}' \
-                     AND wait_event_type = 'Lock'",
-                    test.schema.name
-                ))
-                .await;
-            if waiting == 1 {
-                break;
-            }
-            assert!(
-                !finish.is_finished(),
-                "{decoy}: answered without the lookup"
-            );
-            assert!(
-                started.elapsed() < auth_support::DEADLINE,
-                "{decoy}: never waited"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        tx.commit().await.unwrap();
-        holder.close().await.unwrap();
-        let answer = finish.await.unwrap();
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{decoy}"
-        );
-    }
-    test.drop().await;
-}
-
-/// The email of the session of `cookie`.
-async fn session_email(test: &AuthTest, cookie: &str) -> String {
-    let session = test
-        .call(Call::get("/api/auth/session/").cookie(cookie))
-        .await
-        .json();
-    session["email"].as_str().unwrap().to_string()
-}
-
-/// With attestation "none" a logged-in client can register any credential id with a key of its
-/// own. Mallory takes the credential id that Anna's email-first start names, and one that a
-/// decoy start names, and registers both: each answer is the same 201, so a registration tells
-/// a real id from a decoy by nothing. The copied id then logs in Mallory only (her handle, her
-/// key); signed by her key it never logs in Anna, email first or discoverable, and Anna's own
-/// passkey still does.
-#[tokio::test]
-async fn a_copied_credential_id_logs_in_only_the_account_that_registered_it() {
-    use auth_support::passkeys::{claiming, with_claimed_id};
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let anna = test.login_by_link("anna@example.org").await;
-    let mut annas_phone = authenticator();
-    let annas = register(&test, &anna, &mut annas_phone, "Anna").await;
-    let mallory = test.login_by_link("mallory@example.org").await;
-    // The first id a start names: Anna's one passkey, or a decoy's first entry.
-    let id_named_for = |start: &Value| -> Vec<u8> {
-        let allow = start["options"]["allowCredentials"].as_array().unwrap();
-        URL_SAFE_NO_PAD
-            .decode(allow[0]["id"].as_str().unwrap())
-            .unwrap()
-    };
-    let real_id = id_named_for(&login_start(&test, Some("anna@example.org")).await);
-    let decoy_id = id_named_for(&login_start(&test, Some("niemand@example.org")).await);
-    assert_eq!(
-        real_id,
-        URL_SAFE_NO_PAD
-            .decode(annas["rawId"].as_str().unwrap())
-            .unwrap()
-    );
-
-    // Both registrations answer alike.
-    let mut mallorys_key = authenticator();
-    let mut answers = Vec::new();
-    let mut own_ids = Vec::new();
-    for (claimed, name) in [(&real_id, "Kopie"), (&decoy_id, "Attrappe")] {
-        let start = register_start(&test, &mallory).await.json();
-        let created = create(&mut mallorys_key, &start["options"]);
-        own_ids.push(created["rawId"].clone());
-        let answer = register_finish(
-            &test,
-            &mallory,
-            start["ceremony_id"].as_str().unwrap(),
-            with_claimed_id(&created, claimed),
-            name,
-        )
-        .await;
-        let mut body = answer.json();
-        for volatile in ["id", "created_at"] {
-            body["passkey"][volatile] = Value::Null;
-        }
-        body["passkey"]["name"] = Value::Null;
-        answers.push((answer.status, body));
-    }
-    assert_eq!(answers[0].0, StatusCode::CREATED, "{:?}", answers[0].1);
-    assert_eq!(answers[0], answers[1]);
-    let owners: Vec<String> = sqlx::query_scalar(
-        "SELECT u.email FROM webauthn_credentials c JOIN users u ON u._id = c.user_id \
-         WHERE c.credential_id = $1 ORDER BY u.email",
-    )
-    .bind(&real_id)
-    .fetch_all(&test.db.pool)
-    .await
-    .unwrap();
-    assert_eq!(owners, ["anna@example.org", "mallory@example.org"]);
-
-    let rejected = |answer: &Answer| {
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{}",
-            answer.text()
-        )
-    };
-    // Signed by Mallory's key (which knows its credential by its own id), sent as the copy.
-    let own = json!([{"type": "public-key", "id": own_ids[0]}]);
-    let mut mallorys_signature = |options: &Value, handle: Option<&str>| {
-        claiming(
-            assert_with(&mut mallorys_key, options, Some(&own), handle),
-            &real_id,
-        )
-    };
-    let annas_handle = handle_of(&test, "anna@example.org").await;
-    let mallorys_handle = handle_of(&test, "mallory@example.org").await;
-
-    // Against Anna: email first (her start names the copied id), and discoverable with her
-    // handle, with or without the copied id's other owner in the way.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    rejected(&login_finish(&test, &start, mallorys_signature(&start["options"], None)).await);
-    let start = login_start(&test, Some("anna@example.org")).await;
-    rejected(
-        &login_finish(
-            &test,
-            &start,
-            mallorys_signature(&start["options"], Some(&annas_handle)),
-        )
-        .await,
-    );
-    let start = login_start(&test, None).await;
-    rejected(
-        &login_finish(
-            &test,
-            &start,
-            mallorys_signature(&start["options"], Some(&annas_handle)),
-        )
-        .await,
-    );
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions WHERE method = 'Passkey'")
-            .await,
-        0
-    );
-
-    // Mallory's own discoverable login with the copied id: her account.
-    let start = login_start(&test, None).await;
-    let answer = login_finish(
-        &test,
-        &start,
-        mallorys_signature(&start["options"], Some(&mallorys_handle)),
-    )
-    .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    assert_eq!(
-        session_email(&test, &answer.session_cookie().unwrap()).await,
-        "mallory@example.org"
-    );
-    // Anna's own passkey: Anna.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let answer = login_finish(
-        &test,
-        &start,
-        assert_with(&mut annas_phone, &start["options"], None, None),
-    )
-    .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    assert_eq!(
-        session_email(&test, &answer.session_cookie().unwrap()).await,
-        "anna@example.org"
-    );
-    test.drop().await;
-}
-
-/// An email-first login of `email` with `key`; the session's cookie.
-async fn passkey_login(test: &AuthTest, key: &mut SoftPasskey, email: &str) -> String {
-    let start = login_start(test, Some(email)).await;
-    let answer = login_finish(
-        test,
-        &start,
-        assert_with(key, &start["options"], None, None),
-    )
-    .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    answer.session_cookie().unwrap()
 }
 
 /// Whether the cookie's session is live.
@@ -1423,7 +600,7 @@ async fn live(test: &AuthTest, cookie: &str) -> bool {
     }
 }
 
-/// The ids of the sessions made by logins with the passkey `name`.
+/// The ids of the sessions that name the passkey `name`.
 async fn sessions_of_passkey(test: &AuthTest, name: &str) -> Vec<i64> {
     sqlx::query_scalar(
         "SELECT s.id FROM sessions s JOIN webauthn_credentials c ON c._id = s.credential_id \
@@ -1435,26 +612,37 @@ async fn sessions_of_passkey(test: &AuthTest, name: &str) -> Vec<i64> {
     .unwrap()
 }
 
-/// Deleting a passkey ends exactly the sessions its logins made: a lost device's session goes
-/// with its passkey. The open editors of those sessions are told at once, and when the
-/// request's own session is one of them, its cookie is removed. The link session and the
-/// other passkey's session stay.
+/// Deleting a passkey ends exactly the sessions that name it: a lost device's session goes
+/// with its passkey, whether the passkey was the second factor of the session's login or, in
+/// a row a release with a login by passkey alone wrote, the whole login. The open editors of
+/// those sessions are told at once, and when the request's own session is one of them, its
+/// cookie is removed. The link session and the other passkey's session stay.
 #[tokio::test]
-async fn deleting_a_passkey_ends_the_sessions_of_its_logins() {
+async fn deleting_a_passkey_ends_the_sessions_that_name_it() {
     use backend::auth::Revocation;
     let Some(test) = AuthTest::new().await else {
         return;
     };
     let link = test.login_by_link("anna@example.org").await;
-    let mut phone = authenticator();
-    let mut laptop = authenticator();
-    register(&test, &link, &mut phone, "Handy").await;
-    register(&test, &link, &mut laptop, "Laptop").await;
-    let by_phone = passkey_login(&test, &mut phone, "anna@example.org").await;
-    let by_phone_too = passkey_login(&test, &mut phone, "anna@example.org").await;
-    let by_laptop = passkey_login(&test, &mut laptop, "anna@example.org").await;
+    register(&test, &link, &mut authenticator(), "Handy").await;
+    register(&test, &link, &mut authenticator(), "Laptop").await;
+    let by_phone = session_with_passkey(&test, "anna@example.org", "Handy").await;
+    let by_phone_alone = session_with_passkey(&test, "anna@example.org", "Handy").await;
+    let by_laptop = session_with_passkey(&test, "anna@example.org", "Laptop").await;
     let phone_sessions = sessions_of_passkey(&test, "Handy").await;
     assert_eq!(phone_sessions.len(), 2);
+    // The row of a login by the passkey alone, which the server reads as any session.
+    test.execute(&format!(
+        "UPDATE sessions SET method = 'Passkey', second_factor = NULL, second_factor_at = NULL \
+         WHERE id = {}",
+        phone_sessions[1]
+    ))
+    .await;
+    let session = test
+        .call(Call::get("/api/auth/session/").cookie(&by_phone_alone))
+        .await
+        .json();
+    assert_eq!(session["method"], "Passkey");
     let ids = test
         .call(Call::get("/api/auth/passkeys/").cookie(&link))
         .await
@@ -1493,7 +681,7 @@ async fn deleting_a_passkey_ends_the_sessions_of_its_logins() {
             .collect::<Vec<_>>()
     );
     assert!(!live(&test, &by_phone).await);
-    assert!(!live(&test, &by_phone_too).await);
+    assert!(!live(&test, &by_phone_alone).await);
     assert!(live(&test, &by_laptop).await);
     assert!(live(&test, &link).await);
 
@@ -1522,8 +710,8 @@ async fn deleting_a_passkey_ends_the_sessions_of_its_logins() {
     // The ended sessions keep their row (for questions about a login) without the passkey.
     assert_eq!(
         test.scalar::<i64>(
-            "SELECT count(*) FROM sessions WHERE method = 'Passkey' \
-             AND credential_id IS NULL AND revoked_at IS NOT NULL"
+            "SELECT count(*) FROM sessions WHERE credential_id IS NULL \
+             AND revoked_at IS NOT NULL"
         )
         .await,
         3
@@ -1531,125 +719,19 @@ async fn deleting_a_passkey_ends_the_sessions_of_its_logins() {
     test.drop().await;
 }
 
-/// A deleted passkey logs in no more: not with an email-first ceremony started before the
-/// delete (whose state still names it), not discoverable. Its address then gets what an
-/// address without passkeys gets: the decoy entries, and a ceremony stored like a decoy's.
+/// A passkey counts only with user verification. A registration whose authenticator did not
+/// verify the user (no fingerprint, no PIN: the UV flag unset) is refused and stores nothing.
 #[tokio::test]
-async fn a_deleted_passkey_logs_in_no_more_and_its_address_gets_decoys() {
-    use backend::auth::webauthn::decoy_credential_ids;
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let cookie = test.login_by_link("anna@example.org").await;
-    let mut phone = authenticator();
-    let credential = register(&test, &cookie, &mut phone, "Handy").await;
-    let started_before = login_start(&test, Some("anna@example.org")).await;
-    assert_eq!(
-        started_before["options"]["allowCredentials"],
-        allow_entry(&credential)
-    );
-    let signed_before = assert_with(&mut phone, &started_before["options"], None, None);
-    let id = test
-        .call(Call::get("/api/auth/passkeys/").cookie(&cookie))
-        .await
-        .json()["passkeys"][0]["id"]
-        .clone();
-    let answer = test
-        .call(
-            Call::post("/api/auth/passkey_delete/", json!({"id": id}))
-                .cookie(&cookie)
-                .peer(&next_peer()),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
-    let rejected = |answer: Answer| {
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{}",
-            answer.text()
-        )
-    };
-    rejected(login_finish(&test, &started_before, signed_before).await);
-    let handle = handle_of(&test, "anna@example.org").await;
-    let start = login_start(&test, None).await;
-    rejected(
-        login_finish(
-            &test,
-            &start,
-            assert_with(
-                &mut phone,
-                &start["options"],
-                Some(&allow_entry(&credential)),
-                Some(&handle),
-            ),
-        )
-        .await,
-    );
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions WHERE method = 'Passkey'")
-            .await,
-        0
-    );
-
-    // Now Anna's address is answered like one without an account.
-    let auth = &test.state.auth;
-    let decoys_of = |email: &str| -> Value {
-        let ids = decoy_credential_ids(&auth.decoy_key(), email);
-        Value::Array(
-            ids.iter()
-                .map(|id| json!({"type": "public-key", "id": URL_SAFE_NO_PAD.encode(id)}))
-                .collect(),
-        )
-    };
-    for email in ["anna@example.org", "niemand@example.org"] {
-        let start = login_start(&test, Some(email)).await;
-        assert_eq!(
-            start["options"]["allowCredentials"],
-            decoys_of(email),
-            "{email}"
-        );
-        let stored_for: Option<String> = test
-            .scalar(&format!(
-                "SELECT user_id FROM webauthn_ceremonies WHERE _id = '{}'",
-                start["ceremony_id"].as_str().unwrap()
-            ))
-            .await;
-        assert_eq!(stored_for, None, "{email}");
-    }
-    test.drop().await;
-}
-
-/// A passkey is a whole login only with user verification. An answer whose authenticator
-/// did not verify the user (no fingerprint, no PIN: the UV flag unset) is refused, for a
-/// registration and for both kinds of login, and stores nothing.
-#[tokio::test]
-async fn an_answer_without_user_verification_is_refused() {
+async fn a_registration_without_user_verification_is_refused() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
     let anna = test.login_by_link("anna@example.org").await;
-    let without_verification = |options: &Value, selection: bool| {
-        let mut options = options.clone();
-        if selection {
-            options["authenticatorSelection"]["userVerification"] = json!("discouraged");
-        } else {
-            options["userVerification"] = json!("discouraged");
-        }
-        options
-    };
-    let count = |table: &'static str| {
-        let test = &test;
-        async move {
-            test.scalar::<i64>(&format!("SELECT count(*) FROM {table}"))
-                .await
-        }
-    };
-
-    // A registration.
     let start = register_start(&test, &anna).await.json();
+    let mut options = start["options"].clone();
+    options["authenticatorSelection"]["userVerification"] = json!("discouraged");
     let mut no_pin = SoftPasskey::new(false);
-    let credential = create(&mut no_pin, &without_verification(&start["options"], true));
+    let credential = create(&mut no_pin, &options);
     assert_eq!(flags(&credential) & 0x04, 0, "the user was not verified");
     let answer = register_finish(
         &test,
@@ -1661,60 +743,24 @@ async fn an_answer_without_user_verification_is_refused() {
     .await;
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.text());
     assert_eq!(answer.code(), "passkey_rejected");
-    assert_eq!(count("webauthn_credentials").await, 0);
-
-    // A passkey that verifies, used without verifying.
-    let mut key = authenticator();
-    let registered = register(&test, &anna, &mut key, "Handy").await;
-    let sessions = count("sessions").await;
-    let handle = handle_of(&test, "anna@example.org").await;
-    for email in [Some("anna@example.org"), None] {
-        let start = login_start(&test, email).await;
-        let allow = email.is_none().then(|| allow_entry(&registered));
-        let assertion = assert_with(
-            &mut key,
-            &without_verification(&start["options"], false),
-            allow.as_ref(),
-            email.is_none().then_some(handle.as_str()),
-        );
-        assert_eq!(flags(&assertion) & 0x04, 0, "{email:?}");
-        let answer = login_finish(&test, &start, assertion).await;
-        assert_eq!(
-            (answer.status, answer.code()),
-            (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-            "{email:?}"
-        );
-        assert!(answer.session_cookie().is_none(), "{email:?}");
-    }
-    assert_eq!(count("sessions").await, sessions);
-    // The same passkey with verification logs in.
-    let start = login_start(&test, Some("anna@example.org")).await;
-    let assertion = assert_with(&mut key, &start["options"], None, None);
-    assert_ne!(flags(&assertion) & 0x04, 0);
     assert_eq!(
-        login_finish(&test, &start, assertion).await.status,
-        StatusCode::OK
+        test.scalar::<i64>("SELECT count(*) FROM webauthn_credentials")
+            .await,
+        0
     );
     test.drop().await;
 }
 
 /// The client data names the page the answer was made on. Only the website's own origin
-/// counts: an answer made on a sibling host, on plain http of the website or on another
-/// site is refused, for a registration and for both kinds of login, though everything else of
-/// it (relying party, challenge, signature) is right.
+/// counts: a registration made on a sibling host, on plain http of the website or on another
+/// site is refused, though everything else of it (relying party, challenge, signature) is
+/// right.
 #[tokio::test]
-async fn an_answer_made_on_another_origin_is_refused() {
+async fn a_registration_made_on_another_origin_is_refused() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
     let anna = test.login_by_link("anna@example.org").await;
-    let mut key = authenticator();
-    let registered = register(&test, &anna, &mut key, "Handy").await;
-    let handle = handle_of(&test, "anna@example.org").await;
-    let credentials: i64 = test
-        .scalar("SELECT count(*) FROM webauthn_credentials")
-        .await;
-    let sessions: i64 = test.scalar("SELECT count(*) FROM sessions").await;
     for origin in [
         "https://mm.queer-augsburg.de",
         "http://queer-augsburg.de",
@@ -1735,45 +781,27 @@ async fn an_answer_made_on_another_origin_is_refused() {
             (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
             "registration on {origin}"
         );
-        for email in [Some("anna@example.org"), None] {
-            let start = login_start(&test, email).await;
-            let allow = email.is_none().then(|| allow_entry(&registered));
-            let assertion = assert_on(
-                &mut key,
-                &start["options"],
-                allow.as_ref(),
-                email.is_none().then_some(handle.as_str()),
-                origin,
-            );
-            let answer = login_finish(&test, &start, assertion).await;
-            assert_eq!(
-                (answer.status, answer.code()),
-                (StatusCode::UNAUTHORIZED, "passkey_rejected".to_string()),
-                "login {email:?} on {origin}"
-            );
-        }
     }
     assert_eq!(
         test.scalar::<i64>("SELECT count(*) FROM webauthn_credentials")
             .await,
-        credentials
-    );
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM sessions").await,
-        sessions
+        0
     );
     // On the website itself, the same way of answering works.
-    let start = login_start(&test, None).await;
-    let assertion = assert_on(
-        &mut key,
+    let start = register_start(&test, &anna).await.json();
+    let credential = create_on(
+        &mut authenticator(),
         &start["options"],
-        Some(&allow_entry(&registered)),
-        Some(&handle),
         auth_support::UI_ORIGIN,
     );
-    assert_eq!(
-        login_finish(&test, &start, assertion).await.status,
-        StatusCode::OK
-    );
+    let answer = register_finish(
+        &test,
+        &anna,
+        start["ceremony_id"].as_str().unwrap(),
+        credential,
+        "Eigen",
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
     test.drop().await;
 }

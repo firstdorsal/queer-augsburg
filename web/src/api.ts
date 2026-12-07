@@ -1,4 +1,4 @@
-import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/browser";
+import type { RegistrationResponseJSON } from "@simplewebauthn/browser";
 import type { AdminCreateMemberResponseBody } from "./apiTypes/AdminCreateMemberResponseBody";
 import type { AuthErrorBody } from "./apiTypes/AuthErrorBody";
 import type { AuthErrorCode } from "./apiTypes/AuthErrorCode";
@@ -31,9 +31,6 @@ import type { OrderDocumentGroupsRequestBody } from "./apiTypes/OrderDocumentGro
 import type { OrderGroupDocumentsRequestBody } from "./apiTypes/OrderGroupDocumentsRequestBody";
 import type { PasskeyDeleteRequestBody } from "./apiTypes/PasskeyDeleteRequestBody";
 import type { PasskeyInfo } from "./apiTypes/PasskeyInfo";
-import type { PasskeyLoginFinishRequestBody } from "./apiTypes/PasskeyLoginFinishRequestBody";
-import type { PasskeyLoginStartRequestBody } from "./apiTypes/PasskeyLoginStartRequestBody";
-import type { PasskeyLoginStartResponseBody } from "./apiTypes/PasskeyLoginStartResponseBody";
 import type { PasskeyRegisterFinishRequestBody } from "./apiTypes/PasskeyRegisterFinishRequestBody";
 import type { PasskeyRegisterStartResponseBody } from "./apiTypes/PasskeyRegisterStartResponseBody";
 import type { PasskeyRenameRequestBody } from "./apiTypes/PasskeyRenameRequestBody";
@@ -49,7 +46,7 @@ import { SubmittedMember } from "./apiTypes/SubmittedMember";
 import { User } from "./apiTypes/User";
 import type { WikiDocument } from "./apiTypes/WikiDocument";
 import { isAuthErrorCode, NETWORK_MESSAGE, OUTDATED_MESSAGE } from "./auth";
-import { isLoginStart, isRegisterStart } from "./passkeyOptions";
+import { isRegisterStart } from "./passkeyOptions";
 
 /** Whose meetings the cache holds: a user id, or "" for nobody logged in. */
 export const MEETINGS_CACHE_OWNER = "meetings_cache_owner";
@@ -1042,36 +1039,13 @@ export class QaClient {
         return result.ok ? { ok: true, ...result.body } : result;
     };
 
-    /**
-     * Without an email the browser offers every passkey of this site (discoverable). Options
-     * the browser API could not take are `unexpected`, before the browser sees them.
-     */
-    passkey_login_start = async (
-        email: string | null
-    ): Promise<AuthResult<PasskeyLoginStartResponseBody>> => {
-        const body: PasskeyLoginStartRequestBody = { email };
-        const result = await this.authRequest<unknown>("POST", "passkey_login_start", body);
-        if (!result.ok) return result;
-        if (!isLoginStart(result.body)) return malformedAnswer("passkey_login_start", result);
-        return { ok: true, ceremony_id: result.body.ceremony_id, options: result.body.options };
-    };
-
-    passkey_login_finish = async (
-        ceremony_id: string,
-        credential: AuthenticationResponseJSON
-    ): Promise<AuthResult<{}>> => {
-        const body: PasskeyLoginFinishRequestBody = { ceremony_id, credential };
-        const result = await this.authRequest<unknown>("POST", "passkey_login_finish", body);
-        return result.ok ? { ok: true } : result;
-    };
-
     /** The own passkeys, newest first. */
     passkeys = async (): Promise<AuthResult<{ passkeys: PasskeyInfo[] }>> => {
         const result = await this.authRequest<PasskeysResponseBody>("GET", "passkeys");
         return result.ok ? { ok: true, passkeys: result.body.passkeys } : result;
     };
 
-    /** Options the browser API could not take are `unexpected`, as for the login. */
+    /** Options the browser API could not take are `unexpected`, before the browser sees them. */
     passkey_register_start = async (): Promise<AuthResult<PasskeyRegisterStartResponseBody>> => {
         const result = await this.authRequest<unknown>("POST", "passkey_register_start", {});
         if (!result.ok) return result;

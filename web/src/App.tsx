@@ -192,7 +192,7 @@ export default class App extends Component<AppProps, AppState> {
                             onLoggedOut={this.loggedOut}
                             onAccountChanged={this.refreshAccount}
                         />
-                        <Login g={this.state.g} path="/login" onLogin={this.loadAccount} />
+                        <Login g={this.state.g} path="/login" />
                         <LoginVerify
                             g={this.state.g}
                             path="/login/verify"

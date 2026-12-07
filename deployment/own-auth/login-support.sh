@@ -15,8 +15,8 @@
 #         editor closes at the server's next permission check.
 #     bash deployment/own-auth/on-turing.sh login-support delete-passkey <user id> <passkey id>
 #         Deletes one passkey (a lost device) as the server does when the member deletes it:
-#         locks it first, so a login with it that is running now finishes before, then ends
-#         the sessions its logins made, and queues the "Passkey … entfernt" mail.
+#         locks it first, so a login that checks the passkey now finishes before, then ends
+#         the sessions that name it, and queues the "Passkey … entfernt" mail.
 #     bash deployment/own-auth/on-turing.sh login-support delete-account <user id>
 #         Deletes an account without a member record and capabilities, as the privacy notice
 #         promises on request: the users row with its sessions, passkeys, ceremonies and account
@@ -88,11 +88,11 @@ case "$COMMAND" in
         argument "$USER_ID" "delete-passkey <user id> <passkey id>"
         argument "$PASSKEY" "delete-passkey <user id> <passkey id>"
         # One transaction (psql runs a script of several statements from stdin in one only with
-        # BEGIN/COMMIT). The passkey is locked by a statement of its own: a login with it holds
-        # the row while it verifies, so the lock waits for that login's session, which the next
-        # statement, with a snapshot taken after the wait, then ends. The sessions go before the
-        # delete, which sets their credential_id to null: had the delete waited for the login
-        # instead, its session would stay live with nothing linking it to the passkey.
+        # BEGIN/COMMIT). The passkey is locked by a statement of its own: a login that checks the
+        # passkey holds the row while it verifies, so the lock waits for that login's session,
+        # which the next statement, with a snapshot taken after the wait, then ends. The sessions
+        # go before the delete, which sets their credential_id to null: had the delete waited for
+        # the login instead, its session would stay live with nothing linking it to the passkey.
         DELETED=$(owner_sql_vars "BEGIN; SELECT count(*) FROM (SELECT 1 FROM webauthn_credentials WHERE _id = :'passkey' AND user_id = :'user' FOR UPDATE) l; WITH r AS (UPDATE sessions SET revoked_at = $NOW_MS WHERE credential_id = :'passkey' AND user_id = :'user' AND revoked_at IS NULL RETURNING 1) SELECT count(*) FROM r; WITH d AS (DELETE FROM webauthn_credentials WHERE _id = :'passkey' AND user_id = :'user' RETURNING user_id, name), n AS (INSERT INTO account_notices (user_id, kind, detail, changed_at) SELECT user_id, 'PasskeyRemoved', name, $NOW_MS FROM d RETURNING detail) SELECT detail FROM n; COMMIT;" "user=$USER_ID" "passkey=$PASSKEY")
         mapfile -t RESULT <<<"$DELETED"
         [ "${RESULT[0]}" = 1 ] || stop "user $USER_ID has no passkey $PASSKEY; nothing was changed"
@@ -103,7 +103,7 @@ case "$COMMAND" in
         USER_ID=${2:-}
         argument "$USER_ID" "delete-account <user id>"
         # One transaction, its locks in the order the logins take them: the account's passkeys
-        # (a passkey login holds its passkey, then writes the users row), the links to its
+        # (a login that checks the passkey holds it, then writes the users row), the links to its
         # login email (a link login uses its link up, then takes the users row), and only then
         # the users row. A login that runs now finishes first and its session is counted; with
         # the users row locked first, such a login and this step would wait for each other, and

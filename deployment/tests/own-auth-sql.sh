@@ -235,9 +235,9 @@ grep -q "^STOP: unknown command 'frobnicate'" "$work/out" || fail "login-support
 if step login-support account; then fail "account without an address"; fi
 pass "login-support: delete-passkey (its sessions ended, the notice queued, another user's refused), revoke-sessions, refusals"
 
-# A passkey login that runs while delete-passkey runs: the login holds the passkey's row while it
-# verifies, then makes its session. That session must end with the passkey, not stay live with
-# its credential_id set to null by the delete.
+# A login that checks the passkey while delete-passkey runs: the login holds the passkey's row
+# while it verifies, then makes its session. That session must end with the passkey, not stay
+# live with its credential_id set to null by the delete.
 sql <<SQL
 INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES ('u-eva', '{}', 'eva@example.org', $NOW, $NOW);
 INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) VALUES
@@ -346,11 +346,11 @@ grep -qE "^STOP: user u-gus has a member record \(Pending\): $RUNNING" "$work/ou
 sql -c "DELETE FROM users WHERE _id = 'u-gus'"
 pass "login-support: delete-account removes the account with every row of it and the links to its login email; a member record of any status (named: running, ended, none; also one saved meanwhile), capabilities and unknown users are refused"
 
-# A login of the account that runs while delete-account runs: a passkey login holds its passkey
-# while it verifies, a link login its link, and each then writes the users row and makes its
-# session. delete-account must wait for the login (holding the users row first, the two would
-# wait for each other and Postgres would end one with "deadlock detected"), and the session goes
-# with the account.
+# A login of the account that runs while delete-account runs: a login that checks the passkey
+# holds it while it verifies, a link login its link, and each then writes the users row and
+# makes its session. delete-account must wait for the login (holding the users row first, the
+# two would wait for each other and Postgres would end one with "deadlock detected"), and the
+# session goes with the account.
 sql <<SQL
 INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES
     ('u-lea', '{}', 'lea@example.org', $NOW, $NOW), ('u-mo', '{}', 'mo@example.org', NULL, $NOW);

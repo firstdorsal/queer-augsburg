@@ -7,40 +7,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-/// What a keyed hash of the login is for. Each use hashes under its own purpose, so a value of
-/// one use is never a value of another, even under the same key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HmacPurpose {
-    /// `magic_link_tokens.requester`: who asked for a link.
-    Requester,
-    /// How many credential ids the decoy of an address has.
-    DecoyCount,
-    /// How long one of them is.
-    DecoyLength,
-    /// Their bytes.
-    DecoyId,
-    /// Whether one of them has the shape of a UUID.
-    DecoyShape,
-}
+/// The first field of what [`hmac256`] hashes. Its one use is
+/// `magic_link_tokens.requester`: who asked for a link.
+const REQUESTER_LABEL: &[u8] = b"qa-login requester";
 
-impl HmacPurpose {
-    fn label(self) -> &'static [u8] {
-        match self {
-            HmacPurpose::Requester => b"qa-login requester",
-            HmacPurpose::DecoyCount => b"qa-login decoy count",
-            HmacPurpose::DecoyLength => b"qa-login decoy length",
-            HmacPurpose::DecoyId => b"qa-login decoy id",
-            HmacPurpose::DecoyShape => b"qa-login decoy shape",
-        }
-    }
-}
-
-/// HMAC-SHA256 under `key` of `purpose` and `parts`. Every field goes in with its length
-/// before it, so no two different inputs hash the same message (`["ab", "c"]` and
+/// HMAC-SHA256 under `key` of [`REQUESTER_LABEL`] and `parts`. Every field goes in with its
+/// length before it, so no two different inputs hash the same message (`["ab", "c"]` and
 /// `["a", "bc"]` differ).
-pub fn hmac256(key: &[u8; 32], purpose: HmacPurpose, parts: &[&[u8]]) -> [u8; 32] {
+pub fn hmac256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
-    for field in std::iter::once(purpose.label()).chain(parts.iter().copied()) {
+    for field in std::iter::once(REQUESTER_LABEL).chain(parts.iter().copied()) {
         mac.update(&(field.len() as u64).to_be_bytes());
         mac.update(field);
     }
@@ -101,30 +77,14 @@ mod tests {
     }
 
     #[test]
-    fn keyed_hashes_are_separated_by_purpose_key_and_field_borders() {
+    fn keyed_hashes_are_separated_by_key_and_field_borders_and_start_with_the_label() {
         let key = [1u8; 32];
-        let a = hmac256(&key, HmacPurpose::Requester, &[b"ab", b"c"]);
-        assert_eq!(a, hmac256(&key, HmacPurpose::Requester, &[b"ab", b"c"]));
-        assert_ne!(a, hmac256(&key, HmacPurpose::Requester, &[b"a", b"bc"]));
-        assert_ne!(a, hmac256(&key, HmacPurpose::Requester, &[b"abc"]));
-        assert_ne!(a, hmac256(&key, HmacPurpose::DecoyId, &[b"ab", b"c"]));
-        assert_ne!(
-            a,
-            hmac256(&[2u8; 32], HmacPurpose::Requester, &[b"ab", b"c"])
-        );
-        let purposes = [
-            HmacPurpose::Requester,
-            HmacPurpose::DecoyCount,
-            HmacPurpose::DecoyLength,
-            HmacPurpose::DecoyId,
-            HmacPurpose::DecoyShape,
-        ];
-        let hashes: std::collections::HashSet<[u8; 32]> = purposes
-            .iter()
-            .map(|purpose| hmac256(&key, *purpose, &[b"x"]))
-            .collect();
-        assert_eq!(hashes.len(), purposes.len());
-        // The construction itself: length-prefixed fields, the purpose first.
+        let a = hmac256(&key, &[b"ab", b"c"]);
+        assert_eq!(a, hmac256(&key, &[b"ab", b"c"]));
+        assert_ne!(a, hmac256(&key, &[b"a", b"bc"]));
+        assert_ne!(a, hmac256(&key, &[b"abc"]));
+        assert_ne!(a, hmac256(&[2u8; 32], &[b"ab", b"c"]));
+        // The construction itself: length-prefixed fields, the label first.
         let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
         for field in [&b"qa-login requester"[..], b"ab", b"c"] {
             mac.update(&(field.len() as u64).to_be_bytes());

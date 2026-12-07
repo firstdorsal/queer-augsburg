@@ -115,12 +115,11 @@ bson = { version = "3.1.0", optional = true, features = [
 
 # The own login's passkeys. The ceremony state is kept in Postgres between the two requests
 # of a ceremony, hence `danger-allow-state-serialisation`; it never leaves the server.
-# `danger-credential-internals` reads a stored passkey's signature counter, which an
-# email-first login checks against the row locked at its end, not against the copy in the
-# ceremony state: a cloned authenticator must not log in with a counter another login moved
+# `danger-credential-internals` reads a stored passkey's signature counter, which an answer
+# is checked against in the row locked at the ceremony's end, not in the copy in the
+# ceremony state: a cloned authenticator must not pass with a counter another answer moved
 # on meanwhile.
 webauthn-rs = { version = "0.6.2", features = [
-    "conditional-ui",
     "danger-allow-state-serialisation",
     "danger-credential-internals",
 ] }
@@ -129,7 +128,7 @@ uuid = { version = "1.29.2", features = ["v4"] }
 webauthn-rs-proto = "0.6.2"
 # `auth.trustedProxies`.
 ipnet = { version = "2.12.2", features = ["serde"] }
-# Token digests, the decoy credential ids, and the digests of the migration report.
+# Token digests, the requester of a mailed link, and the digests of the migration report.
 sha2 = "0.11.1"
 hmac = "0.13.0"
 # The mail templates of the login (`auth/mail/`), checked at compile time, HTML escaped.

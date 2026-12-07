@@ -1,5 +1,5 @@
 //! The browser's part of a passkey ceremony, with a software authenticator
-//! (`webauthn-authenticator-rs` `SoftPasskey`), for `auth_passkeys.rs` and `auth_ws.rs`.
+//! (`webauthn-authenticator-rs` `SoftPasskey`), for the tests of the routes.
 
 use super::{Answer, AuthTest, Call, UI_ORIGIN};
 use axum::http::StatusCode;
@@ -10,10 +10,10 @@ use url::Url;
 use webauthn_authenticator_rs::{
     softpasskey::SoftPasskey, AuthenticatorBackend, WebauthnAuthenticator,
 };
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use webauthn_rs::prelude::CreationChallengeResponse;
 
 /// A client of its own for every step of the helpers below, so a test's many ceremonies stay
-/// below the per-client limit (which `passkey_steps_are_rate_limited` checks).
+/// below the per-client limit (which `the_passkey_steps_of_a_session_are_rate_limited` checks).
 pub fn next_peer() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     format!("[2001:db8:{:x}::1]:1", NEXT.fetch_add(1, Ordering::Relaxed))
@@ -36,32 +36,6 @@ pub fn create(authenticator: &mut SoftPasskey, options: &Value) -> Value {
     serde_json::to_value(response).unwrap()
 }
 
-/// What `startAuthentication` does with `options`. `allow` replaces `allowCredentials` (the
-/// software authenticator finds its key only by that list, a phone finds it by itself), and
-/// `user_handle` is what a discoverable credential returns (the software authenticator returns
-/// none; the field is not signed).
-pub fn assert_with(
-    authenticator: &mut SoftPasskey,
-    options: &Value,
-    allow: Option<&Value>,
-    user_handle: Option<&str>,
-) -> Value {
-    let mut options = options.clone();
-    if let Some(allow) = allow {
-        options["allowCredentials"] = allow.clone();
-    }
-    let challenge: RequestChallengeResponse =
-        serde_json::from_value(json!({"publicKey": options, "mediation": null})).unwrap();
-    let response = authenticator
-        .do_authentication(origin(), challenge)
-        .unwrap();
-    let mut response = serde_json::to_value(response).unwrap();
-    if let Some(handle) = user_handle {
-        response["response"]["userHandle"] = json!(handle);
-    }
-    response
-}
-
 /// [`create`] as a page of `origin` would get it: the authenticator signs `origin` into the
 /// client data. A browser does not let a page of another site ask for this relying party,
 /// so the browser's checks are left out here; the server must refuse it all the same.
@@ -74,55 +48,20 @@ pub fn create_on(authenticator: &mut SoftPasskey, options: &Value, origin: &str)
     serde_json::to_value(response).unwrap()
 }
 
-/// [`assert_with`] as a page of `origin` would get it ([`create_on`]).
-pub fn assert_on(
-    authenticator: &mut SoftPasskey,
-    options: &Value,
-    allow: Option<&Value>,
-    user_handle: Option<&str>,
-    origin: &str,
-) -> Value {
-    let mut options = options.clone();
-    if let Some(allow) = allow {
-        options["allowCredentials"] = allow.clone();
-    }
-    let challenge: RequestChallengeResponse =
-        serde_json::from_value(json!({"publicKey": options, "mediation": null})).unwrap();
-    let response = authenticator
-        .perform_auth(Url::parse(origin).unwrap(), challenge.public_key, 60_000)
-        .unwrap();
-    let mut response = serde_json::to_value(response).unwrap();
-    if let Some(handle) = user_handle {
-        response["response"]["userHandle"] = json!(handle);
-    }
-    response
-}
-
-/// The flags byte of an answer's authenticator data: user present 0x01, user verified 0x04.
+/// The flags byte of the authenticator data of a registration's answer: user present 0x01,
+/// user verified 0x04.
 pub fn flags(answer: &Value) -> u8 {
-    let response = &answer["response"];
-    let data = match response["authenticatorData"].as_str() {
-        Some(data) => URL_SAFE_NO_PAD.decode(data).unwrap(),
-        None => {
-            use serde_cbor_2::Value as Cbor;
-            let object = URL_SAFE_NO_PAD
-                .decode(response["attestationObject"].as_str().unwrap())
-                .unwrap();
-            let Cbor::Map(object) = serde_cbor_2::from_slice::<Cbor>(&object).unwrap() else {
-                panic!("the attestation object is a map");
-            };
-            let Some(Cbor::Bytes(data)) = object.get(&Cbor::Text("authData".to_string())) else {
-                panic!("the attestation object has authData");
-            };
-            data.clone()
-        }
+    use serde_cbor_2::Value as Cbor;
+    let object = URL_SAFE_NO_PAD
+        .decode(answer["response"]["attestationObject"].as_str().unwrap())
+        .unwrap();
+    let Cbor::Map(object) = serde_cbor_2::from_slice::<Cbor>(&object).unwrap() else {
+        panic!("the attestation object is a map");
+    };
+    let Some(Cbor::Bytes(data)) = object.get(&Cbor::Text("authData".to_string())) else {
+        panic!("the attestation object has authData");
     };
     data[32]
-}
-
-/// The `allowCredentials` entry of a credential.
-pub fn allow_entry(credential: &Value) -> Value {
-    json!([{"type": "public-key", "id": credential["rawId"]}])
 }
 
 pub async fn register_start(test: &AuthTest, cookie: &str) -> Answer {
@@ -175,41 +114,33 @@ pub async fn register(
     credential
 }
 
-pub async fn login_start(test: &AuthTest, email: Option<&str>) -> Value {
-    let answer = test
-        .call(
-            Call::post("/api/auth/passkey_login_start/", json!({"email": email}))
-                .peer(&next_peer()),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    answer.json()
-}
-
-pub async fn login_finish(test: &AuthTest, ceremony: &Value, credential: Value) -> Answer {
-    test.call(
-        Call::post(
-            "/api/auth/passkey_login_finish/",
-            json!({"ceremony_id": ceremony["ceremony_id"], "credential": credential}),
-        )
-        .peer(&next_peer()),
+/// Stands in for a login that checks a passkey, which no route performs in this commit: the
+/// commit of the verify flow replaces it with the real path. What it makes in that login's
+/// place: a session of `email` by a mailed link, whose row is then written as a login that
+/// proved the account's passkey `name` as its second factor writes it. Returns the cookie's
+/// value.
+pub async fn session_with_passkey(test: &AuthTest, email: &str, name: &str) -> String {
+    let cookie = test.login_by_link(email).await;
+    let hash = backend::auth::tokens::parse_token(&cookie).unwrap();
+    let marked = sqlx::query(
+        "UPDATE sessions s SET second_factor = 'Passkey', second_factor_at = s.created_at, \
+         credential_id = c._id FROM webauthn_credentials c \
+         WHERE s.token_hash = $1 AND c.user_id = s.user_id AND c.name = $2",
     )
+    .bind(&hash[..])
+    .bind(name)
+    .execute(&test.db.pool)
     .await
-}
-
-pub async fn handle_of(test: &AuthTest, email: &str) -> String {
-    let handle: uuid::Uuid = test
-        .scalar(&format!(
-            "SELECT webauthn_user_id FROM users WHERE email = '{email}'"
-        ))
-        .await;
-    URL_SAFE_NO_PAD.encode(handle.as_bytes())
+    .unwrap()
+    .rows_affected();
+    assert_eq!(marked, 1, "the account has one passkey {name}");
+    cookie
 }
 
 /// A registration answer rewritten as a client of its own can send it: attestation "none" (no
 /// statement, nothing signed over the credential) and `claimed_id` as the credential id, in
 /// the authenticator data and in `id`/`rawId`. The public key stays the authenticator's, so it
-/// can sign logins for the claimed id (see [`claiming`]).
+/// is the key of the passkey stored under the claimed id (see [`claiming`]).
 pub fn with_claimed_id(response: &Value, claimed_id: &[u8]) -> Value {
     use serde_cbor_2::Value as Cbor;
     let text = |s: &str| Cbor::Text(s.to_string());
@@ -246,7 +177,7 @@ pub fn with_claimed_id(response: &Value, claimed_id: &[u8]) -> Value {
 
 /// A browser answer naming `claimed_id` as its credential: the id is not signed, so any client
 /// can send any id with its own signature.
-pub fn claiming(mut answer: Value, claimed_id: &[u8]) -> Value {
+fn claiming(mut answer: Value, claimed_id: &[u8]) -> Value {
     let id = URL_SAFE_NO_PAD.encode(claimed_id);
     answer["id"] = json!(id);
     answer["rawId"] = json!(id);

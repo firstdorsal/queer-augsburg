@@ -74,10 +74,6 @@ export const dropFocus = (): void => {
     expect(document.activeElement).toBe(document.body);
 };
 
-/** The texts of the live regions (`role="status"`) inside `root`. */
-export const statusTexts = (root: HTMLElement): (string | null)[] =>
-    [...root.querySelectorAll('[role="status"]')].map((element) => element.textContent);
-
 /** A `G` as App builds it: no config, nobody known yet, plus `overrides`. */
 export const testG = (overrides: Partial<G> = {}): G => ({
     uiConfig: null,

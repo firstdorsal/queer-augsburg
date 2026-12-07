@@ -15,7 +15,7 @@ use std::process::Command;
 mod auth_support;
 mod db_support;
 mod drop_guard;
-use auth_support::passkeys::{assert_with, authenticator, login_finish, login_start, register};
+use auth_support::passkeys::{authenticator, register, session_with_passkey};
 use auth_support::store::until_lock_waits;
 use auth_support::{AuthTest, Call};
 
@@ -381,7 +381,7 @@ async fn a_change_to_the_same_or_a_taken_address_or_of_nobody_changes_nothing() 
     test.drop().await;
 }
 
-/// On request the passkeys go, and with them the sessions their logins made; or every session
+/// On request the passkeys go, and with them the sessions that name them; or every session
 /// ends. The removed passkeys are told to the new address, the change to the old one: two
 /// mails from one minute's housekeeping.
 #[tokio::test]
@@ -391,20 +391,11 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
     };
     let by_link = test.login_by_link("alt@example.org").await;
     let user = user_of(&test, "alt@example.org").await;
-    let mut phone = authenticator();
-    register(&test, &by_link, &mut phone, "Handy").await;
-    let start = login_start(&test, Some("alt@example.org")).await;
-    let answer = login_finish(
-        &test,
-        &start,
-        assert_with(&mut phone, &start["options"], None, None),
-    )
-    .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    let by_passkey = answer.session_cookie().unwrap();
-    // The registration's own notice went out (the link mail and it), and is marked mailed
-    // an interval ago, so the next notice to the login email is due at once.
-    test.mails(2);
+    register(&test, &by_link, &mut authenticator(), "Handy").await;
+    let by_passkey = session_with_passkey(&test, "alt@example.org", "Handy").await;
+    // The registration's own notice went out (the two link mails and it), and is marked
+    // mailed an interval ago, so the next notice to the login email is due at once.
+    test.mails(3);
     test.notice_sends_ended().await;
     assert_eq!(
         test.scalar::<i64>("SELECT count(*) FROM account_notices WHERE mailed_at IS NULL")

@@ -1,12 +1,12 @@
 // The start answers of the passkey ceremonies, checked before they reach the browser's
-// WebAuthn API (through @simplewebauthn/browser): the generated types say what the server
-// sends, these checks that the answer is that.
+// WebAuthn API (through @simplewebauthn/browser): these checks say that an answer is what the
+// browser can take. The generated types describe the options of both ceremonies and the start
+// answer of a registration; the start answer of an assertion has no generated type.
 import type { PasskeyAlgorithm } from "./apiTypes/PasskeyAlgorithm";
 import type { PasskeyAttestation } from "./apiTypes/PasskeyAttestation";
 import type { PasskeyCreationOptions } from "./apiTypes/PasskeyCreationOptions";
 import type { PasskeyCredentialProtection } from "./apiTypes/PasskeyCredentialProtection";
 import type { PasskeyDescriptor } from "./apiTypes/PasskeyDescriptor";
-import type { PasskeyLoginStartResponseBody } from "./apiTypes/PasskeyLoginStartResponseBody";
 import type { PasskeyRegisterStartResponseBody } from "./apiTypes/PasskeyRegisterStartResponseBody";
 import type { PasskeyRequestOptions } from "./apiTypes/PasskeyRequestOptions";
 import type { PasskeyResidentKey } from "./apiTypes/PasskeyResidentKey";
@@ -108,8 +108,18 @@ export const isCreationOptions = (value: unknown): value is PasskeyCreationOptio
 
 const isCeremonyId = (value: unknown): value is string => isString(value) && value !== "";
 
-export const isLoginStart = (body: unknown): body is PasskeyLoginStartResponseBody =>
-    isObject(body) && isCeremonyId(body.ceremony_id) && isRequestOptions(body.options);
+/**
+ * The start of an assertion: the ceremony to finish, and the options the browser gets, which
+ * name at least one passkey (a request that names none would let the browser offer every
+ * passkey of the site). The second step of the login calls it.
+ */
+export const isAssertionStart = (
+    body: unknown
+): body is { ceremony_id: string; options: PasskeyRequestOptions } =>
+    isObject(body) &&
+    isCeremonyId(body.ceremony_id) &&
+    isRequestOptions(body.options) &&
+    body.options.allowCredentials.length > 0;
 
 export const isRegisterStart = (body: unknown): body is PasskeyRegisterStartResponseBody =>
     isObject(body) && isCeremonyId(body.ceremony_id) && isCreationOptions(body.options);

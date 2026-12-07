@@ -158,15 +158,11 @@ export const wantsNewPasskey = (search: string): boolean =>
 /**
  * The server accepted the login, but the account does not load: `loggedOut` means the browser
  * did not keep the session cookie (cookies blocked), `unreachable` that the server did not
- * answer the next request. A mailed link is used up by then, so a new one is needed.
+ * answer the next request. The mailed link is used up by then, so a new one is needed.
  */
-export const loginNotLoadedMessage = (
-    state: "loggedOut" | "unreachable",
-    viaLink: boolean
-): string =>
+export const loginNotLoadedMessage = (state: "loggedOut" | "unreachable"): string =>
     state === "loggedOut"
-        ? "Die Anmeldung war erfolgreich, aber dein Browser hat sie nicht gespeichert. Erlaube Cookies für diese Website und " +
-          (viaLink ? "fordere einen neuen Link an." : "versuche es noch einmal.")
+        ? "Die Anmeldung war erfolgreich, aber dein Browser hat sie nicht gespeichert. Erlaube Cookies für diese Website und fordere einen neuen Link an."
         : "Die Anmeldung war erfolgreich, aber dein Konto konnte gerade nicht geladen werden. Bitte versuche es gleich noch einmal.";
 
 /**
@@ -220,7 +216,7 @@ export const formatDay = (ms: number): string =>
 
 /**
  * Whether the page runs as an app added to an iOS home screen. Such an app has its own cookie
- * jar, and a mailed link opens in Safari, so the app itself can only log in with a passkey.
+ * jar, and a mailed link opens in Safari, so the app itself cannot log in.
  */
 export const isIosHomeScreenApp = (
     browserNavigator: Navigator & { standalone?: boolean } = navigator

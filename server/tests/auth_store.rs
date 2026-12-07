@@ -4,26 +4,26 @@
 
 #![forbid(unsafe_code)]
 
-use backend::auth::store::{CeremonyKind, EditorSession, LinkProblem, PasskeyOwner, StoredPasskey};
+use backend::auth::store::{CeremonyKind, EditorSession, LinkProblem};
 use backend::auth::tokens::new_token;
 use backend::auth::{
-    CEREMONY_LIFETIME_MS, DECOY_KEY_NAME, ENDED_SESSION_RETENTION_MS, MAGIC_LINK_LIFETIME_MS,
-    SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
+    CEREMONY_LIFETIME_MS, ENDED_SESSION_RETENTION_MS, MAGIC_LINK_LIFETIME_MS, SESSION_ABSOLUTE_MS,
+    SESSION_IDLE_MS,
 };
 use backend::db::DB;
 use backend::types::SessionMethod;
 use sqlx::Connection;
 use std::sync::Arc;
-use std::time::Instant;
 
 mod auth_support;
 mod db_support;
 mod drop_guard;
 use auth_support::store::{
-    all_at_once, ceremony_left, expired_ceremony, link, notices_of, passkey_id, session_of,
-    software_passkey, until_lock_waits, warmed, AT_ONCE, CLIENT_A, CLIENT_B, MINUTE, T0,
+    all_at_once, ceremony_left, expired_ceremony, link, notices_of, older_login_ceremony,
+    passkey_id, session_of, software_passkey, until_lock_waits, warmed, AT_ONCE, CLIENT_A,
+    CLIENT_B, MINUTE, T0,
 };
-use auth_support::{eventually, AuthTest, DEADLINE, PASSKEY_ADDED};
+use auth_support::{eventually, AuthTest, PASSKEY_ADDED};
 use db_support::submitted_member;
 
 fn hash_of(cookie: &str) -> [u8; 32] {
@@ -127,24 +127,22 @@ async fn of_parallel_takes_of_a_ceremony_exactly_one_gets_it() {
     };
     let db = Arc::new(schema.migrated(PARALLEL as u32).await);
     warm(&db).await;
+    let (session, user, _) = session_of(&db, "p@example.org", T0).await;
     for round in 0..20 {
         let id = db
-            .store_ceremony(
-                CeremonyKind::DiscoverableAuthentication,
-                None,
-                None,
-                &serde_json::json!({"round": round}),
-                T0,
-            )
+            .store_registration_ceremony(&user, session, &serde_json::json!({"round": round}), T0)
             .await
             .unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(PARALLEL));
         let takes: Vec<_> = (0..PARALLEL)
             .map(|_| {
                 let (db, barrier, id) = (db.clone(), barrier.clone(), id.clone());
+                let user = user.clone();
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    db.take_ceremony(&id, None, T0 + 1).await.unwrap()
+                    db.take_registration_ceremony(&id, &user, session, T0 + 1)
+                        .await
+                        .unwrap()
                 })
             })
             .collect();
@@ -779,372 +777,81 @@ async fn an_editor_session_check_sees_expiry_revocation_and_the_capability() {
     test.drop().await;
 }
 
+/// A registration's ceremony is taken once, by the session and the account that started it,
+/// and not after its expiry. A login ceremony of an older release, which has no session, is
+/// nobody's registration: it is left in place.
 #[tokio::test]
-async fn a_ceremony_is_taken_once_by_its_own_kind_of_caller_and_not_after_expiry() {
+async fn a_registration_ceremony_is_taken_once_by_its_own_session_and_not_after_expiry() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
     let db = &test.db;
     let (session, user, _) = session_of(db, "c@example.org", T0).await;
-    let (other_session, _, _) = session_of(db, "d@example.org", T0).await;
+    let (other_session, other_user, _) = session_of(db, "d@example.org", T0).await;
     let state = serde_json::json!({"x": 1});
-    let login = db
-        .store_ceremony(
-            CeremonyKind::DiscoverableAuthentication,
-            None,
-            None,
-            &state,
-            T0,
-        )
-        .await
-        .unwrap();
-    assert_eq!(login.as_str().len(), 32);
-    // A registration take does not take a login ceremony.
+    let login = older_login_ceremony(db, T0).await;
+    let login_id = backend::auth::ids::CeremonyId::parse(&login).unwrap();
     assert!(db
-        .take_ceremony(&login, Some(session), T0)
+        .take_registration_ceremony(&login_id, &user, session, T0 + 1)
         .await
         .unwrap()
         .is_none());
-    let taken = db
-        .take_ceremony(&login, None, T0 + 1)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(taken.kind, CeremonyKind::DiscoverableAuthentication);
-    assert_eq!(taken.state, state);
-    assert!(db
-        .take_ceremony(&login, None, T0 + 1)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(ceremony_left(db, &login).await);
 
     let registration = db
-        .store_ceremony(
-            CeremonyKind::Registration,
-            Some(&user),
-            Some(session),
-            &state,
-            T0,
-        )
+        .store_registration_ceremony(&user, session, &state, T0)
         .await
         .unwrap();
+    assert_eq!(registration.as_str().len(), 32);
+    // Another session's take leaves it for its own.
     assert!(db
-        .take_ceremony(&registration, None, T0)
+        .take_registration_ceremony(&registration, &other_user, other_session, T0)
         .await
         .unwrap()
         .is_none());
-    assert!(db
-        .take_ceremony(&registration, Some(other_session), T0)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(ceremony_left(db, registration.as_str()).await);
     let taken = db
-        .take_ceremony(&registration, Some(session), T0)
+        .take_registration_ceremony(&registration, &user, session, T0)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(taken.kind, CeremonyKind::Registration);
     assert_eq!(taken.user_id.as_deref(), Some(user.as_str()));
+    assert_eq!(taken.state, state);
+    assert!(db
+        .take_registration_ceremony(&registration, &user, session, T0)
+        .await
+        .unwrap()
+        .is_none());
+    // Taken by its session for another account: refused, and gone all the same.
+    let registration = db
+        .store_registration_ceremony(&user, session, &state, T0)
+        .await
+        .unwrap();
+    assert!(db
+        .take_registration_ceremony(&registration, &other_user, session, T0)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!ceremony_left(db, registration.as_str()).await);
 
     let expiring = db
-        .store_ceremony(CeremonyKind::Authentication, Some(&user), None, &state, T0)
+        .store_registration_ceremony(&user, session, &state, T0)
         .await
         .unwrap();
     let end = T0 + CEREMONY_LIFETIME_MS;
     assert!(db
-        .take_ceremony(&expiring, None, end)
+        .take_registration_ceremony(&expiring, &user, session, end)
         .await
         .unwrap()
         .is_none());
     assert!(db
-        .take_ceremony(&expiring, None, end - 1)
+        .take_registration_ceremony(&expiring, &user, session, end - 1)
         .await
         .unwrap()
         .is_some());
     // What no ceremony id can be never reaches the store (a U+0000 would fail the query).
     assert!(backend::auth::ids::CeremonyId::parse("with\0nul").is_none());
-    test.drop().await;
-}
-
-fn counter_of(passkey: &webauthn_rs::prelude::Passkey) -> u64 {
-    serde_json::to_value(passkey).unwrap()["cred"]["counter"]
-        .as_u64()
-        .unwrap()
-}
-
-/// The login reads the stored passkey under a row lock: a login that waits behind another
-/// sees the counter the other one wrote, never the one from before.
-#[tokio::test]
-async fn a_passkey_login_reads_the_credential_under_its_row_lock() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let db = test.db.clone();
-    let (_, user, _) = session_of(&db, "p@example.org", T0).await;
-    let passkey = software_passkey();
-    db.register_passkey(&user, &passkey, "Handy", T0)
-        .await
-        .unwrap()
-        .unwrap();
-    let credential_id = passkey.cred_id().clone();
-
-    let mut holder = test.schema.connection().await;
-    let mut tx = holder.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM webauthn_credentials FOR UPDATE")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let login = {
-        let db = db.clone();
-        let credential_id = credential_id.clone();
-        let user = user.clone();
-        tokio::spawn(async move {
-            let mut seen = None;
-            let session = db
-                .login_with_passkey(
-                    PasskeyOwner::User(&user),
-                    &credential_id,
-                    None,
-                    T0 + 1,
-                    |stored: StoredPasskey| {
-                        seen = Some(counter_of(&stored.passkey));
-                        Some(stored.passkey)
-                    },
-                )
-                .await
-                .unwrap();
-            (seen, session)
-        })
-    };
-    // The login waits for the lock.
-    let started = Instant::now();
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 \
-             AND wait_event_type = 'Lock'",
-        )
-        .bind(&test.schema.name)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        if waiting == 1 {
-            break;
-        }
-        assert!(started.elapsed() < DEADLINE, "the login never waited");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    sqlx::query(
-        "UPDATE webauthn_credentials SET passkey = jsonb_set(passkey, '{cred,counter}', '41')",
-    )
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    holder.close().await.unwrap();
-    let (seen, session) = login.await.unwrap();
-    assert_eq!(seen, Some(41));
-    assert!(session.is_some());
-    let last_used: Option<i64> = test
-        .scalar("SELECT last_used_at FROM webauthn_credentials")
-        .await;
-    assert_eq!(last_used, Some(T0 + 1));
-    // The session of the login records its passkey.
-    let passkey_id: String = test.scalar("SELECT _id FROM webauthn_credentials").await;
-    let recorded: Option<String> = test
-        .scalar("SELECT credential_id FROM sessions WHERE method = 'Passkey'")
-        .await;
-    assert_eq!(recorded, Some(passkey_id));
-    // Refused by `verify`: nothing written, no session.
-    let refused = db
-        .login_with_passkey(
-            PasskeyOwner::User(&user),
-            &credential_id,
-            None,
-            T0 + 2,
-            |_| None,
-        )
-        .await
-        .unwrap();
-    assert!(refused.is_none());
-    assert_eq!(test.scalar::<i64>("SELECT count(*) FROM sessions").await, 2);
-    let unknown = db
-        .login_with_passkey(PasskeyOwner::User(&user), &[9, 9, 9], None, T0 + 2, |_| {
-            panic!("not called")
-        })
-        .await
-        .unwrap();
-    assert!(unknown.is_none());
-    // A credential id is found only under its owner: by the account, or by its user handle.
-    let handle = uuid::Uuid::new_v4();
-    test.execute(&format!(
-        "UPDATE users SET webauthn_user_id = '{handle}' WHERE _id = '{user}'"
-    ))
-    .await;
-    let (_, other, _) = session_of(&db, "q@example.org", T0).await;
-    for owner in [
-        PasskeyOwner::User(&other),
-        PasskeyOwner::Handle(uuid::Uuid::new_v4()),
-        PasskeyOwner::Nobody,
-    ] {
-        let found = db
-            .login_with_passkey(owner, &credential_id, None, T0 + 2, |_| {
-                panic!("{owner:?} found another user's passkey")
-            })
-            .await
-            .unwrap();
-        assert!(found.is_none());
-    }
-    let mut called = false;
-    db.login_with_passkey(
-        PasskeyOwner::Handle(handle),
-        &credential_id,
-        None,
-        T0 + 2,
-        |stored| {
-            called = stored.user_id == user;
-            None
-        },
-    )
-    .await
-    .unwrap();
-    assert!(called, "the owner's handle finds it");
-    test.drop().await;
-}
-
-/// A passkey login of `user` that holds the credential's row lock inside `verify` until the
-/// returned sender sends, once the returned receiver said it is there; its session.
-fn login_held_in_verify(
-    db: &Arc<DB>,
-    user: &str,
-    credential_id: &[u8],
-    now: i64,
-) -> (
-    std::sync::mpsc::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::task::JoinHandle<backend::auth::store::NewSession>,
-) {
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let (entered, in_verify) = tokio::sync::oneshot::channel();
-    let db = db.clone();
-    let user = user.to_string();
-    let credential_id = credential_id.to_vec();
-    let login = tokio::spawn(async move {
-        db.login_with_passkey(
-            PasskeyOwner::User(&user),
-            &credential_id,
-            None,
-            now,
-            move |stored: StoredPasskey| {
-                entered.send(()).unwrap();
-                // Blocks this worker thread; the test runs on several.
-                released.recv().unwrap();
-                Some(stored.passkey)
-            },
-        )
-        .await
-        .unwrap()
-        .expect("the login succeeds")
-    });
-    (release, in_verify, login)
-}
-
-/// A passkey deleted while a login with it verifies: the delete waits for the login, and the
-/// session the login made then ends with the passkey and is named among the revoked ones (so
-/// open editors of it are closed). It never stays live without its passkey.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_login_racing_a_passkey_delete_loses_its_session_with_the_passkey() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let db = test.db.clone();
-    let (_, user, _) = session_of(&db, "p@example.org", T0).await;
-    let passkey = software_passkey();
-    let info = db
-        .register_passkey(&user, &passkey, "Handy", T0)
-        .await
-        .unwrap()
-        .unwrap();
-    let id = backend::auth::ids::PasskeyId::parse(&info.id).unwrap();
-
-    let (release, in_verify, login) = login_held_in_verify(&db, &user, passkey.cred_id(), T0 + 1);
-    in_verify.await.unwrap();
-    let delete = {
-        let db = db.clone();
-        let user = user.clone();
-        tokio::spawn(async move { db.delete_passkey(&user, &id, T0 + 2).await.unwrap() })
-    };
-    until_lock_waits(&test, 1, "the delete").await;
-    release.send(()).unwrap();
-    let session = login.await.unwrap().session;
-    let deleted = delete.await.unwrap().expect("the passkey was there");
-    assert_eq!(deleted.revoked_sessions, [session.id]);
-    let (revoked_at, credential_id): (Option<i64>, Option<String>) =
-        sqlx::query_as("SELECT revoked_at, credential_id FROM sessions WHERE id = $1")
-            .bind(session.id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!((revoked_at, credential_id), (Some(T0 + 2), None));
-    test.drop().await;
-}
-
-/// The owner removes an account's passkeys (`change-login-email --remove-passkeys`) while a
-/// login with one of them verifies: both lock the passkey before the account, so the change
-/// waits for the login instead of deadlocking with it, and the login's session ends with the
-/// passkeys.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removing_the_passkeys_waits_for_a_login_with_one_of_them() {
-    use backend::auth::store::{LoginEmailChange, LoginEmailChanged};
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let db = test.db.clone();
-    let (_, user, _) = session_of(&db, "p@example.org", T0).await;
-    let passkey = software_passkey();
-    db.register_passkey(&user, &passkey, "Handy", T0)
-        .await
-        .unwrap()
-        .unwrap();
-
-    let (release, in_verify, login) = login_held_in_verify(&db, &user, passkey.cred_id(), T0 + 1);
-    in_verify.await.unwrap();
-    let change = {
-        let db = db.clone();
-        let user = user.clone();
-        tokio::spawn(async move {
-            db.change_login_email(
-                &user,
-                "neu@example.org",
-                LoginEmailChange {
-                    revoke_sessions: false,
-                    remove_passkeys: true,
-                },
-                T0 + 2,
-            )
-            .await
-        })
-    };
-    until_lock_waits(&test, 1, "the change").await;
-    release.send(()).unwrap();
-    let session = login.await.unwrap().session;
-    let changed = change.await.unwrap().expect("no deadlock");
-    assert!(
-        matches!(
-            changed,
-            LoginEmailChanged::Changed {
-                sessions_revoked: 1,
-                passkeys_removed: 1,
-                ..
-            }
-        ),
-        "{changed:?}"
-    );
-    let revoked_at: Option<i64> =
-        sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
-            .bind(session.id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(revoked_at, Some(T0 + 2));
     test.drop().await;
 }
 
@@ -1206,15 +913,7 @@ async fn the_purge_removes_exactly_what_has_ended_long_enough() {
         .unwrap();
     }
     for expires in [now - 1, now, now + 1] {
-        db.store_ceremony(
-            CeremonyKind::DiscoverableAuthentication,
-            None,
-            None,
-            &serde_json::json!({}),
-            expires - CEREMONY_LIFETIME_MS,
-        )
-        .await
-        .unwrap();
+        older_login_ceremony(db, expires - CEREMONY_LIFETIME_MS).await;
     }
     let purged = db.purge_auth(now).await.unwrap();
     let removed_sessions = cases.iter().filter(|c| c.3).count() as u64;
@@ -1230,10 +929,8 @@ async fn the_purge_removes_exactly_what_has_ended_long_enough() {
     test.drop().await;
 }
 
-/// An email-first start for an account with 20 passkeys stores ~3.8 kB of ceremony, and the
-/// server allows 3000 starts a minute: removed once an hour, ~66 minutes of them (~0.75 GB)
-/// would pile up. The housekeeping removes them every minute, so the table holds their
-/// lifetime of six minutes and at most one more.
+/// The housekeeping removes expired ceremonies every minute, not once an hour, so the table
+/// holds those of their lifetime of six minutes and at most one more.
 #[tokio::test]
 async fn expired_ceremonies_are_gone_within_a_minute() {
     use backend::auth::housekeeping::{every_minute, MinuteWork};
@@ -1249,17 +946,7 @@ async fn expired_ceremonies_are_gone_within_a_minute() {
     let now = T0;
     let mut ids = Vec::new();
     for minutes_ago in [8, 7, 6, 5] {
-        ids.push(
-            db.store_ceremony(
-                CeremonyKind::DiscoverableAuthentication,
-                None,
-                None,
-                &serde_json::json!({}),
-                now - minutes_ago * MINUTE,
-            )
-            .await
-            .unwrap(),
-        );
+        ids.push(older_login_ceremony(db, now - minutes_ago * MINUTE).await);
     }
     assert_eq!(
         every_minute(db, auth, now).await.unwrap().finished().await,
@@ -1272,7 +959,7 @@ async fn expired_ceremonies_are_gone_within_a_minute() {
         .fetch_all(&db.pool)
         .await
         .unwrap();
-    assert_eq!(left, [ids[3].to_string()]);
+    assert_eq!(left, [ids[3].clone()]);
     // A minute later the last one is gone too.
     let next = now + HOUSEKEEPING_INTERVAL.as_millis() as i64;
     assert_eq!(every_minute(db, auth, next).await.unwrap().ceremonies, 1);
@@ -1441,15 +1128,7 @@ async fn going_back_deletes_what_only_the_new_server_would_purge() {
     let (_, user, _) = session_of(db, "m@example.org", now).await;
     session_of(db, "n@example.org", now).await;
     link(db, "new@example.org", now).await;
-    db.store_ceremony(
-        CeremonyKind::DiscoverableAuthentication,
-        None,
-        None,
-        &serde_json::json!({}),
-        now,
-    )
-    .await
-    .unwrap();
+    older_login_ceremony(db, now).await;
     db.register_passkey(&user, &software_passkey(), "Bleibt", now)
         .await
         .unwrap()
@@ -1474,7 +1153,11 @@ async fn going_back_deletes_what_only_the_new_server_would_purge() {
         (count("sessions").await, count("magic_link_tokens").await),
         (2, 3)
     );
+    // A key as a release with a login by passkey alone made one at its start: it stays.
+    test.execute("INSERT INTO auth_keys (name, key) VALUES ('email_first_decoy', sha256('k'))")
+        .await;
     let keys = count("auth_keys").await;
+    assert_eq!(keys, 1);
     let deleted: String = test.scalar(deletions[0]).await;
     assert_eq!(
         deleted,
@@ -1537,37 +1220,6 @@ fn main_gives_the_login_its_own_mail_connections() {
         1,
         "{code}"
     );
-}
-
-#[tokio::test]
-async fn the_decoy_key_is_made_once_and_kept() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let first = test.db.auth_key(DECOY_KEY_NAME).await.unwrap();
-    let keys = (0..4).map(|_| {
-        let db = test.db.clone();
-        tokio::spawn(async move { db.auth_key(DECOY_KEY_NAME).await.unwrap() })
-    });
-    for key in keys {
-        assert_eq!(key.await.unwrap(), first);
-    }
-    // A second start of the server (AuthTest::with loaded it once already).
-    let context = backend::auth::AuthContext::builder(
-        auth_support::settings(),
-        Arc::new(backend::auth::mail::RecordingMailer::default()),
-    )
-    .load(&test.db)
-    .await
-    .unwrap();
-    assert_eq!(context.decoy_key(), first);
-    assert_eq!(test.state.auth.decoy_key(), first);
-    assert_ne!(first, [0; 32]);
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM auth_keys").await,
-        1
-    );
-    test.drop().await;
 }
 
 /// A login sets nobody's capabilities: they are set on the admin page or by SQL only.
@@ -1784,7 +1436,7 @@ async fn concurrent_registrations_cannot_pass_the_passkey_cap() {
 }
 
 /// A credential id is unique per user, not over all users: anyone can register any id with
-/// attestation "none", and a refusal for another user's id would tell real ids from decoys.
+/// attestation "none", and a refusal for another user's id would tell whose ids exist.
 #[tokio::test]
 async fn passkeys_are_limited_per_user_and_unique_per_user() {
     let Some(test) = AuthTest::new().await else {
@@ -1949,12 +1601,12 @@ async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirme
     test.drop().await;
 }
 
-/// What the store's methods make for the routes of the login: a session by link, by the dev
-/// login or by a passkey alone records no second factor and no time of one, and a ceremony is
-/// bound to no link. With a second factor or a link, the same statements are tested where they
-/// are (`auth/store.rs`).
+/// What the store's methods make for the routes of the login: a session by link or by the dev
+/// login records no second factor and no time of one, and a registration's ceremony is bound
+/// to no link. With a second factor or a link, the same statements are tested where they are
+/// (`auth/store.rs`).
 #[tokio::test]
-async fn the_logins_record_no_second_factor_and_their_ceremonies_no_link() {
+async fn the_logins_record_no_second_factor_and_a_registrations_ceremony_no_link() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
@@ -1964,21 +1616,6 @@ async fn the_logins_record_no_second_factor_and_their_ceremonies_no_link() {
         .await
         .unwrap()
         .unwrap();
-    let passkey = software_passkey();
-    db.register_passkey(&user, &passkey, "Handy", T0)
-        .await
-        .unwrap()
-        .unwrap();
-    db.login_with_passkey(
-        PasskeyOwner::User(&user),
-        passkey.cred_id(),
-        None,
-        T0 + 2,
-        |stored: StoredPasskey| Some(stored.passkey),
-    )
-    .await
-    .unwrap()
-    .expect("the passkey logs in");
     let sessions: Vec<(String, bool, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT method::text, credential_id IS NOT NULL, second_factor::text, second_factor_at \
          FROM sessions ORDER BY id",
@@ -1991,113 +1628,23 @@ async fn the_logins_record_no_second_factor_and_their_ceremonies_no_link() {
         [
             ("MagicLink".to_string(), false, None, None),
             ("Dev".to_string(), false, None, None),
-            ("Passkey".to_string(), true, None, None),
         ]
     );
 
     let state = serde_json::json!({"x": 1});
-    for (kind, user_id, session) in [
-        (CeremonyKind::DiscoverableAuthentication, None, None),
-        (CeremonyKind::Authentication, Some(user.as_str()), None),
-        (
-            CeremonyKind::Registration,
-            Some(user.as_str()),
-            Some(session),
-        ),
-    ] {
-        let id = db
-            .store_ceremony(kind, user_id, session, &state, T0)
-            .await
-            .unwrap();
-        let bound: Option<i64> = test
-            .scalar("SELECT magic_link_token_id FROM webauthn_ceremonies")
-            .await;
-        assert_eq!(bound, None, "{kind:?}");
-        let taken = db
-            .take_ceremony(&id, session, T0 + 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(taken.kind, kind);
-    }
-    test.drop().await;
-}
-
-/// `passkey` with its signature counter at `counter`, as an assertion that counted moves it.
-fn with_counter(
-    passkey: &webauthn_rs::prelude::Passkey,
-    counter: u64,
-) -> webauthn_rs::prelude::Passkey {
-    let mut json = serde_json::to_value(passkey).unwrap();
-    json["cred"]["counter"] = counter.into();
-    serde_json::from_value(json).unwrap()
-}
-
-/// The check of a passkey writes only for an answer `verify` took: then the passkey is stored
-/// as `verify` returned it, with the time of its use. A refusal by `verify` and a credential
-/// the owner does not have leave the passkey, the account and the sessions as they were.
-#[tokio::test]
-async fn a_passkey_is_stored_as_verify_returned_it_and_a_refusal_writes_nothing() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    let db = &test.db;
-    let (_, user, _) = session_of(db, "anna@example.org", T0).await;
-    let passkey = software_passkey();
-    db.register_passkey(&user, &passkey, "Handy", T0)
-        .await
-        .unwrap()
-        .unwrap();
-    let written = "SELECT (SELECT passkey::text || coalesce(last_used_at::text, ' unused') \
-                   FROM webauthn_credentials) || ' ' || (SELECT last_login_at::text FROM users) \
-                   || ' ' || (SELECT count(*)::text FROM sessions)";
-    let before: String = test.scalar(written).await;
-
-    let refused = db
-        .login_with_passkey(
-            PasskeyOwner::User(&user),
-            passkey.cred_id(),
-            None,
-            T0 + 1,
-            |_| None,
-        )
+    let id = db
+        .store_registration_ceremony(&user, session, &state, T0)
         .await
         .unwrap();
-    assert!(refused.is_none());
-    let unknown = db
-        .login_with_passkey(PasskeyOwner::User(&user), &[9; 16], None, T0 + 1, |_| {
-            panic!("verify was asked")
-        })
-        .await
-        .unwrap();
-    assert!(unknown.is_none());
-    assert_eq!(test.scalar::<String>(written).await, before);
-
-    assert_eq!(counter_of(&passkey), 0);
-    let session = db
-        .login_with_passkey(
-            PasskeyOwner::User(&user),
-            passkey.cred_id(),
-            None,
-            T0 + 2,
-            |stored: StoredPasskey| Some(with_counter(&stored.passkey, 7)),
-        )
-        .await
-        .unwrap()
-        .expect("the passkey logs in");
-    assert_eq!(session.user_id, user);
-    let (counter, last_used_at): (i64, Option<i64>) = sqlx::query_as(
-        "SELECT (passkey #>> '{cred,counter}')::bigint, last_used_at FROM webauthn_credentials",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!((counter, last_used_at), (7, Some(T0 + 2)));
-    // The session names the passkey's row.
-    let passkey_id: String = test.scalar("SELECT _id FROM webauthn_credentials").await;
-    let recorded: Option<String> = test
-        .scalar("SELECT credential_id FROM sessions WHERE method = 'Passkey'")
+    let bound: Option<i64> = test
+        .scalar("SELECT magic_link_token_id FROM webauthn_ceremonies")
         .await;
-    assert_eq!(recorded, Some(passkey_id));
+    assert_eq!(bound, None);
+    let taken = db
+        .take_registration_ceremony(&id, &user, session, T0 + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken.kind, CeremonyKind::Registration);
     test.drop().await;
 }

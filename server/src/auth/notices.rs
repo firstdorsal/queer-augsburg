@@ -179,7 +179,7 @@ mod tests {
             limits: RateLimitConfig::default(),
         };
         let auth = AuthContext::builder(settings, mailer.clone())
-            .build([0; 32])
+            .build()
             .unwrap();
         let unreachable = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://nobody@[::1]:1/none")

@@ -1,6 +1,7 @@
-//! The WebAuthn relying party and what the browser gets of a ceremony.
+//! The WebAuthn relying party, what the browser gets of a ceremony, and the check of a
+//! passkey's answer to an assertion.
 
-use super::tokens::{hmac256, HmacPurpose};
+use super::store::StoredPasskey;
 use super::SITE_NAME;
 use crate::types::{
     PasskeyAlgorithm, PasskeyAttestation, PasskeyAuthenticatorSelection, PasskeyCreationOptions,
@@ -10,16 +11,18 @@ use crate::types::{
 };
 use anyhow::{bail, ensure};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use url::Url;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use webauthn_rs::prelude::{
+    AuthenticationResult, CreationChallengeResponse, Credential, Passkey, PasskeyAuthentication,
+    PublicKeyCredential, RequestChallengeResponse,
+};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 use webauthn_rs_proto::{
     AllowCredentials, AttestationConveyancePreference, AuthenticatorSelectionCriteria, CredProtect,
     CredentialProtectionPolicy, PubKeyCredParams, PublicKeyCredentialCreationOptions,
     PublicKeyCredentialDescriptor, PublicKeyCredentialRequestOptions, RelyingParty,
-    RequestAuthenticationExtensions, RequestRegistrationExtensions, User, UserVerificationPolicy,
+    RequestRegistrationExtensions, User, UserVerificationPolicy,
 };
 
 /// The relying party of the website: its host is the RP id, its origin the only one allowed.
@@ -37,161 +40,22 @@ pub fn relying_party(ui_origin: &Url) -> anyhow::Result<Webauthn> {
 /// WebAuthn spec's minimum, at most its 1023 (Level 3, which says a relying party should
 /// refuse a longer one). webauthn-rs accepts up to 4096. A client registering with
 /// attestation "none" picks its id freely, and every id of an account goes into each
-/// email-first start for its address and into the stored ceremony, so the bound keeps both
-/// small.
+/// registration start of the account (`excludeCredentials`) and into its stored ceremony, so
+/// the bound keeps both small.
 pub const CREDENTIAL_ID_LENGTHS: RangeInclusive<usize> = 16..=1023;
 
-/// How many entries a decoy has, `(value, weight)`.
-///
-/// The decoys' shapes are fixed here instead of taken from the stored passkeys: every stored
-/// passkey can be one a client registered (attestation "none" lets it choose its credential
-/// ids), so a distribution drawn from them is one a client can move, and a decoy that moves
-/// while a real account's answer stays tells the two apart. Fixed, a decoy never changes. What
-/// remains: an account whose passkeys have a number or a length outside these values is told
-/// from a decoy by that, and so is one whose ids have a structure of their authenticator's
-/// that the decoys do not imitate. The one structure they do imitate is the random UUID
-/// ([`DECOY_UUID_LENGTH`]).
-pub const DECOY_COUNTS: Weights<3> = Weights::new([(1, 6), (2, 3), (3, 1)]);
-
-/// The length in bytes of each entry of a decoy, `(value, weight)` ([`DECOY_COUNTS`]).
-pub const DECOY_LENGTHS: Weights<4> = Weights::new([(16, 1), (20, 1), (32, 1), (64, 1)]);
-
-/// The length of a credential id that is a UUID. Password managers that name their passkeys
-/// by a random UUID (Bitwarden, Vaultwarden) send its 16 bytes, which carry the version and
-/// variant bits of RFC 9562; of uniform bytes one in 64 does. Half the decoy entries of this
-/// length get those bits ([`as_random_uuid`]), so an id shaped like a UUID says little about
-/// whether it is a passkey or a decoy, and one not shaped like it as little.
-pub const DECOY_UUID_LENGTH: usize = 16;
-
-/// Values to draw from, `(value, weight)`, with weight above zero in total, so every draw lands
-/// on a value. Built in `const` items, where a table without weight fails the build:
-///
-/// ```compile_fail
-/// # use backend::auth::webauthn::Weights;
-/// const _: Weights<2> = Weights::new([(1, 0), (2, 0)]);
-/// ```
-///
-/// ```compile_fail
-/// # use backend::auth::webauthn::Weights;
-/// const _: Weights<0> = Weights::new([]);
-/// ```
-///
-/// The same item with a weight compiles, so it is the missing weight that is refused:
-///
-/// ```
-/// # use backend::auth::webauthn::Weights;
-/// const _: Weights<2> = Weights::new([(1, 0), (2, 1)]);
-/// ```
-pub struct Weights<const N: usize> {
-    entries: [(usize, u64); N],
-    total: NonZeroU64,
-    last: usize,
-}
-
-impl<const N: usize> Weights<N> {
-    /// Panics without weight in total, which in a `const` item stops the build.
-    pub const fn new(entries: [(usize, u64); N]) -> Self {
-        let mut total = 0u64;
-        let mut index = 0;
-        while index < N {
-            total += entries[index].1;
-            index += 1;
-        }
-        let Some(total) = NonZeroU64::new(total) else {
-            panic!("a table to draw from needs weight above zero in total");
-        };
-        // A weight above zero, so at least one entry.
-        let last = entries[N - 1].0;
-        Self {
-            entries,
-            total,
-            last,
-        }
-    }
-
-    pub fn entries(&self) -> &[(usize, u64)] {
-        &self.entries
-    }
-}
-
-/// The credential ids handed out for an address without an account or without passkeys, so an
-/// email-first login answers alike for every address: derived from HMAC-SHA256 under
-/// `auth_keys.email_first_decoy` and the folded address, so stable across restarts. No
-/// authenticator has them, so a ceremony with them can only fail. Their number and each one's
-/// length are drawn, by the HMAC, from [`DECOY_COUNTS`] and [`DECOY_LENGTHS`], and so is
-/// whether an entry of [`DECOY_UUID_LENGTH`] bytes is shaped like a UUID.
-pub fn decoy_credential_ids(key: &[u8; 32], folded_email: &str) -> Vec<Vec<u8>> {
-    let email = folded_email.as_bytes();
-    let count = draw(
-        &DECOY_COUNTS,
-        hmac256(key, HmacPurpose::DecoyCount, &[email]),
-    );
-    (0..count as u64)
-        .map(|entry| {
-            let entry_bytes = entry.to_be_bytes();
-            let length = draw(
-                &DECOY_LENGTHS,
-                hmac256(key, HmacPurpose::DecoyLength, &[&entry_bytes, email]),
-            );
-            let mut id = decoy_bytes(key, &entry_bytes, email, length);
-            if length == DECOY_UUID_LENGTH
-                && hmac256(key, HmacPurpose::DecoyShape, &[&entry_bytes, email])[0] & 1 == 1
-            {
-                as_random_uuid(&mut id);
-            }
-            id
-        })
-        .collect()
-}
-
-/// Gives 16 bytes the version (4, random) and the variant (RFC 9562) of a random UUID.
-fn as_random_uuid(id: &mut [u8]) {
-    id[6] = (id[6] & 0x0f) | 0x40;
-    id[8] = (id[8] & 0x3f) | 0x80;
-}
-
-/// Whether 16 bytes have the version and variant bits of a random UUID.
-#[cfg(test)]
-fn is_random_uuid(id: &[u8]) -> bool {
-    id[6] & 0xf0 == 0x40 && id[8] & 0xc0 == 0x80
-}
-
-/// `length` bytes of an entry's id: HMAC blocks of a counter, concatenated.
-fn decoy_bytes(key: &[u8; 32], entry: &[u8; 8], email: &[u8], length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(length + 32);
-    let mut block = 0u64;
-    while bytes.len() < length {
-        let block_bytes = block.to_be_bytes();
-        bytes.extend_from_slice(&hmac256(
-            key,
-            HmacPurpose::DecoyId,
-            &[entry, &block_bytes, email],
-        ));
-        block += 1;
-    }
-    bytes.truncate(length);
-    bytes
-}
-
-/// The value at the point `mac` of the cumulative distribution of `weights`. The point lies
-/// below the total, so the loop returns; the last value after it is the one the loop's last
-/// step would give.
-fn draw<const N: usize>(weights: &Weights<N>, mac: [u8; 32]) -> usize {
-    let mut point = [0u8; 8];
-    point.copy_from_slice(&mac[..8]);
-    let mut position = u64::from_be_bytes(point) % weights.total;
-    for &(value, weight) in &weights.entries {
-        if position < weight {
-            return value;
-        }
-        position -= weight;
-    }
-    weights.last
-}
-
-/// The options of a login for the browser: the `publicKey` member of webauthn-rs's challenge.
-/// `mediation` stays on the server: whether to use the autofill is the page's choice.
-pub fn login_options(challenge: RequestChallengeResponse) -> anyhow::Result<PasskeyRequestOptions> {
+/// The options of an assertion for the browser: the `publicKey` member of webauthn-rs's
+/// challenge for the passkeys of an account.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route asks for a passkey yet; the one that does removes this line"
+    )
+)]
+pub(crate) fn login_options(
+    challenge: RequestChallengeResponse,
+) -> anyhow::Result<PasskeyRequestOptions> {
     let PublicKeyCredentialRequestOptions {
         challenge,
         timeout,
@@ -202,21 +66,11 @@ pub fn login_options(challenge: RequestChallengeResponse) -> anyhow::Result<Pass
         extensions,
     } = challenge.public_key;
     ensure!(hints.is_none(), "webauthn-rs asked for login hints");
-    // A discoverable login asks for `uvm` only, which no browser implements (the WebAuthn
-    // client extension inputs of the DOM, and `@simplewebauthn/browser`'s options, do not
-    // have it): it is left out, and the browser does what it does without it. Any other login
-    // extension would change what the browser does, and is refused instead of dropped.
-    if let Some(RequestAuthenticationExtensions {
-        appid,
-        uvm: _,
-        hmac_get_secret,
-    }) = extensions
-    {
-        ensure!(
-            appid.is_none() && hmac_get_secret.is_none(),
-            "webauthn-rs asked for login extensions the browser options do not carry"
-        );
-    }
+    // An extension would change what the browser does, and is refused instead of dropped.
+    ensure!(
+        extensions.is_none(),
+        "webauthn-rs asked for login extensions the browser options do not carry"
+    );
     let allow_credentials = allow_credentials
         .into_iter()
         .map(|AllowCredentials { type_, id, .. }| descriptor(&type_, &id))
@@ -230,31 +84,16 @@ pub fn login_options(challenge: RequestChallengeResponse) -> anyhow::Result<Pass
     })
 }
 
-/// An email-first login's options with the given credential ids in `allowCredentials`, all
-/// without `transports` ([`PasskeyDescriptor`]): a decoy has none, so no real entry may have
-/// them either, or the answer would tell an account with passkeys from an address without.
-pub fn with_allowed_credentials(
-    mut options: PasskeyRequestOptions,
-    ids: &[Vec<u8>],
-) -> PasskeyRequestOptions {
-    options.allow_credentials = ids
-        .iter()
-        .map(|id| PasskeyDescriptor {
-            type_: PasskeyCredentialType::PublicKey,
-            id: URL_SAFE_NO_PAD.encode(id),
-        })
-        .collect();
-    options
-}
-
 /// The options of a registration for the browser, asking for a discoverable credential where
 /// the authenticator can make one. webauthn-rs's passkey registration says
 /// `residentKey: "discouraged"`, with which security keys, Windows Hello and some password
-/// managers make a credential the browser cannot offer for a login with an empty address
-/// field. "preferred" changes only the authenticator's choice: webauthn-rs does not check
-/// residency when it finishes the registration, and `requireResidentKey` stays `false`, so an
-/// authenticator without room for one still registers (that passkey then works email first).
-/// An error if webauthn-rs made options without the selection this changes.
+/// managers make a credential a browser can offer only for a request that names it. No
+/// request of this server needs a discoverable one: "preferred" keeps a login that offers the
+/// site's passkeys by itself possible for every passkey registered until then, at the cost of
+/// a resident slot on a security key. It changes only the authenticator's choice: webauthn-rs
+/// does not check residency when it finishes the registration, and `requireResidentKey` stays
+/// `false`, so an authenticator without room for one still registers. An error if webauthn-rs
+/// made options without the selection this changes.
 pub fn registration_options(
     challenge: CreationChallengeResponse,
 ) -> anyhow::Result<PasskeyCreationOptions> {
@@ -389,7 +228,7 @@ fn credential_type(type_: &str) -> anyhow::Result<PasskeyCredentialType> {
     }
 }
 
-/// A credential named in the options; its transports are left out ([`PasskeyDescriptor`]).
+/// A credential named in the options, without its transports ([`PasskeyDescriptor`]).
 fn descriptor(type_: &str, id: &[u8]) -> anyhow::Result<PasskeyDescriptor> {
     Ok(PasskeyDescriptor {
         type_: credential_type(type_)?,
@@ -405,9 +244,77 @@ fn user_verification_of(policy: UserVerificationPolicy) -> PasskeyUserVerificati
     }
 }
 
+/// Checks the browser's answer to an assertion that was started for the account
+/// `expected_user` against `stored`, the passkey of that answer as its row is locked now
+/// (`store::check_passkey`): the stored passkey as the answer leaves it, or `None` for an
+/// answer that is refused (a bad signature, another origin or challenge, no user verification,
+/// a counter that went back, a user handle that is not the owner's).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route asks for a passkey yet; the one that does removes this line"
+    )
+)]
+pub(crate) fn accept_answer(
+    webauthn: &Webauthn,
+    credential: &PublicKeyCredential,
+    ceremony_state: &PasskeyAuthentication,
+    expected_user: &str,
+    stored: StoredPasskey,
+) -> Option<Passkey> {
+    // The lookup found the account's passkey; checked again here.
+    if stored.user_id != expected_user {
+        return None;
+    }
+    // A user handle, if the authenticator sends one, must be the owner's too.
+    if let Some(handle) = credential.get_user_unique_id() {
+        if Some(handle)
+            != stored
+                .webauthn_user_id
+                .as_ref()
+                .map(|uuid| &uuid.as_bytes()[..])
+        {
+            return None;
+        }
+    }
+    // Checks the credential against the ceremony's list and the signature. The counter it
+    // checks is the copy taken at the start; `updated` checks it again against the row locked
+    // now.
+    let result = webauthn
+        .finish_passkey_authentication(credential, ceremony_state)
+        .ok()?;
+    updated(stored.passkey, &result)
+}
+
+/// The stored passkey after a successful assertion, if the assertion was user-verified, is
+/// for it, and its signature counter grew past the stored one. `passkey` is the row locked by
+/// `store::check_passkey`: the ceremony verified against the copy taken at its start, and an
+/// answer that was accepted in between may have moved the counter on since.
+fn updated(passkey: Passkey, result: &AuthenticationResult) -> Option<Passkey> {
+    let credential = Credential::from(passkey);
+    if !result.user_verified() || counter_went_back(credential.counter, result.counter()) {
+        return None;
+    }
+    let mut passkey = Passkey::from(credential);
+    passkey.update_credential(result)?;
+    Some(passkey)
+}
+
+/// WebAuthn's rule (§7.2 step 21, as webauthn-rs applies it to the credential it is given): an
+/// authenticator that counts must count up, else it may be a clone. Synced passkeys send 0.
+fn counter_went_back(stored: u32, asserted: u32) -> bool {
+    (asserted > 0 || stored > 0) && asserted <= stored
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_authenticator_rs::{AuthenticatorBackend, WebauthnAuthenticator};
 
     #[test]
     fn the_relying_party_is_the_website() {
@@ -418,7 +325,8 @@ mod tests {
         ] {
             let url = Url::parse(origin).unwrap();
             let webauthn = relying_party(&url).unwrap();
-            let (challenge, _) = webauthn.start_discoverable_authentication().unwrap();
+            let (_, passkey) = software_passkey(&webauthn, &url);
+            let (challenge, _) = webauthn.start_passkey_authentication(&[passkey]).unwrap();
             let options = serde_json::to_value(login_options(challenge).unwrap()).unwrap();
             assert_eq!(options["rpId"], url.host_str().unwrap(), "{origin}");
             assert_eq!(options["userVerification"], "required");
@@ -426,144 +334,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decoys_are_stable_per_address_and_key() {
-        let key = [7u8; 32];
-        let a = decoy_credential_ids(&key, "anna@example.org");
-        assert_eq!(a, decoy_credential_ids(&key, "anna@example.org"));
-        assert_ne!(a, decoy_credential_ids(&key, "bob@example.org"));
-        assert_ne!(a, decoy_credential_ids(&[8u8; 32], "anna@example.org"));
-        // Entries of one decoy differ from each other.
-        let many = (0..100)
-            .map(|i| decoy_credential_ids(&key, &format!("a{i}@example.org")))
-            .find(|decoy| decoy.len() == 3)
-            .expect("one of 100 decoys has three entries");
-        assert!(many[0] != many[1] && many[1] != many[2] && many[0] != many[2]);
-    }
-
-    /// Over many addresses, the decoys' number of entries and their lengths follow the fixed
-    /// distribution, and use no other value.
-    #[test]
-    fn decoys_follow_their_fixed_distribution() {
-        let key = [9u8; 32];
-        let addresses = 20_000;
-        let mut counts = std::collections::BTreeMap::<usize, u64>::new();
-        let mut lengths = std::collections::BTreeMap::<usize, u64>::new();
-        for i in 0..addresses {
-            let decoy = decoy_credential_ids(&key, &format!("a{i}@example.org"));
-            *counts.entry(decoy.len()).or_default() += 1;
-            for id in decoy {
-                *lengths.entry(id.len()).or_default() += 1;
-            }
-        }
-        for (seen, expected) in [
-            (&counts, DECOY_COUNTS.entries()),
-            (&lengths, DECOY_LENGTHS.entries()),
-        ] {
-            let total: u64 = expected.iter().map(|(_, weight)| weight).sum();
-            let seen_total: u64 = seen.values().sum();
-            for (value, weight) in expected {
-                let share = seen.get(value).copied().unwrap_or(0) as f64 / seen_total as f64;
-                let expected_share = *weight as f64 / total as f64;
-                assert!((share - expected_share).abs() < 0.02, "{value}: {seen:?}");
-            }
-            assert_eq!(
-                seen.keys().copied().collect::<Vec<_>>(),
-                expected.iter().map(|(value, _)| *value).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    /// About half of the decoy entries as long as a UUID are shaped like a random one (the
-    /// half that gets the bits, and one in 64 of the rest), the same ones every time; a
-    /// password manager's UUID is then no rarer among decoys than among passkeys.
-    #[test]
-    fn half_the_decoys_as_long_as_a_uuid_are_shaped_like_one() {
-        let key = [9u8; 32];
-        let (mut of_uuid_length, mut shaped) = (0u32, 0u32);
-        for i in 0..20_000 {
-            let address = format!("a{i}@example.org");
-            let decoy = decoy_credential_ids(&key, &address);
-            assert_eq!(decoy, decoy_credential_ids(&key, &address), "{address}");
-            for id in decoy.iter().filter(|id| id.len() == DECOY_UUID_LENGTH) {
-                of_uuid_length += 1;
-                shaped += u32::from(is_random_uuid(id));
-            }
-        }
-        assert!(of_uuid_length > 5_000, "{of_uuid_length}");
-        let share = f64::from(shaped) / f64::from(of_uuid_length);
-        assert!(
-            (0.45..=0.55).contains(&share),
-            "{shaped} of {of_uuid_length}"
-        );
-        // The shape is the bits of a random UUID and nothing else of the id.
-        let mut id = [0xffu8; 16];
-        as_random_uuid(&mut id);
-        assert_eq!(
-            id,
-            [
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4f, 0xff, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xff,
-                0xff, 0xff
-            ]
-        );
-        assert!(is_random_uuid(&id));
-        assert_eq!(
-            uuid::Uuid::from_bytes(id).get_version(),
-            Some(uuid::Version::Random)
-        );
-        assert!(!is_random_uuid(&[0xff; 16]) && !is_random_uuid(&[0; 16]));
-    }
-
-    /// A decoy's entries are ids a registration could have stored.
-    #[test]
-    fn decoy_lengths_are_lengths_a_registration_may_have() {
-        for &(length, _) in DECOY_LENGTHS.entries() {
-            assert!(CREDENTIAL_ID_LENGTHS.contains(&length), "{length}");
-        }
-    }
-
-    /// Every value with weight is drawn, at the points its weight covers; a value without
-    /// weight never, at the start of the table or at its end.
-    #[test]
-    fn a_draw_reaches_every_value_and_none_without_weight() {
-        let weights = Weights::new([(5, 1), (7, 1), (9, 0)]);
-        assert_eq!(draw(&weights, [0; 32]), 5);
-        assert_eq!(draw(&weights, [0xff; 32]), 7);
-        let tail = Weights::new([(4, 0), (5, 2), (6, 1)]);
-        let at = |point: u64| {
-            let mut mac = [0u8; 32];
-            mac[..8].copy_from_slice(&point.to_be_bytes());
-            draw(&tail, mac)
-        };
-        assert_eq!([at(0), at(1), at(2), at(3), at(u64::MAX)], [5, 5, 6, 5, 5]);
-        assert_eq!(draw(&Weights::new([(9, 3)]), [0x80; 32]), 9);
-    }
-
-    /// A table without weight is refused when it is built, so no draw ever meets one.
-    #[test]
-    #[should_panic(expected = "needs weight above zero in total")]
-    fn a_table_without_weight_is_refused() {
-        Weights::new([(1, 0), (2, 0)]);
+    /// The website of the unit tests.
+    pub(crate) fn website() -> Url {
+        Url::parse("https://queer-augsburg.de").unwrap()
     }
 
     fn webauthn() -> Webauthn {
-        relying_party(&Url::parse("https://queer-augsburg.de").unwrap()).unwrap()
-    }
-
-    #[test]
-    fn allowed_credentials_are_replaced_without_transports() {
-        let (challenge, _) = webauthn().start_discoverable_authentication().unwrap();
-        let options = login_options(challenge).unwrap();
-        let challenge_text = options.challenge.clone();
-        let replaced = with_allowed_credentials(options, &[vec![1, 2], vec![3]]);
-        assert_eq!(
-            serde_json::to_value(&replaced).unwrap()["allowCredentials"],
-            serde_json::json!([
-                {"type": "public-key", "id": "AQI"},
-                {"type": "public-key", "id": "Aw"}
-            ])
-        );
-        assert_eq!(replaced.challenge, challenge_text);
+        relying_party(&website()).unwrap()
     }
 
     /// The typed options are, member for member, the JSON webauthn-rs makes: nothing lost and
@@ -571,26 +348,17 @@ mod tests {
     #[test]
     fn the_options_are_webauthn_rs_s_own() {
         let webauthn = webauthn();
-        let (discoverable, _) = webauthn.start_discoverable_authentication().unwrap();
-        let mut expected = serde_json::to_value(&discoverable).unwrap()["publicKey"].clone();
-        // The one member left out, which no browser implements.
-        assert_eq!(
-            expected.as_object_mut().unwrap().remove("extensions"),
-            Some(serde_json::json!({"uvm": true}))
-        );
-        let typed = serde_json::to_value(login_options(discoverable).unwrap()).unwrap();
-        assert_eq!(typed, expected);
-
-        let passkey = registered_passkey(&webauthn);
-        let (email_first, _) = webauthn
+        let (_, passkey) = software_passkey(&webauthn, &website());
+        let (assertion, _) = webauthn
             .start_passkey_authentication(std::slice::from_ref(&passkey))
             .unwrap();
-        let mut expected = serde_json::to_value(&email_first).unwrap()["publicKey"].clone();
+        let mut expected = serde_json::to_value(&assertion).unwrap()["publicKey"].clone();
         for entry in expected["allowCredentials"].as_array_mut().unwrap() {
             entry.as_object_mut().unwrap().remove("transports");
         }
-        let typed = serde_json::to_value(login_options(email_first).unwrap()).unwrap();
+        let typed = serde_json::to_value(login_options(assertion).unwrap()).unwrap();
         assert_eq!(typed, expected);
+        assert_eq!(typed["allowCredentials"].as_array().unwrap().len(), 1);
 
         let (registration, _) = webauthn
             .start_passkey_registration(
@@ -619,6 +387,22 @@ mod tests {
         assert_eq!(typed["excludeCredentials"].as_array().unwrap().len(), 1);
     }
 
+    /// Options with an extension are an error, not options that silently leave it out.
+    #[test]
+    fn login_options_with_an_extension_are_refused() {
+        let webauthn = webauthn();
+        let (_, passkey) = software_passkey(&webauthn, &website());
+        let (mut assertion, _) = webauthn.start_passkey_authentication(&[passkey]).unwrap();
+        assertion.public_key.extensions =
+            Some(webauthn_rs_proto::RequestAuthenticationExtensions {
+                appid: None,
+                uvm: Some(true),
+                hmac_get_secret: None,
+            });
+        let error = login_options(assertion).unwrap_err();
+        assert!(error.to_string().contains("extensions"), "{error}");
+    }
+
     /// Options without the selection that "preferred" goes into are an error, not options
     /// that silently ask for no discoverable credential.
     #[test]
@@ -634,17 +418,336 @@ mod tests {
         );
     }
 
-    /// A passkey of a software authenticator, registered with the relying party.
-    fn registered_passkey(webauthn: &Webauthn) -> webauthn_rs::prelude::Passkey {
-        use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
+    #[test]
+    fn a_counter_must_grow_unless_the_authenticator_does_not_count() {
+        // Synced passkeys (iCloud, Google) send 0 and never count.
+        assert!(!counter_went_back(0, 0));
+        assert!(!counter_went_back(0, 1));
+        assert!(!counter_went_back(5, 6));
+        assert!(counter_went_back(5, 5));
+        assert!(counter_went_back(5, 2));
+        // A counting authenticator that suddenly sends 0: a clone without its state.
+        assert!(counter_went_back(5, 0));
+    }
+
+    const ANNA: &str = "anna";
+
+    /// Anna's side of an assertion: the relying party, her authenticator, her passkey as its
+    /// row is stored, and her account's user handle.
+    struct Anna {
+        webauthn: Webauthn,
+        key: SoftPasskey,
+        passkey: Passkey,
+        handle: Uuid,
+    }
+
+    impl Anna {
+        fn new() -> Self {
+            let webauthn = webauthn();
+            let (key, passkey) = software_passkey(&webauthn, &website());
+            Self {
+                webauthn,
+                key,
+                passkey,
+                handle: Uuid::new_v4(),
+            }
+        }
+
+        /// A ceremony for Anna's passkey: what the browser gets, and what the server keeps.
+        fn start(&self) -> (RequestChallengeResponse, PasskeyAuthentication) {
+            self.webauthn
+                .start_passkey_authentication(std::slice::from_ref(&self.passkey))
+                .unwrap()
+        }
+
+        /// A ceremony, and the answer of Anna's authenticator to it on the website.
+        fn answered(&mut self) -> (PublicKeyCredential, PasskeyAuthentication) {
+            let (challenge, ceremony) = self.start();
+            let answer = self.key.do_authentication(website(), challenge).unwrap();
+            (answer, ceremony)
+        }
+
+        /// [`accept_answer`] for Anna's account against `passkey`, her passkey's row as it is
+        /// locked when the answer is checked.
+        fn check(
+            &self,
+            answer: &PublicKeyCredential,
+            ceremony: &PasskeyAuthentication,
+            passkey: &Passkey,
+        ) -> Option<Passkey> {
+            let stored = StoredPasskey {
+                user_id: ANNA.to_string(),
+                webauthn_user_id: Some(self.handle),
+                passkey: passkey.clone(),
+            };
+            accept_answer(&self.webauthn, answer, ceremony, ANNA, stored)
+        }
+    }
+
+    /// The signature counter of a stored passkey.
+    pub(crate) fn counter_of(passkey: &Passkey) -> u32 {
+        Credential::from(passkey.clone()).counter
+    }
+
+    /// `passkey` with its signature counter at `counter`, as an assertion that counted moves it.
+    pub(crate) fn with_counter(passkey: &Passkey, counter: u32) -> Passkey {
+        let mut credential = Credential::from(passkey.clone());
+        credential.counter = counter;
+        Passkey::from(credential)
+    }
+
+    /// `passkey` stored under the credential id `id`: what a client that registers with
+    /// attestation "none" makes of a key of its own and an id of its choice.
+    fn with_credential_id(passkey: &Passkey, id: &[u8]) -> Passkey {
+        let mut credential = Credential::from(passkey.clone());
+        credential.cred_id = id.to_vec();
+        Passkey::from(credential)
+    }
+
+    /// `answer` with `change` made to its JSON, as a client of its own can send it.
+    fn changed(
+        answer: &PublicKeyCredential,
+        change: impl FnOnce(&mut Value),
+    ) -> PublicKeyCredential {
+        let mut json = serde_json::to_value(answer).unwrap();
+        change(&mut json);
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// `answer` with the user handle `handle`, as a discoverable credential returns one (the
+    /// software authenticator returns none; the field is not signed).
+    fn with_handle(answer: &PublicKeyCredential, handle: Uuid) -> PublicKeyCredential {
+        changed(answer, |json| {
+            json["response"]["userHandle"] = json!(URL_SAFE_NO_PAD.encode(handle.as_bytes()));
+        })
+    }
+
+    /// The flags byte of an answer's authenticator data: user present 0x01, user verified
+    /// 0x04.
+    fn flags(answer: &PublicKeyCredential) -> u8 {
+        let json = serde_json::to_value(answer).unwrap();
+        let data = json["response"]["authenticatorData"].as_str().unwrap();
+        URL_SAFE_NO_PAD.decode(data).unwrap()[32]
+    }
+
+    /// An answer of the account's own passkey to the account's ceremony is taken, and the
+    /// stored passkey moves on to the counter of the answer. The same answer is not the
+    /// answer of another account.
+    #[test]
+    fn the_answer_of_the_accounts_passkey_is_taken_with_its_counter() {
+        let mut anna = Anna::new();
+        assert_eq!(counter_of(&anna.passkey), 0);
+        let (answer, ceremony) = anna.answered();
+        assert_ne!(flags(&answer) & 0x04, 0, "the user was verified");
+        let moved = anna
+            .check(&answer, &ceremony, &anna.passkey)
+            .expect("the answer is taken");
+        assert_eq!(counter_of(&moved), 1);
+        assert_eq!(moved.cred_id(), anna.passkey.cred_id());
+
+        // The next answer is Anna's, and so not the answer of another account.
+        let (answer, ceremony) = anna.answered();
+        assert!(anna.check(&answer, &ceremony, &moved).is_some());
+        let stored = StoredPasskey {
+            user_id: ANNA.to_string(),
+            webauthn_user_id: Some(anna.handle),
+            passkey: moved,
+        };
+        assert!(accept_answer(&anna.webauthn, &answer, &ceremony, "bob", stored).is_none());
+    }
+
+    /// `@simplewebauthn/browser` 14 sends more than webauthn-rs's own struct: every field of
+    /// its `AuthenticationResponseJSON` is accepted.
+    #[test]
+    fn the_authentication_json_of_simplewebauthn_browser_is_accepted() {
+        let mut anna = Anna::new();
+        let (answer, ceremony) = anna.answered();
+        let answer = serde_json::to_value(&answer).unwrap();
+        let authentication = json!({
+            "id": answer["id"],
+            "rawId": answer["rawId"],
+            "response": {
+                "clientDataJSON": answer["response"]["clientDataJSON"],
+                "authenticatorData": answer["response"]["authenticatorData"],
+                "signature": answer["response"]["signature"],
+                "userHandle": URL_SAFE_NO_PAD.encode(anna.handle.as_bytes())
+            },
+            "authenticatorAttachment": "cross-platform",
+            "clientExtensionResults": {},
+            "type": "public-key"
+        });
+        let credential: PublicKeyCredential = serde_json::from_value(authentication).unwrap();
+        assert!(anna.check(&credential, &ceremony, &anna.passkey).is_some());
+    }
+
+    /// The signature counter is checked against the stored passkey as it is when the answer
+    /// is checked, not as it was when the ceremony started: a cloned authenticator does not
+    /// slip in an answer while another one moved the counter on.
+    #[test]
+    fn a_counter_raised_during_the_ceremony_is_checked_at_its_end() {
+        let mut anna = Anna::new();
+        // Started at 0, raised to 1000 before the end.
+        let (answer, ceremony) = anna.answered();
+        let raised = with_counter(&anna.passkey, 1000);
+        assert!(anna.check(&answer, &ceremony, &raised).is_none());
+        // The same answer against the passkey as it was at the start is taken: the counter is
+        // what refused it.
+        assert!(anna.check(&answer, &ceremony, &anna.passkey).is_some());
+        // Two ceremonies started together; the answer signed first (lower counter) is checked
+        // last, after the other moved the counter past it.
+        let (lower, lower_ceremony) = anna.answered();
+        let (higher, higher_ceremony) = anna.answered();
+        let moved = anna
+            .check(&higher, &higher_ceremony, &anna.passkey)
+            .expect("the answer is taken");
+        assert_eq!(counter_of(&moved), 3);
+        assert!(anna.check(&lower, &lower_ceremony, &moved).is_none());
+    }
+
+    /// An answer carries an unsigned user handle if the authenticator sends one; it must be
+    /// the owner's. Anna's own passkey with Bob's handle is refused, with her own handle it is
+    /// taken.
+    #[test]
+    fn an_answer_naming_another_users_handle_is_refused() {
+        let mut anna = Anna::new();
+        let (answer, ceremony) = anna.answered();
+        let bobs = with_handle(&answer, Uuid::new_v4());
+        assert!(anna.check(&bobs, &ceremony, &anna.passkey).is_none());
+        let own = with_handle(&answer, anna.handle);
+        assert!(anna.check(&own, &ceremony, &anna.passkey).is_some());
+    }
+
+    /// A passkey counts only with user verification. An answer whose authenticator did not
+    /// verify the user (no fingerprint, no PIN: the UV flag unset) is refused.
+    #[test]
+    fn an_answer_without_user_verification_is_refused() {
+        use webauthn_rs_proto::UserVerificationPolicy;
+        let mut anna = Anna::new();
+        let (mut challenge, ceremony) = anna.start();
+        challenge.public_key.user_verification = UserVerificationPolicy::Discouraged_DO_NOT_USE;
+        let answer = anna.key.do_authentication(website(), challenge).unwrap();
+        assert_eq!(flags(&answer) & 0x04, 0, "the user was not verified");
+        assert!(anna.check(&answer, &ceremony, &anna.passkey).is_none());
+        // The same passkey with verification is taken.
+        let (answer, ceremony) = anna.answered();
+        assert_ne!(flags(&answer) & 0x04, 0);
+        assert!(anna.check(&answer, &ceremony, &anna.passkey).is_some());
+    }
+
+    /// The client data names the page the answer was made on. Only the website's own origin
+    /// counts: an answer made on a sibling host, on plain http of the website or on another
+    /// site is refused, though everything else of it (relying party, challenge, signature) is
+    /// right. A browser does not let a page of another site ask for this relying party, so
+    /// the browser's checks are left out here (`perform_auth`).
+    #[test]
+    fn an_answer_made_on_another_origin_is_refused() {
+        let mut anna = Anna::new();
+        for origin in [
+            "https://mm.queer-augsburg.de",
+            "http://queer-augsburg.de",
+            "https://evil.example",
+        ] {
+            let (challenge, ceremony) = anna.start();
+            let page = Url::parse(origin).unwrap();
+            let answer = anna
+                .key
+                .perform_auth(page, challenge.public_key, 60_000)
+                .unwrap();
+            assert!(
+                anna.check(&answer, &ceremony, &anna.passkey).is_none(),
+                "{origin}"
+            );
+        }
+        // On the website itself, the same way of answering is taken.
+        let (challenge, ceremony) = anna.start();
+        let answer = anna
+            .key
+            .perform_auth(website(), challenge.public_key, 60_000)
+            .unwrap();
+        assert!(anna.check(&answer, &ceremony, &anna.passkey).is_some());
+    }
+
+    /// An answer counts for the ceremony it was made for, and only signed by the key of the
+    /// stored passkey.
+    #[test]
+    fn an_answer_to_another_ceremony_or_by_another_key_is_refused() {
+        let mut anna = Anna::new();
+        // A signature for another challenge (replayed from an earlier ceremony).
+        let (replayed, _) = anna.answered();
+        let (_, second) = anna.start();
+        assert!(anna.check(&replayed, &second, &anna.passkey).is_none());
+        // Not an answer of a passkey at all.
+        let (answer, ceremony) = anna.answered();
+        let garbled = changed(&answer, |json| {
+            json["response"]["signature"] = json!("AAAA")
+        });
+        assert!(anna.check(&garbled, &ceremony, &anna.passkey).is_none());
+
+        // A copied credential id. With attestation "none" a client registers any credential
+        // id with a key of its own, so Mallory has a passkey under the id of Anna's. Her key
+        // (which knows its credential by its own id) signs a ceremony, and the answer is sent
+        // as the copy, under Anna's id.
+        let (mut mallorys_key, mallorys) = software_passkey(&anna.webauthn, &website());
+        let annas_id = anna.passkey.cred_id().to_vec();
+        let mallorys_copy = with_credential_id(&mallorys, &annas_id);
+        let mut signed_and_copy = |challenge: &RequestChallengeResponse| {
+            let mut challenge = serde_json::to_value(challenge).unwrap();
+            challenge["publicKey"]["allowCredentials"] = json!([{
+                "type": "public-key",
+                "id": URL_SAFE_NO_PAD.encode(mallorys.cred_id())
+            }]);
+            let challenge: RequestChallengeResponse = serde_json::from_value(challenge).unwrap();
+            let signed = mallorys_key
+                .do_authentication(website(), challenge)
+                .unwrap();
+            let id = URL_SAFE_NO_PAD.encode(&annas_id);
+            let copy = changed(&signed, |json| {
+                json["id"] = json!(id);
+                json["rawId"] = json!(id);
+            });
+            (signed, copy)
+        };
+        // In a ceremony started for Mallory's passkey under that id, the copy is the answer
+        // of the stored passkey and is taken: the way of answering is a working one.
+        let (challenge, mallorys_ceremony) = anna
+            .webauthn
+            .start_passkey_authentication(std::slice::from_ref(&mallorys_copy))
+            .unwrap();
+        let (_, copy) = signed_and_copy(&challenge);
+        let stored = StoredPasskey {
+            user_id: "mallory".to_string(),
+            webauthn_user_id: Some(Uuid::new_v4()),
+            passkey: mallorys_copy.clone(),
+        };
+        let taken = accept_answer(&anna.webauthn, &copy, &mallorys_ceremony, "mallory", stored);
+        assert!(taken.is_some());
+        // In Anna's ceremony, against Anna's stored passkey, it is refused, also when it
+        // names Anna's user handle.
+        let (challenge, ceremony) = anna.start();
+        let (signed, copy) = signed_and_copy(&challenge);
+        assert!(anna.check(&copy, &ceremony, &anna.passkey).is_none());
+        let with_annas_handle = with_handle(&copy, anna.handle);
+        assert!(anna
+            .check(&with_annas_handle, &ceremony, &anna.passkey)
+            .is_none());
+        // Under its own id it is a credential the ceremony does not name.
+        assert!(anna.check(&signed, &ceremony, &mallorys).is_none());
+    }
+
+    /// A software authenticator that verifies its user (as a phone with a fingerprint does),
+    /// and its passkey as registered with the relying party of `origin`. For every unit test
+    /// that needs a stored passkey or an answer to an assertion.
+    pub(crate) fn software_passkey(webauthn: &Webauthn, origin: &Url) -> (SoftPasskey, Passkey) {
         let (challenge, state) = webauthn
             .start_passkey_registration(uuid::Uuid::new_v4(), "a@b.de", "a@b.de", None)
             .unwrap();
-        let credential = SoftPasskey::new(true)
-            .do_registration(Url::parse("https://queer-augsburg.de").unwrap(), challenge)
+        let mut authenticator = SoftPasskey::new(true);
+        let credential = authenticator
+            .do_registration(origin.clone(), challenge)
             .unwrap();
-        webauthn
+        let passkey = webauthn
             .finish_passkey_registration(&credential, &state)
-            .unwrap()
+            .unwrap();
+        (authenticator, passkey)
     }
 }

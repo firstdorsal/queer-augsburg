@@ -33,7 +33,6 @@ pub fn parse_config(text: &str) -> anyhow::Result<ServerConfig> {
     let config: ServerConfig = serde_yaml::from_str(text)?;
     check_ui_origin(&config.ui_origin)?;
     check_auth(&config.auth)?;
-    check_limits(&config.auth.limits)?;
     check_mail(&config.mail)?;
     if config.dev.log_mail && !config.dev.enabled {
         bail!("dev.logMail needs dev.enabled: the mail log is for a development server only");
@@ -136,21 +135,6 @@ fn check_auth(auth: &AuthConfig) -> anyhow::Result<()> {
                 );
             }
         }
-    }
-    Ok(())
-}
-
-/// One IPv6 site may use its whole passkey allowance without taking every member's passkey
-/// logins: the server's cap must be above what a site alone can start.
-fn check_limits(limits: &RateLimitConfig) -> anyhow::Result<()> {
-    let one_site =
-        u64::from(limits.passkey_steps_per_minute.get()) * u64::from(limits.site_factor.get());
-    if u64::from(limits.login_ceremonies_per_minute.get()) < one_site {
-        bail!(
-            "auth.limits.loginCeremoniesPerMinute must be at least passkeyStepsPerMinute × \
-             siteFactor ({one_site}): one IPv6 site alone would use up every member's passkey \
-             logins"
-        );
     }
     Ok(())
 }
@@ -315,13 +299,11 @@ pub struct RateLimitConfig {
     pub link_requests_per_minute: NonZeroU32,
     /// Looking at and using a link, together, per client and minute.
     pub link_uses_per_minute: NonZeroU32,
-    /// Steps of passkey ceremonies (start and finish, login and registration), per client and
-    /// minute.
+    /// Passkey steps of a session (the start and the finish of a registration, renaming,
+    /// deleting), per client and minute.
     pub passkey_steps_per_minute: NonZeroU32,
     /// Each of the three above for a whole IPv6 /48, as a multiple of one client's.
     pub site_factor: NonZeroU32,
-    /// Passkey login starts of the whole server per minute.
-    pub login_ceremonies_per_minute: NonZeroU32,
     /// Link mails of the whole server per minute…
     pub mails_per_minute: NonZeroU32,
     /// …and per hour.
@@ -339,7 +321,6 @@ impl Default for RateLimitConfig {
             link_uses_per_minute: above_zero(30),
             passkey_steps_per_minute: above_zero(20),
             site_factor: above_zero(3),
-            login_ceremonies_per_minute: above_zero(3000),
             mails_per_minute: above_zero(30),
             mails_per_hour: above_zero(200),
             member_mails_per_hour: above_zero(6),
@@ -600,8 +581,8 @@ mod tests {
         );
     }
 
-    /// `auth.limits` has today's values for every key it leaves out, refuses a zero, an
-    /// unknown key and a server cap one IPv6 site could use up alone.
+    /// `auth.limits` has today's values for every key it leaves out, and refuses a zero and
+    /// an unknown key.
     #[test]
     fn the_rate_limits_are_tunable_and_checked() {
         let limits = |block: &str| {
@@ -630,18 +611,15 @@ mod tests {
                 "auth.limits: unknown field `mailsPerDay`",
             ),
             ("{siteFactor: -1}", "auth.limits.siteFactor"),
+            // The cap of a login by passkey alone, which a release before this one accepts.
             (
-                "{passkeyStepsPerMinute: 100, siteFactor: 4, loginCeremoniesPerMinute: 399}",
-                "auth.limits.loginCeremoniesPerMinute must be at least",
+                "{loginCeremoniesPerMinute: 3000}",
+                "auth.limits: unknown field `loginCeremoniesPerMinute`",
             ),
         ] {
             let error = limits(block).unwrap_err().to_string();
             assert!(error.starts_with(starts), "{block}: {error}");
         }
-        assert!(limits(
-            "{passkeyStepsPerMinute: 100, siteFactor: 4, loginCeremoniesPerMinute: 400}"
-        )
-        .is_ok());
     }
 
     /// A key the auth block does not know stops the start instead of being ignored: a typo

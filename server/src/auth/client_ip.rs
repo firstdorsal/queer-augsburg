@@ -2,7 +2,7 @@
 //! the client is read from `X-Forwarded-For`, but only when the peer is one of
 //! `auth.trustedProxies`: anybody else could write any address there.
 
-use super::tokens::{hmac256, HmacPurpose};
+use super::tokens::hmac256;
 use axum::http::HeaderMap;
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv6Addr};
@@ -45,7 +45,7 @@ impl ClientKey {
             ClientKey::Address(address) => address.to_string(),
             ClientKey::UnknownBehindProxy => "unknown behind proxy".to_string(),
         };
-        hmac256(key, HmacPurpose::Requester, &[client.as_bytes()])
+        hmac256(key, &[client.as_bytes()])
     }
 }
 
@@ -199,15 +199,8 @@ mod tests {
             a.requester(&key),
             ClientKey::UnknownBehindProxy.requester(&key)
         );
-        // Hashed under its own purpose: never a decoy's value under the same key.
-        assert_eq!(
-            a.requester(&key),
-            hmac256(&key, HmacPurpose::Requester, &[b"198.51.100.7"])
-        );
-        assert_ne!(
-            a.requester(&key),
-            hmac256(&key, HmacPurpose::DecoyId, &[b"198.51.100.7"])
-        );
+        // The keyed hash of the address.
+        assert_eq!(a.requester(&key), hmac256(&key, &[b"198.51.100.7"]));
     }
 
     #[test]
