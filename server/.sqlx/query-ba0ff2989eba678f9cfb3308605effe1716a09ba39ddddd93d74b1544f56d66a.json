@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+  "query": "UPDATE magic_link_tokens SET consumed_at = $2 WHERE id = $1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "317ba86e539f135cbf5e23df73888e5106a42ed3ebbc25a54d7146f7843a9342"
+  "hash": "ba0ff2989eba678f9cfb3308605effe1716a09ba39ddddd93d74b1544f56d66a"
 }

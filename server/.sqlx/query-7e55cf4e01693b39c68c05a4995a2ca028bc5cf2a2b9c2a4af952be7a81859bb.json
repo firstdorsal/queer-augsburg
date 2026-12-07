@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, email, consumed_at, expires_at, voided_at,\n                login_needs_board(email) AS \"needs_board!\"\n            FROM magic_link_tokens WHERE token_hash = $1 FOR UPDATE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "email"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "consumed_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "consumed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "voided_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "voided_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "needs_board!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "7e55cf4e01693b39c68c05a4995a2ca028bc5cf2a2b9c2a4af952be7a81859bb"
+}

@@ -58,6 +58,7 @@ const session: SessionResponseBody = {
     user_id: "u1",
     email: "login@example.org",
     method: "MagicLink",
+    second_factor: null,
     created_at: Date.now(),
     expires_at: Date.now() + 1_000_000,
     recent_login_left_ms: 1_000

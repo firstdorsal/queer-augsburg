@@ -1,7 +1,7 @@
 // The start answers of the passkey ceremonies, checked before they reach the browser's
 // WebAuthn API (through @simplewebauthn/browser): these checks say that an answer is what the
-// browser can take. The generated types describe the options of both ceremonies and the start
-// answer of a registration; the start answer of an assertion has no generated type.
+// browser can take. The generated types describe the options and the start answers of both
+// ceremonies.
 import type { PasskeyAlgorithm } from "./apiTypes/PasskeyAlgorithm";
 import type { PasskeyAttestation } from "./apiTypes/PasskeyAttestation";
 import type { PasskeyCreationOptions } from "./apiTypes/PasskeyCreationOptions";
@@ -10,6 +10,8 @@ import type { PasskeyDescriptor } from "./apiTypes/PasskeyDescriptor";
 import type { PasskeyRegisterStartResponseBody } from "./apiTypes/PasskeyRegisterStartResponseBody";
 import type { PasskeyRequestOptions } from "./apiTypes/PasskeyRequestOptions";
 import type { PasskeyResidentKey } from "./apiTypes/PasskeyResidentKey";
+import type { PasskeySecondFactorStartResponseBody } from "./apiTypes/PasskeySecondFactorStartResponseBody";
+import type { PasskeyTransport } from "./apiTypes/PasskeyTransport";
 import type { PasskeyUserVerification } from "./apiTypes/PasskeyUserVerification";
 
 type Fields = Record<string, unknown>;
@@ -54,8 +56,22 @@ const isTimeout = (value: unknown): value is number =>
 
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 
+const isTransport = isOneOf<PasskeyTransport>({
+    usb: true,
+    nfc: true,
+    ble: true,
+    internal: true,
+    hybrid: true
+});
+
+const isTransports = (value: unknown): value is PasskeyTransport[] =>
+    Array.isArray(value) && value.every(isTransport);
+
 const isDescriptor = (value: unknown): value is PasskeyDescriptor =>
-    isObject(value) && value.type === "public-key" && isBase64Url(value.id);
+    isObject(value) &&
+    value.type === "public-key" &&
+    isBase64Url(value.id) &&
+    isOptional(value.transports, isTransports);
 
 const isDescriptors = (value: unknown): value is PasskeyDescriptor[] =>
     Array.isArray(value) && value.every(isDescriptor);
@@ -111,11 +127,9 @@ const isCeremonyId = (value: unknown): value is string => isString(value) && val
 /**
  * The start of an assertion: the ceremony to finish, and the options the browser gets, which
  * name at least one passkey (a request that names none would let the browser offer every
- * passkey of the site). The second step of the login calls it.
+ * passkey of the site). No page calls it: none starts the passkey step of a login.
  */
-export const isAssertionStart = (
-    body: unknown
-): body is { ceremony_id: string; options: PasskeyRequestOptions } =>
+export const isAssertionStart = (body: unknown): body is PasskeySecondFactorStartResponseBody =>
     isObject(body) &&
     isCeremonyId(body.ceremony_id) &&
     isRequestOptions(body.options) &&

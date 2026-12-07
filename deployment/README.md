@@ -1955,7 +1955,7 @@ tables (sessions, links, passkeys, account notices, ceremonies, the server's key
 functions and index, and its columns of `users` (login email, verification, creation, last
 login, passkey handle). The migration of the second factor, only when it was applied, which
 `abandon` tells by its table `totp_secrets` (its row cannot tell: like migration 2's it is
-parked by then, by the same "Going back" step 1 or by an earlier one): its function, that
+parked by then, by the same "Going back" step 1 or by an earlier one): its functions, that
 table with the keys of the Authenticator-Apps, and its type; its columns go with migration 2's
 tables. Anything else that depends on them fails the whole transaction.
 Afterwards the schema is the one of `0001` alone. It counts what it drops and
@@ -1998,19 +1998,31 @@ prints addresses (contact addresses, to your terminal):
 
 -   `bash deployment/own-auth/on-turing.sh login-support account <address>`: the account of a
     login address, or the member whose contact address it is (`account_needs_board`): user id,
-    verified or not, created, last login, live sessions, passkeys (id, name, created, last
+    verified or not, created, last login, its sessions, passkeys (id, name, created, last
     used), the links of the last day (created, used, expired, open) and the account notices not
-    mailed yet.
+    mailed yet. The sessions are counted as the server reads them: `<n> logins`. Of an account
+    that has a second factor, a session that proved none is no login although it has not
+    ended; each such session is named with its id, how it was made and when. The command
+    asks the database's `session_is_login()`, not the server that runs. A database that
+    never had the second factor's migration has no function and no such sessions: every
+    live one is a login. During a way back, the older server runs on a database that keeps
+    the function (only the migration's row is parked): it takes every live session for a
+    login, while this count is what the newer server reads after going forward. And
+    `delete-passkey` ends such sessions already then, which is the safe side.
 -   `bash deployment/own-auth/on-turing.sh login-support without-login-email`: users who matter
     (capabilities, approved members) without a login email (day step 8).
 -   `bash deployment/own-auth/on-turing.sh login-support revoke-sessions <user id>`: ends every
-    live session of the account; the next request is logged out, an open editor closes at the
-    server's next permission check.
+    live session of the account, under the account's row as the server's "überall abmelden"
+    does; the next request is logged out, an open editor closes at the server's next
+    permission check.
 -   `bash deployment/own-auth/on-turing.sh login-support delete-passkey <user id> <passkey id>`:
-    deletes one passkey (a lost device) as the server does when the member deletes it: it locks
-    the passkey first, so a login that checks the passkey at that moment finishes before, and
-    then ends the sessions that name the passkey, that one's included, and queues the
-    "Passkey … entfernt" mail.
+    deletes one passkey (a lost device) as the server's own delete does, with its locks: it
+    locks the passkey first, so a login that checks the passkey at that moment finishes
+    before, then the account. It ends the sessions that name the passkey, that login's
+    included, and the account's sessions that proved no second factor, which would be logins
+    again once the account's last second factor is gone; it prints how many of each and
+    queues the "Passkey … entfernt" mail. On a database without the second factor's migration
+    it ends the sessions that name the passkey only.
 -   `bash deployment/own-auth/on-turing.sh login-support delete-account <user id>`: the deletion
     the privacy notice promises on request for an account without membership. In one
     transaction: the `users` row with its sessions, passkeys, ceremonies and account notices,
@@ -2036,8 +2048,9 @@ prints addresses (contact addresses, to your terminal):
     `qa_app`'s database URL in the environment, never on the command line. The new address is
     unverified until the first link to it, links not yet used to the old address expire, and
     the old address gets a mail that the login email changed (from the server's next minute).
-    `--revoke-sessions` ends every session; `--remove-passkeys` deletes every passkey and the
-    sessions their logins made: both for an address someone else may control. It prints
+    `--revoke-sessions` ends every session; `--remove-passkeys` deletes every passkey, the
+    sessions whose logins proved one and those that proved no second factor: both for an
+    address someone else may control. It prints
     `LOGIN EMAIL CHANGED sessions_revoked=<n> passkeys_removed=<n> old_address_told=<yes|no …>`
     or `LOGIN EMAIL UNCHANGED …`; an address another account has, one that cannot receive our
     mail and an unknown user stop the step with nothing changed.
@@ -2141,10 +2154,13 @@ before:
     all), day step 4's question to `_sqlx_migrations`, `abandon` (afterwards the schema is the
     one of `0001` alone, object for object: with every migration applied, with the later rows
     parked before migration 2's, and with migration 2 alone), and login support on rows of
-    every kind, values that would break SQL included; also `delete-passkey` while a login that
-    checks the passkey holds its row, and `delete-account` on a member record of every status,
-    while a membership of the account is being saved, and while a login that checks the passkey
-    or a link login of the account holds its row.
+    every kind, values that would break SQL included (`account` and `delete-passkey` also with
+    migration 2 alone); also `revoke-sessions` while a registration of the account's first
+    passkey has marked its session and not yet ended the others, `delete-passkey` while a
+    login that proves the passkey holds its row, and `delete-account` on a member record of
+    every status, while a membership of the account is being saved, and while a login of the
+    account, with a passkey as second factor or by the link alone, holds its passkeys and its
+    link and has not taken the account's row yet.
 -   `deployment/tests/templates.sh`: the templates of this section; its rendered part needs
     mows-cli and is a merge precondition (`--render`). It also renders the tree production's
     files come from (`1f60178`) and stops on any difference O2's list above does not have.

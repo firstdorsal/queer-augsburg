@@ -160,6 +160,18 @@ pub fn verify(
         .filter(|step| last_used_step.is_none_or(|last| *step > last))
 }
 
+/// The code an Authenticator-App with `secret` shows at `now_ms`: the app's side of a login,
+/// for the tests of what takes a code.
+#[cfg(any(test, feature = "test-support"))]
+pub fn code_at(secret: &Secret, now_ms: i64) -> String {
+    let seconds = u64::try_from(now_ms.div_euclid(1000)).expect("a time since 1970");
+    builder(secret)
+        .build()
+        .expect("six digits, a 30 second step and a 20 byte secret are within RFC 6238")
+        .generate(seconds)
+        .to_string()
+}
+
 /// [`otpauth_url`] made no URL. The crate's own error quotes the account name, which is the
 /// login email and goes into no log; this one does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -469,6 +481,26 @@ mod tests {
         ] {
             assert!(parse_code(code).is_none(), "{code:?}");
         }
+    }
+
+    /// What the tests of the routes type as the app's code is what the app shows: the code of
+    /// the step of that moment, over the whole step.
+    #[test]
+    fn the_code_of_a_secret_at_a_time_is_the_code_of_that_step() {
+        for now in [
+            STEP * STEP_MS,
+            STEP * STEP_MS + 12_345,
+            (STEP + 1) * STEP_MS - 1,
+        ] {
+            assert_eq!(code_at(&RFC_SECRET, now), code_of(STEP), "{now}");
+            assert_eq!(verified(&code_at(&RFC_SECRET, now), now, None), Some(STEP));
+        }
+        assert_eq!(
+            code_at(&RFC_SECRET, (STEP + 1) * STEP_MS),
+            code_of(STEP + 1)
+        );
+        // RFC 6238, Appendix B.
+        assert_eq!(code_at(&RFC_SECRET, 59_000), "287082");
     }
 
     #[test]

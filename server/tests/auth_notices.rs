@@ -46,8 +46,8 @@ async fn a_hanging_notice_mail_does_not_hold_up_the_ceremony_purge() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "hang@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Eins", T0)
+    let (user_session, user, _) = session_of(db, "hang@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
@@ -75,15 +75,15 @@ async fn another_accounts_notice_goes_out_while_one_mail_hangs() {
         return;
     };
     let db = &test.db;
-    let (_, hanging, _) = session_of(db, "hang@example.org", T0).await;
-    let (_, other, _) = session_of(db, "other@example.org", T0).await;
-    db.register_passkey(&hanging, &software_passkey(), "Eins", T0)
+    let (hanging_session, hanging, _) = session_of(db, "hang@example.org", T0).await;
+    let (other_session, other, _) = session_of(db, "other@example.org", T0).await;
+    db.register_passkey(&hanging, hanging_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
     let timers = fast_minutes(&test);
     assert!(eventually(|| async { mailer.tries("hang@example.org") == 1 }).await);
-    db.register_passkey(&other, &software_passkey(), "Zwei", T0)
+    db.register_passkey(&other, other_session, &software_passkey(), "Zwei", T0)
         .await
         .unwrap()
         .unwrap();
@@ -115,8 +115,8 @@ async fn a_notice_mail_that_ran_out_of_time_is_tried_again_like_a_failed_one() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "slow@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Eins", T0)
+    let (user_session, user, _) = session_of(db, "slow@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
@@ -153,8 +153,8 @@ async fn a_notice_of_an_account_without_login_email_is_marked_and_never_sent() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "gone@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Eins", T0)
+    let (user_session, user, _) = session_of(db, "gone@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
@@ -196,8 +196,8 @@ async fn every_due_account_gets_its_notice_in_the_same_minute() {
     let db = &test.db;
     let mut users = Vec::new();
     for email in ["a@example.org", "b@example.org", "c@example.org"] {
-        let (_, user, _) = session_of(db, email, T0).await;
-        db.register_passkey(&user, &software_passkey(), "Eins", T0)
+        let (user_session, user, _) = session_of(db, email, T0).await;
+        db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
             .await
             .unwrap()
             .unwrap();
@@ -234,8 +234,8 @@ async fn a_notice_mail_that_keeps_failing_is_tried_less_often_and_given_up_after
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, GONE, T0).await;
-    db.register_passkey(&user, &software_passkey(), "Hintertür", T0)
+    let (user_session, user, _) = session_of(db, GONE, T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Hintertür", T0)
         .await
         .unwrap()
         .unwrap();
@@ -268,8 +268,8 @@ async fn a_notice_to_a_login_email_the_mailer_cannot_address_is_given_up_at_once
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "odd@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Eins", T0)
+    let (user_session, user, _) = session_of(db, "odd@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
@@ -300,8 +300,8 @@ async fn failed_notices_wait_the_longer_the_older_they_are_and_go_after_a_day() 
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "f@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Alt", T0)
+    let (user_session, user, _) = session_of(db, "f@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Alt", T0)
         .await
         .unwrap()
         .unwrap();
@@ -330,10 +330,16 @@ async fn failed_notices_wait_the_longer_the_older_they_are_and_go_after_a_day() 
         .is_empty());
     // A day after the first change, with a new one: the old one goes, the new one waits on.
     let day = T0 + NOTICE_GIVE_UP_MS;
-    db.register_passkey(&user, &software_passkey(), "Neu", day - MINUTE)
-        .await
-        .unwrap()
-        .unwrap();
+    db.register_passkey(
+        &user,
+        user_session,
+        &software_passkey(),
+        "Neu",
+        day - MINUTE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let taken = db.take_account_notices(&user, day).await.unwrap().unwrap();
     assert_eq!(taken.notices.len(), 2);
     assert_eq!(taken.retry_at(), day + NOTICE_RETRY_MAX_MS);
@@ -381,12 +387,12 @@ async fn passkey_notices_go_out_at_most_once_in_ten_minutes_and_none_is_lost() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "n@example.org", T0).await;
-    let (_, other, _) = session_of(db, "o@example.org", T0).await;
+    let (user_session, user, _) = session_of(db, "n@example.org", T0).await;
+    let (other_session, other, _) = session_of(db, "o@example.org", T0).await;
     let added = |at: i64, name: &'static str| {
         let user = user.clone();
         async move {
-            db.register_passkey(&user, &software_passkey(), name, at)
+            db.register_passkey(&user, user_session, &software_passkey(), name, at)
                 .await
                 .unwrap()
                 .unwrap()
@@ -404,22 +410,29 @@ async fn passkey_notices_go_out_at_most_once_in_ten_minutes_and_none_is_lost() {
     assert_eq!(db.take_account_notices(&user, T0).await.unwrap(), None);
     // Within the interval: written, but it waits.
     added(T0 + MINUTE, "Zweiter").await;
-    assert_eq!(
-        db.delete_passkey(&user, &passkey_id(&first.id), T0 + 2 * MINUTE)
-            .await
-            .unwrap()
-            .map(|deleted| deleted.name)
-            .as_deref(),
-        Some("Erster")
-    );
+    let deleted = db
+        .delete_passkey(
+            &user,
+            user_session,
+            &passkey_id(&first.info.id),
+            T0 + 2 * MINUTE,
+        )
+        .await;
+    assert_eq!(deleted.unwrap().unwrap().name, "Erster");
     let due = T0 + NOTICE_INTERVAL_MS;
     assert_eq!(db.take_account_notices(&user, due - 1).await.unwrap(), None);
     assert!(db.users_with_due_notices(due - 1).await.unwrap().is_empty());
     // Another account is not held back by this one.
-    db.register_passkey(&other, &software_passkey(), "Fremd", T0 + MINUTE)
-        .await
-        .unwrap()
-        .unwrap();
+    db.register_passkey(
+        &other,
+        other_session,
+        &software_passkey(),
+        "Fremd",
+        T0 + MINUTE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         db.users_with_due_notices(due - 1).await.unwrap(),
         std::slice::from_ref(&other)
@@ -461,11 +474,11 @@ async fn an_accounts_notices_to_two_recipients_are_two_mails_with_their_own_inte
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "alt@example.org", T0).await;
+    let (user_session, user, _) = session_of(db, "alt@example.org", T0).await;
     let added = |at: i64, name: &'static str| {
         let user = user.clone();
         async move {
-            db.register_passkey(&user, &software_passkey(), name, at)
+            db.register_passkey(&user, user_session, &software_passkey(), name, at)
                 .await
                 .unwrap()
                 .unwrap();
@@ -556,8 +569,8 @@ async fn a_passkey_notice_counts_as_mailed_only_once_its_mail_went_out() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "f@example.org", T0).await;
-    db.register_passkey(&user, &software_passkey(), "Hintertür", T0)
+    let (user_session, user, _) = session_of(db, "f@example.org", T0).await;
+    db.register_passkey(&user, user_session, &software_passkey(), "Hintertür", T0)
         .await
         .unwrap()
         .unwrap();
@@ -620,10 +633,16 @@ async fn a_passkey_notice_counts_as_mailed_only_once_its_mail_went_out() {
     assert_eq!(waiting().await, 0);
     let mailed_at: i64 = test.scalar("SELECT mailed_at FROM account_notices").await;
     assert_eq!(mailed_at, old);
-    db.register_passkey(&user, &software_passkey(), "Zweiter", old + MINUTE)
-        .await
-        .unwrap()
-        .unwrap();
+    db.register_passkey(
+        &user,
+        user_session,
+        &software_passkey(),
+        "Zweiter",
+        old + MINUTE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let due = old + NOTICE_INTERVAL_MS;
     assert_eq!(db.take_account_notices(&user, due - 1).await.unwrap(), None);
     assert!(db.take_account_notices(&user, due).await.unwrap().is_some());

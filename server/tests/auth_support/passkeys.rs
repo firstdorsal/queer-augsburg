@@ -114,29 +114,6 @@ pub async fn register(
     credential
 }
 
-/// Stands in for a login that checks a passkey, which no route performs in this commit: the
-/// commit of the verify flow replaces it with the real path. What it makes in that login's
-/// place: a session of `email` by a mailed link, whose row is then written as a login that
-/// proved the account's passkey `name` as its second factor writes it. Returns the cookie's
-/// value.
-pub async fn session_with_passkey(test: &AuthTest, email: &str, name: &str) -> String {
-    let cookie = test.login_by_link(email).await;
-    let hash = backend::auth::tokens::parse_token(&cookie).unwrap();
-    let marked = sqlx::query(
-        "UPDATE sessions s SET second_factor = 'Passkey', second_factor_at = s.created_at, \
-         credential_id = c._id FROM webauthn_credentials c \
-         WHERE s.token_hash = $1 AND c.user_id = s.user_id AND c.name = $2",
-    )
-    .bind(&hash[..])
-    .bind(name)
-    .execute(&test.db.pool)
-    .await
-    .unwrap()
-    .rows_affected();
-    assert_eq!(marked, 1, "the account has one passkey {name}");
-    cookie
-}
-
 /// A registration answer rewritten as a client of its own can send it: attestation "none" (no
 /// statement, nothing signed over the credential) and `claimed_id` as the credential id, in
 /// the authenticator data and in `id`/`rawId`. The public key stays the authenticator's, so it

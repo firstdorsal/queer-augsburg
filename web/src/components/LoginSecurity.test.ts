@@ -67,6 +67,7 @@ beforeEach(() => {
             user_id: "u1",
             email: "a@example.org",
             method,
+            second_factor: null,
             created_at: Date.now(),
             expires_at: Date.now() + AUTH_POLICY.session_idle_ms,
             recent_login_left_ms: recentLeft
@@ -477,6 +478,7 @@ describe("adding a passkey needs a recent login (server: reauth_required)", () =
                 user_id: "u1",
                 email: "a@example.org",
                 method: "MagicLink",
+                second_factor: null,
                 created_at: Date.now() - 60 * MINUTE - AUTH_POLICY.recent_login_ms + recentLeft,
                 expires_at: Date.now() + AUTH_POLICY.session_idle_ms,
                 recent_login_left_ms: recentLeft

@@ -1,8 +1,8 @@
 //! The rules of the login that the website states or follows: the lifetimes and the IPv6
-//! prefixes of the privacy notice, the passkey limits, the waits of the login page. The website
-//! imports them as `web/src/apiTypes/authPolicy.json`, of the type `AuthPolicy.ts` (ts-rs), so
-//! it never copies a number of the server. The rate limits' numbers are not here: they are
-//! `auth.limits` in the config, the same for every website build.
+//! prefixes of the privacy notice, the passkey limits, the limits on wrong second factors, the
+//! waits of the login page. The website imports them as `web/src/apiTypes/authPolicy.json`, of
+//! the type `AuthPolicy.ts` (ts-rs), so it never copies a number of the server. The rate limits'
+//! numbers are not here: they are `auth.limits` in the config, the same for every website build.
 
 use super::client_ip::{IPV6_CLIENT_PREFIX_BITS, IPV6_SITE_PREFIX_BITS};
 use super::cookie::SECURE_SESSION_COOKIE;
@@ -12,7 +12,8 @@ use super::{
     MAGIC_LINKS_PER_ADDRESS_HOUR, MAGIC_LINKS_PER_HOUR, MAGIC_LINK_COOLDOWN_MS,
     MAGIC_LINK_LIFETIME_MS, MAGIC_LINK_RETENTION_MS, MAX_PASSKEYS, MAX_PASSKEY_NAME_CHARS,
     NOTICE_GIVE_UP_MS, NOTICE_INTERVAL_MS, NOTICE_RETENTION_MS, PURGE_INTERVAL, RECENT_LOGIN_MS,
-    SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
+    SECOND_FACTOR_FAILURES_PER_LINK, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
+    TOTP_FAILURES_PER_WINDOW, TOTP_FAILURE_WINDOW_MS,
 };
 use serde::Serialize;
 use std::time::Duration;
@@ -49,9 +50,22 @@ pub struct AuthPolicy {
     /// How long an ended session's row stays.
     #[ts(type = "number")]
     pub ended_session_retention_ms: i64,
-    /// Adding a passkey needs a login at most this old.
+    /// Adding or removing a second factor needs a full login at most this old: the mailed
+    /// link, and the second factor if the account has one.
     #[ts(type = "number")]
     pub recent_login_ms: i64,
+    /// Wrong second factors given with one link (a refused passkey answer, a wrong code)
+    /// after which the link logs nobody in any more.
+    #[ts(type = "number")]
+    pub second_factor_failures_per_link: i64,
+    /// The wrong code of an account's Authenticator-App, counted over all its links, that
+    /// blocks its codes…
+    #[ts(type = "number")]
+    pub totp_failures_per_window: i64,
+    /// …for the rest of this time, which begins with the first wrong code. Only its end ends
+    /// the count, a right code does not.
+    #[ts(type = "number")]
+    pub totp_failure_window_ms: i64,
     /// How long a passkey ceremony (its challenge) lives.
     #[ts(type = "number")]
     pub ceremony_lifetime_ms: i64,
@@ -107,6 +121,9 @@ impl AuthPolicy {
             session_absolute_ms: SESSION_ABSOLUTE_MS,
             ended_session_retention_ms: ENDED_SESSION_RETENTION_MS,
             recent_login_ms: RECENT_LOGIN_MS,
+            second_factor_failures_per_link: i64::from(SECOND_FACTOR_FAILURES_PER_LINK),
+            totp_failures_per_window: i64::from(TOTP_FAILURES_PER_WINDOW),
+            totp_failure_window_ms: TOTP_FAILURE_WINDOW_MS,
             ceremony_lifetime_ms: CEREMONY_LIFETIME_MS,
             max_passkeys: MAX_PASSKEYS,
             max_passkey_name_chars: i64::try_from(MAX_PASSKEY_NAME_CHARS).expect("64 fits in i64"),
@@ -163,6 +180,9 @@ mod tests {
         assert_eq!(policy.magic_link_lifetime_ms, 10 * 60_000);
         assert_eq!(policy.magic_link_cooldown_ms, 60_000);
         assert_eq!(policy.recent_login_ms, 15 * 60_000);
+        assert_eq!(policy.second_factor_failures_per_link, 5);
+        assert_eq!(policy.totp_failures_per_window, 10);
+        assert_eq!(policy.totp_failure_window_ms, 24 * 3_600_000);
         assert_eq!(policy.max_passkey_name_chars, 64);
         assert_eq!(policy.housekeeping_interval_ms, 60_000);
         assert_eq!(policy.purge_interval_ms, 3_600_000);

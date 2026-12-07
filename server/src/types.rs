@@ -990,6 +990,13 @@ mod tests {
             PasskeyAttestation::Direct,
         ]);
         sent_as_typed(&[PasskeyCredentialType::PublicKey]);
+        sent_as_typed(&[
+            PasskeyTransport::Usb,
+            PasskeyTransport::Nfc,
+            PasskeyTransport::Ble,
+            PasskeyTransport::Internal,
+            PasskeyTransport::Hybrid,
+        ]);
     }
 
     /// ts-rs writes the file of every exported type and removes none: the file of a type
@@ -1226,7 +1233,8 @@ pub enum AuthErrorCode {
     NotFound,
     OriginRejected,
     Internal,
-    /// Adding a passkey needs a login of the last 15 minutes.
+    /// Adding or removing a second factor needs a full login of the last 15 minutes: the
+    /// mailed link, and the second factor if the account has one.
     ReauthRequired,
     /// The link's address is the contact address of a member whose account has no login
     /// email: the board sets it, a new empty account would split the member.
@@ -1234,6 +1242,14 @@ pub enum AuthErrorCode {
     /// The request is not one of the route: no JSON body of the route's shape, or no such
     /// route. A page of an older or newer web than the server sends it.
     InvalidRequest,
+    /// The link's account has a second factor, and the request proved none: the page asks
+    /// for the passkey or the code and sends the link again with it. The link stays usable.
+    SecondFactorRequired,
+    /// The passkey's answer or the code given with the link was not accepted. The link
+    /// stays usable until it has been refused too often (`link_void`).
+    SecondFactorRejected,
+    /// The link was given a wrong second factor too often and logs nobody in any more.
+    LinkVoid,
 }
 
 /// Error body of every route under `/api/auth/` and of the origin guard. `message` is German
@@ -1255,7 +1271,8 @@ pub struct MagicLinkRequestBody {
     pub redirect_to: Option<String>,
 }
 
-/// The token from the link's fragment (`#token=…`), for inspect and verify.
+/// The token from the link's fragment (`#token=…`), for looking at the link and for starting
+/// its passkey step.
 #[derive(TS, ToSchema)]
 #[ts(export, export_to = "../web/src/apiTypes/")]
 #[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
@@ -1271,6 +1288,44 @@ pub struct MagicLinkInspectResponseBody {
     pub email: String,
     /// `false`: opening the link creates the account.
     pub account_exists: bool,
+    /// What the account can prove after the link, one of which a login must: empty for an
+    /// account without a second factor, which the link alone logs in.
+    pub second_factors: Vec<SecondFactorKind>,
+}
+
+/// The link's token, and with it the second factor of an account that has one.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Clone)]
+pub struct MagicLinkVerifyRequestBody {
+    pub token: String,
+    /// Left out, or `null`, by an account without a second factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_factor: Option<SecondFactorBody>,
+}
+
+/// The second factor a login gives, exactly one of the two.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondFactorBody {
+    /// The code the Authenticator-App shows: six digits, spaces are ignored.
+    Totp(String),
+    Passkey(PasskeyAnswerBody),
+}
+
+/// A passkey's answer to the ceremony `POST /api/auth/passkey_second_factor_start/` started
+/// for the same link.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Clone)]
+pub struct PasskeyAnswerBody {
+    pub ceremony_id: String,
+    /// `AuthenticationResponseJSON` of `@simplewebauthn/browser`.
+    #[ts(type = "unknown")]
+    #[schema(value_type = Object)]
+    pub credential: serde_json::Value,
 }
 
 #[derive(TS, ToSchema)]
@@ -1281,6 +1336,17 @@ pub struct MagicLinkVerifyResponseBody {
     pub redirect_to: String,
     /// The account was created by this login.
     pub created: bool,
+}
+
+/// The start of the passkey step of a login: the ceremony the passkey's answer is sent back
+/// with (`PasskeyAnswerBody`), and the `publicKey` member of the WebAuthn request options, as
+/// `@simplewebauthn/browser` takes it (`optionsJSON`).
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct PasskeySecondFactorStartResponseBody {
+    pub ceremony_id: String,
+    pub options: PasskeyRequestOptions,
 }
 
 /// The start of a passkey registration: the ceremony to finish, and the `publicKey` member of
@@ -1334,7 +1400,9 @@ pub struct PasskeyCreationOptions {
     pub extensions: Option<PasskeyRegistrationExtensions>,
 }
 
-/// A credential named in a ceremony: its type and its id, without its transports.
+/// A credential named in a ceremony: its type and its id, and in an assertion the ways its
+/// authenticator can be reached, if the stored passkey has any (most have none: they are kept
+/// only from a registration whose attestation is checked).
 #[derive(TS, ToSchema)]
 #[ts(export, export_to = "../web/src/apiTypes/")]
 #[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
@@ -1342,6 +1410,23 @@ pub struct PasskeyDescriptor {
     #[serde(rename = "type")]
     pub type_: PasskeyCredentialType,
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<PasskeyTransport>>,
+}
+
+/// How an authenticator is reached (WebAuthn's `AuthenticatorTransport`), a hint for the
+/// browser. The website refuses a start whose passkeys name a value it does not know, so a
+/// value added here breaks the passkey step in every bundle from before it.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyTransport {
+    Usb,
+    Nfc,
+    Ble,
+    Internal,
+    Hybrid,
 }
 
 #[derive(TS, ToSchema)]
@@ -1501,14 +1586,18 @@ pub struct SessionResponseBody {
     /// The login email; `null` only if it was removed by hand after the login.
     pub email: Option<String>,
     pub method: SessionMethod,
+    /// What the session proved after the mailbox, at its login or by registering a passkey
+    /// later; `null`: nothing, which is a login while the account has no second factor, and
+    /// for the dev login.
+    pub second_factor: Option<SecondFactorKind>,
     #[ts(type = "number")]
     pub created_at: i64,
     /// When the session ends unless used before (sliding), never after its absolute end.
     #[ts(type = "number")]
     pub expires_at: i64,
     /// How much longer the login counts as recent, by the server's clock: until then, steps
-    /// that need a recent login (adding a passkey) work without logging in again. 0 once it
-    /// does not.
+    /// that need a recent login (adding or removing a second factor) work without logging in
+    /// again. 0 once it does not.
     #[ts(type = "number")]
     pub recent_login_left_ms: i64,
 }

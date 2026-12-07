@@ -18,10 +18,14 @@
 #   and with migration 2 alone (the second factor's migration never applied). It removes the
 #   rollout's dump of Interossea from the backup volume and names the dumps whose table of
 #   contents still has the own login's tables.
-# - login-support: account, without-login-email, revoke-sessions, delete-passkey (also while a
-#   login with the passkey holds its row) and delete-account (also while a login of the account
-#   holds its passkey or its link) on rows of every kind (a member record of every status keeps
-#   its account), values that would break SQL included.
+# - login-support: account, without-login-email, revoke-sessions (also while a registration of
+#   the account's first passkey has marked its session and not yet ended the others),
+#   delete-passkey (also while a login that proves the passkey holds its row) and
+#   delete-account (also while a login of the account holds its passkeys and its link and
+#   waits for nothing but the account's row) on rows of every kind (a member record of every
+#   status keeps its account), values that would break SQL included. account and
+#   delete-passkey also on a database with migration 2 alone, which has no
+#   session_is_login(): every live session is a login there.
 # Runs in the image of qa-pg (CI job test-deployment), or by hand from the repository root:
 #
 #     docker run --rm -v "$PWD":/src:ro postgres:18.6-alpine sh -c \
@@ -176,6 +180,8 @@ INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, la
     (sha256('s2'), 'u-anna', 'Passkey', 'pk-laptop', $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY),
     (sha256('s3'), 'u-anna', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY),
     (sha256('s4'), 'u-ben', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);
+INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor, second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at) VALUES
+    (sha256('s5'), 'u-anna', 'MagicLink', 'pk-laptop', 'Passkey', $NOW, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);
 INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, expires_at, consumed_at) VALUES
     (sha256('l1'), 'anna@example.org', '/', sha256('r'), $NOW - $HOUR, $NOW - $HOUR + 600000, $NOW - $HOUR + 1000),
     (sha256('l2'), 'anna@example.org', '/', sha256('r'), $NOW - 1000, $NOW + 599000, NULL),
@@ -196,7 +202,15 @@ fixtures
 # --- login-support ----------------------------------------------------------------------------
 step login-support account '  ANNA@example.org ' || fail "account: $(out)"
 grep -q '^    user u-anna, verified, created ' "$work/out" || fail "account did not find anna by her folded address: $(out)"
-grep -qx '    3' "$work/out" || fail "account did not count anna's three live sessions: $(out)"
+# Anna has two passkeys and an Authenticator-App: of her four live sessions the one that proved
+# a passkey is a login. The three from before she had a second factor are none, and are named.
+grep -qx '    1 logins' "$work/out" || fail "account did not count anna's one login: $(out)"
+[ "$(grep -cE '^    session [0-9]+ is live and no login: it proved no second factor, and the account has one \((Passkey|MagicLink), made ' "$work/out")" = 3 ] ||
+    fail "account did not name anna's three live sessions that are no login: $(out)"
+step login-support account ben@example.org || fail "account of ben: $(out)"
+grep -qx '    1 logins' "$work/out" || fail "account did not count the session of an account without a second factor as a login: $(out)"
+if grep -q 'no login' "$work/out"; then fail "account named a session of an account without a second factor as no login: $(out)"; fi
+step login-support account '  ANNA@example.org ' || fail "account: $(out)"
 grep -q '^    pk-phone "Telefon", created .*, last used never$' "$work/out" || fail "account did not list the passkeys: $(out)"
 grep -q '^    created .*, used ' "$work/out" && grep -q '^    created .*, open$' "$work/out" || fail "account did not list the day's links: $(out)"
 grep -q '^    PasskeyRemoved "Alt" at ' "$work/out" || fail "account did not list the waiting notices: $(out)"
@@ -213,31 +227,40 @@ step login-support account "x'); DROP TABLE users; --" || fail "account with quo
 step login-support without-login-email || fail "without-login-email: $(out)"
 grep -qx 'u-cara | Cara L | contact Cara@Example.org | capabilities {GetUsers}' "$work/out" || fail "without-login-email missed cara: $(out)"
 if grep -q 'u-dora' "$work/out"; then fail "without-login-email listed a pending member without capabilities"; fi
-pass "login-support: account (folded address, decomposed too, sessions, passkeys, links, notices; a member's contact address), without-login-email; quotes stay data"
+pass "login-support: account (folded address, decomposed too, logins and the live sessions that are none, passkeys, links, notices; a member's contact address), without-login-email; quotes stay data"
 
+# A passkey that is not the account's: refused, and nothing ends, neither a session that names
+# it nor one of the account that is no login.
+for refused in "u-ben pk-laptop" "u-anna pk-ben" "u-anna x'); DROP TABLE users; --"; do
+    if step login-support delete-passkey "${refused%% *}" "${refused#* }"; then fail "delete-passkey deleted a passkey that is not the user's ($refused)"; fi
+    grep -qF "STOP: user ${refused%% *} has no passkey ${refused#* }; nothing was changed" "$work/out" || fail "delete-passkey ($refused) did not say why: $(out)"
+done
+[ "$(count webauthn_credentials)" = 2 ] && [ "$(sql -c "SELECT count(*) FROM sessions WHERE revoked_at IS NOT NULL")" = 0 ] && [ "$(count account_notices)" = 3 ] ||
+    fail "a refused delete-passkey changed something"
+# Anna's phone goes: the session that names it ends, and with it her two other sessions that
+# proved no second factor. The one that proved the laptop's passkey stays.
 step login-support delete-passkey u-anna pk-phone || fail "delete-passkey: $(out)"
-grep -qx 'passkey deleted: "Telefon", sessions of its logins ended: 1; its mail goes out with the server'"'"'s next minute' "$work/out" ||
+grep -qx 'passkey deleted: "Telefon", sessions of its logins ended: 1, sessions that proved no second factor ended: 2; its mail goes out with the server'"'"'s next minute' "$work/out" ||
     fail "delete-passkey did not say what it did: $(out)"
 [ "$(sql -c "SELECT count(*) FROM webauthn_credentials WHERE _id = 'pk-phone'")" = 0 ] || fail "delete-passkey left the passkey"
-[ "$(sql -c "SELECT count(*) FROM sessions WHERE token_hash = sha256('s1') AND revoked_at IS NOT NULL")" = 1 ] || fail "delete-passkey did not end its session"
-[ "$(sql -c "SELECT count(*) FROM sessions WHERE revoked_at IS NOT NULL")" = 1 ] || fail "delete-passkey ended other sessions"
+[ "$(sql -c "SELECT string_agg(encode(token_hash, 'hex'), ',' ORDER BY id) FROM sessions WHERE revoked_at IS NOT NULL")" = "$(sql -c "SELECT concat_ws(',', encode(sha256('s1'), 'hex'), encode(sha256('s2'), 'hex'), encode(sha256('s3'), 'hex'))")" ] ||
+    fail "delete-passkey did not end exactly the passkey's session and anna's sessions that are no login"
 [ "$(sql -c "SELECT count(*) FROM account_notices WHERE kind = 'PasskeyRemoved' AND detail = 'Telefon' AND mailed_at IS NULL")" = 1 ] ||
     fail "delete-passkey queued no notice"
-if step login-support delete-passkey u-ben pk-laptop; then fail "delete-passkey deleted another user's passkey"; fi
-grep -q '^STOP: user u-ben has no passkey pk-laptop; nothing was changed' "$work/out" || fail "delete-passkey did not say why: $(out)"
-[ "$(sql -c "SELECT count(*) FROM webauthn_credentials WHERE _id = 'pk-laptop'")" = 1 ] || fail "a refused delete-passkey deleted something"
+step login-support account anna@example.org || fail "account after delete-passkey: $(out)"
+grep -qx '    1 logins' "$work/out" && ! grep -q 'no login' "$work/out" || fail "account after delete-passkey: not one login and nothing else live: $(out)"
 step login-support revoke-sessions u-anna || fail "revoke-sessions: $(out)"
-grep -qx 'sessions ended: 2' "$work/out" || fail "revoke-sessions did not end anna's two live sessions: $(out)"
+grep -qx 'sessions ended: 1' "$work/out" || fail "revoke-sessions did not end anna's one live session: $(out)"
 [ "$(sql -c "SELECT count(*) FROM sessions WHERE user_id = 'u-ben' AND revoked_at IS NULL")" = 1 ] || fail "revoke-sessions ended ben's session"
 if step login-support revoke-sessions nobody; then fail "revoke-sessions took an unknown user"; fi
 if step login-support frobnicate; then fail "login-support took an unknown command"; fi
 grep -q "^STOP: unknown command 'frobnicate'" "$work/out" || fail "login-support did not name the unknown command: $(out)"
 if step login-support account; then fail "account without an address"; fi
-pass "login-support: delete-passkey (its sessions ended, the notice queued, another user's refused), revoke-sessions, refusals"
+pass "login-support: delete-passkey (its sessions and the account's sessions that are no login ended, the notice queued; another user's refused with nothing changed), revoke-sessions, refusals"
 
-# A login that checks the passkey while delete-passkey runs: the login holds the passkey's row
-# while it verifies, then makes its session. That session must end with the passkey, not stay
-# live with its credential_id set to null by the delete.
+# A login that proves the passkey as its second factor while delete-passkey runs: the login
+# holds the passkey's row from its first statement on, then makes its session. That session
+# must end with the passkey, not stay live with its credential_id set to null by the delete.
 sql <<SQL
 INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES ('u-eva', '{}', 'eva@example.org', $NOW, $NOW);
 INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) VALUES
@@ -272,16 +295,64 @@ racing() {
     wait "$other" || fail "the racing transaction failed: $(cat "$work/other.out")"
     wait "$step_pid"
 }
-racing "SELECT 'login holds the passkey' FROM webauthn_credentials WHERE _id = 'pk-eva' FOR UPDATE;" \
-    "INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
-        VALUES (sha256('thief'), 'u-eva', 'Passkey', 'pk-eva', $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);
-     UPDATE webauthn_credentials SET last_used_at = $NOW WHERE _id = 'pk-eva';" \
+# The statements of the server's login by link with a passkey as second factor
+# (`DB::login_with_magic_link`), in the order of their locks: the account's passkeys in the
+# order of their ids and the row of its Authenticator-App, the advisory lock of the address,
+# the link; then the account, and under it the ceremony taken, the passkey's use, the link used
+# up, the login time and the session. In two parts, cut where a login can be while another
+# transaction runs: it holds everything up to its link and has not asked for the account's row.
+# A step that took the account's row before one of the login's locks would get it then, and
+# deadlock with the login once that asks for it.
+link_login_locks() { # <login email> <link>
+    echo "SELECT 'the passkeys' FROM webauthn_credentials WHERE user_id = (SELECT _id FROM users WHERE email = '$1') ORDER BY _id FOR UPDATE;
+        SELECT 'the app' FROM totp_secrets WHERE user_id = (SELECT _id FROM users WHERE email = '$1') FOR UPDATE;
+        SELECT pg_advisory_xact_lock(hashtextextended('magic_link:' || '$1', 0));
+        SELECT 'the link' FROM magic_link_tokens WHERE token_hash = sha256('$2') FOR UPDATE;"
+}
+link_login_account() { # <login email>
+    echo "SELECT 'the account' FROM users WHERE email = '$1' FOR UPDATE;"
+}
+link_login_with_passkey() { # <user id> <passkey id> <link> <session>: the link's ceremony goes, if it has one
+    echo "DELETE FROM webauthn_ceremonies WHERE magic_link_token_id = (SELECT id FROM magic_link_tokens WHERE token_hash = sha256('$3'));
+        UPDATE webauthn_credentials SET last_used_at = $NOW WHERE _id = '$2';
+        UPDATE magic_link_tokens SET consumed_at = $NOW WHERE token_hash = sha256('$3');
+        UPDATE users SET last_login_at = $NOW WHERE _id = '$1';
+        INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor, second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+            VALUES (sha256('$4'), '$1', 'MagicLink', '$2', 'Passkey', $NOW, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);"
+}
+sql -c "INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, expires_at) VALUES (sha256('eva-race'), 'eva@example.org', '/', sha256('r'), $NOW - 1000, $NOW + 599000)"
+racing "$(link_login_locks eva@example.org eva-race)" "$(link_login_account eva@example.org) $(link_login_with_passkey u-eva pk-eva eva-race thief)" \
     login-support delete-passkey u-eva pk-eva || fail "delete-passkey racing a login: $(out)"
-grep -qx 'passkey deleted: "Eva Telefon", sessions of its logins ended: 1; its mail goes out with the server'"'"'s next minute' "$work/out" ||
+grep -qx 'passkey deleted: "Eva Telefon", sessions of its logins ended: 1, sessions that proved no second factor ended: 0; its mail goes out with the server'"'"'s next minute' "$work/out" ||
     fail "delete-passkey did not count the session of the login it waited for: $(out)"
 [ "$(sql -c "SELECT count(*) FROM sessions WHERE token_hash = sha256('thief') AND revoked_at IS NOT NULL")" = 1 ] ||
     fail "the session of a login racing delete-passkey stayed live: $(sql -c "SELECT revoked_at, credential_id FROM sessions WHERE token_hash = sha256('thief')")"
+sql -c "DELETE FROM magic_link_tokens WHERE token_hash = sha256('eva-race')"
 pass "login-support: delete-passkey waits for a login with the passkey and ends the session it made"
+
+# The account's first passkey is registered while revoke-sessions runs. The registration
+# (`DB::register_passkey`) holds the account's row, has marked its own session and then ends
+# the account's other sessions. revoke-sessions must wait for the account's row: writing the
+# sessions without it, it would hold the others and wait for the marked one, while the
+# registration waits for the others. The marked session is the one a scan of the table comes
+# to last, so that a revoke-sessions without the account's row holds the others by then.
+sql <<SQL
+INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES ('u-pia', '{}', 'pia@example.org', $NOW, $NOW);
+INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at) VALUES
+    (sha256('p1'), 'u-pia', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY),
+    (sha256('p2'), 'u-pia', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY),
+    (sha256('p3'), 'u-pia', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);
+SQL
+racing "SELECT 'the account' FROM users WHERE _id = 'u-pia' FOR UPDATE;
+     INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) VALUES ('pk-pia', 'u-pia', '\\x08080808080808080808080808080808', '{}', 'Pia Telefon', $NOW);
+     UPDATE sessions SET second_factor = 'Passkey', second_factor_at = $NOW, credential_id = 'pk-pia'
+        WHERE id = (SELECT id FROM sessions WHERE user_id = 'u-pia' ORDER BY ctid DESC LIMIT 1);" \
+    "UPDATE sessions s SET revoked_at = $NOW WHERE s.user_id = 'u-pia' AND session_live(s, $NOW) AND NOT session_is_login(s, $NOW);" \
+    login-support revoke-sessions u-pia || fail "revoke-sessions racing the registration of a first passkey: $(out)"
+grep -qx 'sessions ended: 1' "$work/out" || fail "revoke-sessions did not end the one session the registration left: $(out)"
+[ "$(sql -c "SELECT count(*) FROM sessions WHERE user_id = 'u-pia' AND revoked_at IS NULL")" = 0 ] || fail "revoke-sessions racing a registration left a session live"
+sql -c "DELETE FROM users WHERE _id = 'u-pia'"
+pass "login-support: revoke-sessions waits for a registration of the account's first passkey instead of deadlocking with it"
 
 # delete-account: an account without a member record and capabilities goes with every row of it
 # and the links to its login email; nothing else changes. Eva has, besides the passkey left and
@@ -346,45 +417,48 @@ grep -qE "^STOP: user u-gus has a member record \(Pending\): $RUNNING" "$work/ou
 sql -c "DELETE FROM users WHERE _id = 'u-gus'"
 pass "login-support: delete-account removes the account with every row of it and the links to its login email; a member record of any status (named: running, ended, none; also one saved meanwhile), capabilities and unknown users are refused"
 
-# A login of the account that runs while delete-account runs: a login that checks the passkey
-# holds it while it verifies, a link login its link, and each then writes the users row and
-# makes its session. delete-account must wait for the login (holding the users row first, the
-# two would wait for each other and Postgres would end one with "deadlock detected"), and the
-# session goes with the account.
+# A login of the account that runs while delete-account runs: it holds the account's passkeys
+# and its link, in that order, and then takes the users row, writes it and makes its session,
+# with a passkey as second factor (it takes the ceremony of its link) or, for an account
+# without one, by the link alone. delete-account must wait for the login at one of the locks
+# the login holds (holding the users row first, the two would wait for each other and
+# Postgres would end one with "deadlock detected"), and the session goes with the account.
 sql <<SQL
 INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES
     ('u-lea', '{}', 'lea@example.org', $NOW, $NOW), ('u-mo', '{}', 'mo@example.org', NULL, $NOW);
 INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) VALUES
     ('pk-lea', 'u-lea', '\\x05050505050505050505050505050505', '{}', 'Lea Telefon', $NOW - $DAY);
 INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, expires_at, consumed_at) VALUES
+    (sha256('ll'), 'lea@example.org', '/', sha256('r'), $NOW - 1000, $NOW + 599000, NULL),
     (sha256('lm'), 'mo@example.org', '/', sha256('r'), $NOW - 1000, $NOW + 599000, NULL);
+INSERT INTO webauthn_ceremonies (_id, kind, user_id, magic_link_token_id, state, created_at, expires_at)
+    SELECT 'c-lea', 'Authentication', 'u-lea', id, '{}', $NOW, $NOW + 360000 FROM magic_link_tokens WHERE token_hash = sha256('ll');
 SQL
 rows_of() { # <user id> <login email>: how many rows of the account and links to its address are left
     sql -c "SELECT (SELECT count(*) FROM users WHERE _id = '$1') + (SELECT count(*) FROM sessions WHERE user_id = '$1')
         + (SELECT count(*) FROM webauthn_credentials WHERE user_id = '$1') + (SELECT count(*) FROM magic_link_tokens WHERE email = '$2')"
 }
 others=$(sql -c "SELECT concat_ws(' ', (SELECT count(*) FROM users), (SELECT count(*) FROM sessions), (SELECT count(*) FROM webauthn_credentials), (SELECT count(*) FROM magic_link_tokens))")
-racing "SELECT 'login holds the passkey' FROM webauthn_credentials WHERE _id = 'pk-lea' FOR UPDATE;" \
-    "UPDATE webauthn_credentials SET last_used_at = $NOW WHERE _id = 'pk-lea';
-     UPDATE users SET last_login_at = $NOW WHERE _id = 'u-lea';
-     INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
-        VALUES (sha256('lea-login'), 'u-lea', 'Passkey', 'pk-lea', $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);" \
-    login-support delete-account u-lea || fail "delete-account racing a passkey login: $(out)"
-grep -qx 'deleted: 1 sessions, 1 passkeys, 0 ceremonies, 0 account notices, 0 links' "$work/out" ||
-    fail "delete-account did not count the session of the passkey login it waited for: $(out)"
-[ "$(rows_of u-lea lea@example.org)" = 0 ] || fail "delete-account racing a passkey login left rows of the account"
-racing "UPDATE magic_link_tokens SET consumed_at = $NOW WHERE token_hash = sha256('lm') AND consumed_at IS NULL;" \
-    "UPDATE users SET email_verified_at = $NOW, last_login_at = $NOW WHERE _id = 'u-mo';
+racing "$(link_login_locks lea@example.org ll)" "$(link_login_account lea@example.org) $(link_login_with_passkey u-lea pk-lea ll lea-login)" \
+    login-support delete-account u-lea || fail "delete-account racing a login with a passkey: $(out)"
+grep -qx 'deleted: 1 sessions, 1 passkeys, 0 ceremonies, 0 account notices, 1 links' "$work/out" ||
+    fail "delete-account did not count the session of the login with a passkey it waited for: $(out)"
+[ "$(rows_of u-lea lea@example.org)" = 0 ] && [ "$(sql -c "SELECT count(*) FROM webauthn_ceremonies WHERE _id = 'c-lea'")" = 0 ] ||
+    fail "delete-account racing a login with a passkey left rows of the account"
+racing "$(link_login_locks mo@example.org lm)" \
+    "$(link_login_account mo@example.org)
+     UPDATE magic_link_tokens SET consumed_at = $NOW WHERE token_hash = sha256('lm');
+     UPDATE users SET email_verified_at = $NOW, last_login_at = $NOW WHERE _id = 'u-mo';
      INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
         VALUES (sha256('mo-login'), 'u-mo', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);" \
-    login-support delete-account u-mo || fail "delete-account racing a link login: $(out)"
+    login-support delete-account u-mo || fail "delete-account racing a login by the link alone: $(out)"
 grep -qx 'deleted: 1 sessions, 0 passkeys, 0 ceremonies, 0 account notices, 1 links' "$work/out" ||
-    fail "delete-account did not count the session of the link login it waited for: $(out)"
-[ "$(rows_of u-mo mo@example.org)" = 0 ] || fail "delete-account racing a link login left rows of the account"
-# Before the races: two users, one passkey and one link more than now, and no session of theirs.
-[ "$(sql -c "SELECT concat_ws(' ', (SELECT count(*) FROM users) + 2, (SELECT count(*) FROM sessions), (SELECT count(*) FROM webauthn_credentials) + 1, (SELECT count(*) FROM magic_link_tokens) + 1)")" = "$others" ] ||
+    fail "delete-account did not count the session of the login by the link alone it waited for: $(out)"
+[ "$(rows_of u-mo mo@example.org)" = 0 ] || fail "delete-account racing a login by the link alone left rows of the account"
+# Before the races: two users, one passkey and two links more than now, and no session of theirs.
+[ "$(sql -c "SELECT concat_ws(' ', (SELECT count(*) FROM users) + 2, (SELECT count(*) FROM sessions), (SELECT count(*) FROM webauthn_credentials) + 1, (SELECT count(*) FROM magic_link_tokens) + 2)")" = "$others" ] ||
     fail "delete-account racing a login changed other rows"
-pass "login-support: delete-account waits for a passkey login and for a link login of the account, and their sessions go with it"
+pass "login-support: delete-account waits for a login with a passkey and for a login by the link alone of the account, and their sessions go with it"
 
 # --- "Going back" step 1 and "Forward again" ---------------------------------------------------
 table_versions() { sql -c "SELECT coalesce(string_agg(version::text, ',' ORDER BY version), '') FROM _sqlx_migrations"; }
@@ -402,7 +476,7 @@ keys=$(count auth_keys)
 rows_before=$(table_rows)
 step back1-old-server || fail "going back step 1: $(out)"
 last_line_is "$work/out" "OLD SERVER LISTENING" || fail "going back step 1 did not end on its line: $(out)"
-grep -qx 'own login deleted: 4 sessions, 3 links, 1 ceremonies, 2 account notices (mailed, or older than a day)' "$work/out" ||
+grep -qx 'own login deleted: 5 sessions, 3 links, 1 ceremonies, 2 account notices (mailed, or older than a day)' "$work/out" ||
     fail "going back step 1 did not delete and count as expected: $(out)"
 for table in sessions magic_link_tokens webauthn_ceremonies; do [ "$(count "$table")" = 0 ] || fail "going back left rows in $table"; done
 [ "$(sql -c "SELECT string_agg(detail, ',' ORDER BY detail) FROM account_notices")" = "Alt,Telefon" ] ||
@@ -566,6 +640,27 @@ sql -c "DELETE FROM users WHERE _id = 'u-nora'"
 # to drop or to count.
 again 2
 [ "$(sql -c "SELECT to_regclass('public.totp_secrets') IS NULL")" = t ] || fail "the second factor's table is there with migration 2 alone"
+# login-support on this database, which has no session_is_login(): every live session is a
+# login, and delete-passkey ends the sessions of the passkey and no other.
+sql <<SQL
+INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES ('u-otto', '{}', 'otto@example.org', $NOW, $NOW);
+INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) VALUES
+    ('pk-otto', 'u-otto', '\\x06060606060606060606060606060606', '{}', 'Otto Telefon', $NOW - $DAY),
+    ('pk-otto-key', 'u-otto', '\\x07070707070707070707070707070707', '{}', 'Otto Schlüssel', $NOW - $DAY);
+INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at) VALUES
+    (sha256('o1'), 'u-otto', 'Passkey', 'pk-otto', $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY),
+    (sha256('o2'), 'u-otto', 'MagicLink', NULL, $NOW, $NOW, $NOW + $DAY, $NOW + 2 * $DAY);
+SQL
+step login-support account otto@example.org || fail "account with migration 2 alone: $(out)"
+grep -qx '    2 logins' "$work/out" && ! grep -q 'no login' "$work/out" || fail "account with migration 2 alone did not count every live session as a login: $(out)"
+step login-support delete-passkey u-otto pk-otto || fail "delete-passkey with migration 2 alone: $(out)"
+grep -qx 'passkey deleted: "Otto Telefon", sessions of its logins ended: 1; its mail goes out with the server'"'"'s next minute' "$work/out" ||
+    fail "delete-passkey with migration 2 alone did not say what it did: $(out)"
+[ "$(sql -c "SELECT string_agg(encode(token_hash, 'hex'), ',') FROM sessions WHERE revoked_at IS NOT NULL")" = "$(sql -c "SELECT encode(sha256('o1'), 'hex')")" ] ||
+    fail "delete-passkey with migration 2 alone did not end exactly the passkey's session"
+[ "$(count webauthn_credentials)" = 1 ] || fail "delete-passkey with migration 2 alone did not delete the passkey alone"
+sql -c "DELETE FROM users WHERE _id = 'u-otto'"
+pass "login-support with migration 2 alone (no session_is_login): account counts every live session as a login, delete-passkey ends the passkey's sessions"
 step back1-old-server || fail "going back with migration 2 alone: $(out)"
 [ "$(table_versions)" = 1 ] && [ "$(cd "$W" && echo sqlx-*.row)" = sqlx-0002.row ] || fail "going back with migration 2 alone did not park its row alone: $(cd "$W" && echo sqlx-*)"
 abandoned "migration 2 alone" "dropped: 0 login emails, 0 passkeys, 0 sessions, 0 links, and every table, type and users column of the own login's migrations"

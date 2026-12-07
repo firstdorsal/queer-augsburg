@@ -21,6 +21,8 @@ use tokio_tungstenite::tungstenite::Message;
 mod auth_support;
 mod db_support;
 mod drop_guard;
+use auth_support::passkeys::{authenticator, next_peer, register};
+use auth_support::second_factor::{passkey_step, session_without_second_factor, verify_call};
 use auth_support::{AuthTest, Call, COOKIE, UI_ORIGIN};
 
 /// How fast a pushed logout must reach the socket.
@@ -217,18 +219,78 @@ async fn a_new_login_in_the_same_browser_closes_the_editor_of_the_old_session() 
         closed_with(&mut socket, Duration::from_millis(300)).await,
         None
     );
-    let sent = test.link_mails().len();
-    test.call(Call::post(
-        "/api/auth/magic_link_request/",
-        json!({"email": "anna@example.org", "redirect_to": null}),
-    ))
-    .await;
-    let token = test.link_token(sent + 1);
+    let token = test.link_for("anna@example.org").await;
     let answer = test
         .call(Call::post("/api/auth/magic_link_verify/", json!({"token": token})).cookie(&old))
         .await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
     assert_eq!(closed_with(&mut socket, PUSHED).await, Some(CLOSE_SESSION));
+
+    // The same for a login with a second factor: the new session registers a passkey, and
+    // the next link is used in its browser with that passkey.
+    let old = answer.session_cookie().unwrap();
+    let mut key = authenticator();
+    register(&test, &old, &mut key, "Handy").await;
+    let mut socket = open(address, &document, Some(&old)).await.unwrap();
+    let token = test.link_for("anna@example.org").await;
+    let proof = passkey_step(&test, &token, &mut key).await;
+    // A refused try leaves the editor open.
+    let refused = test
+        .call(verify_call(&token, None).cookie(&old).peer(&next_peer()))
+        .await;
+    assert_eq!(refused.code(), "second_factor_required");
+    assert_eq!(
+        closed_with(&mut socket, Duration::from_millis(300)).await,
+        None
+    );
+    let answer = test
+        .call(
+            verify_call(&token, Some(proof))
+                .cookie(&old)
+                .peer(&next_peer()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(closed_with(&mut socket, PUSHED).await, Some(CLOSE_SESSION));
+    test.drop().await;
+}
+
+/// An account's first passkey ends its other sessions, which proved no second factor: an
+/// editor open on one of them closes at once, the one of the session that registered the
+/// passkey stays open. A session that proved none opens no editor while the account has the
+/// passkey.
+#[tokio::test]
+async fn the_first_passkey_closes_the_editors_of_the_accounts_other_sessions() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let address = serve(&test).await;
+    let document = test
+        .db
+        .create_document("# Protokoll", vec![], "x")
+        .await
+        .unwrap()
+        ._id;
+    let registering = editor(&test, "anna@example.org").await;
+    let elsewhere = test.login_by_link("anna@example.org").await;
+    let mut stays = open(address, &document, Some(&registering)).await.unwrap();
+    let mut closes = open(address, &document, Some(&elsewhere)).await.unwrap();
+    register(&test, &registering, &mut authenticator(), "Handy").await;
+    assert_eq!(closed_with(&mut closes, PUSHED).await, Some(CLOSE_SESSION));
+    assert_eq!(
+        closed_with(&mut stays, Duration::from_millis(300)).await,
+        None
+    );
+    assert_eq!(
+        open(address, &document, Some(&elsewhere)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let unproven =
+        session_without_second_factor(&test, "anna@example.org", "MagicLink", None).await;
+    assert_eq!(
+        open(address, &document, Some(&unproven)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
     test.drop().await;
 }
 

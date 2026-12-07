@@ -25,7 +25,9 @@ use crate::methods::auth_dev::dev_login;
 use crate::methods::auth_legacy::{
     create_own_user, get_assertion_validity_seconds, get_session_cookie,
 };
-use crate::methods::auth_magic_link::{magic_link_inspect, magic_link_request, magic_link_verify};
+use crate::methods::auth_magic_link::{
+    magic_link_inspect, magic_link_request, magic_link_verify, passkey_second_factor_start,
+};
 use crate::methods::auth_passkeys::{
     passkey_delete, passkey_register_finish, passkey_register_start, passkey_rename, passkeys,
 };
@@ -88,6 +90,7 @@ use crate::types::AuthErrorCode;
         crate::methods::auth_magic_link::magic_link_request,
         crate::methods::auth_magic_link::magic_link_inspect,
         crate::methods::auth_magic_link::magic_link_verify,
+        crate::methods::auth_magic_link::passkey_second_factor_start,
         crate::methods::auth_passkeys::passkeys,
         crate::methods::auth_passkeys::passkey_register_start,
         crate::methods::auth_passkeys::passkey_register_finish,
@@ -162,11 +165,16 @@ use crate::types::AuthErrorCode;
         crate::types::MagicLinkRequestBody,
         crate::types::MagicLinkTokenBody,
         crate::types::MagicLinkInspectResponseBody,
+        crate::types::MagicLinkVerifyRequestBody,
+        crate::types::SecondFactorBody,
+        crate::types::PasskeyAnswerBody,
         crate::types::MagicLinkVerifyResponseBody,
+        crate::types::PasskeySecondFactorStartResponseBody,
         crate::types::PasskeyRegisterStartResponseBody,
         crate::types::PasskeyRequestOptions,
         crate::types::PasskeyCreationOptions,
         crate::types::PasskeyDescriptor,
+        crate::types::PasskeyTransport,
         crate::types::PasskeyCredentialType,
         crate::types::PasskeyUserVerification,
         crate::types::PasskeyRelyingParty,
@@ -179,6 +187,7 @@ use crate::types::AuthErrorCode;
         crate::types::PasskeyCredentialProtection,
         crate::types::PasskeyRegisterFinishRequestBody,
         crate::types::SessionMethod,
+        crate::types::SecondFactorKind,
         crate::types::SessionResponseBody,
         crate::types::PasskeyInfo,
         crate::types::PasskeysResponseBody,
@@ -196,7 +205,7 @@ use crate::types::AuthErrorCode;
         (name = "members", description = "Member management endpoints"),
         (name = "email", description = "Email sending endpoints"),
         (name = "documents", description = "Internal documents for members"),
-        (name = "auth", description = "Login by mailed link, sessions, passkeys"),
+        (name = "auth", description = "Login by mailed link and second factor, sessions, passkeys"),
     )
 )]
 pub struct ApiDoc;
@@ -260,6 +269,10 @@ pub fn build(state: AppState) -> Router {
         .route(
             "/magic_link_verify/",
             limited(post(magic_link_verify), Limit::LinkUse),
+        )
+        .route(
+            "/passkey_second_factor_start/",
+            limited(post(passkey_second_factor_start), Limit::LinkUse),
         )
         .route("/session/", get(session))
         .route("/logout/", post(logout))
@@ -389,6 +402,7 @@ mod tests {
             "/api/auth/magic_link_request/",
             "/api/auth/magic_link_inspect/",
             "/api/auth/magic_link_verify/",
+            "/api/auth/passkey_second_factor_start/",
             "/api/auth/session/",
             "/api/auth/logout/",
             "/api/auth/logout_all/",
@@ -409,6 +423,13 @@ mod tests {
             "AuthErrorBody",
             "AuthErrorCode",
             "SessionResponseBody",
+            "SecondFactorKind",
+            "MagicLinkInspectResponseBody",
+            "MagicLinkVerifyRequestBody",
+            "SecondFactorBody",
+            "PasskeyAnswerBody",
+            "PasskeySecondFactorStartResponseBody",
+            "PasskeyTransport",
             "PasskeyRegisterStartResponseBody",
             "PasskeyRequestOptions",
             "PasskeyCreationOptions",
@@ -444,6 +465,7 @@ mod tests {
                 "/api/auth/passkey_register_finish/",
                 "/api/auth/passkey_register_start/",
                 "/api/auth/passkey_rename/",
+                "/api/auth/passkey_second_factor_start/",
                 "/api/auth/passkeys/",
                 "/api/auth/session/",
             ]

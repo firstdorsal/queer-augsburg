@@ -1,5 +1,6 @@
-//! The own login: a link mailed to the login email makes a session in Postgres, which the
-//! cookie `__Host-qa_session` names (`cookie.rs`).
+//! The own login: a link mailed to the login email, and after it the second factor of an
+//! account that has one (a passkey, or a code of its Authenticator-App), make a session in
+//! Postgres, which the cookie `__Host-qa_session` names (`cookie.rs`).
 //!
 //! The handlers are in `methods/auth_*.rs`, their shared parts in `http.rs`, every query in
 //! `store.rs`. Nothing here logs an address, a token or a cookie: ids and counts only.
@@ -24,7 +25,7 @@ pub mod totp;
 pub mod webauthn;
 
 use crate::config::{RateLimitConfig, ServerConfig, WebOrigin};
-use crate::types::SessionMethod;
+use crate::types::{SecondFactorKind, SessionMethod};
 use client_ip::ClientKey;
 use ipnet::IpNet;
 use mail::Mailer;
@@ -60,10 +61,25 @@ pub const MAGIC_LINK_COOLDOWN_MS: i64 = MINUTE_MS;
 pub const MAGIC_LINKS_PER_HOUR: i64 = 5;
 /// Per address over all clients, against mail bombing one mailbox from many clients.
 pub const MAGIC_LINKS_PER_ADDRESS_HOUR: i64 = 20;
-/// A step that outlives every session (adding a passkey) needs a login at most this old
-/// ([`require_recent_login`]): a stolen cookie or an unlocked shared device must not turn into
-/// a passkey that outlives "überall abmelden".
+/// A change of an account's second factors (adding a passkey, deleting one) needs a full
+/// login at most this old ([`require_fresh_login`]): a stolen cookie or an unlocked shared
+/// device must not turn into a passkey that outlives "überall abmelden", nor take the
+/// account's second factors away.
 pub const RECENT_LOGIN_MS: i64 = 15 * MINUTE_MS;
+/// A link logs nobody in any more once this many wrong second factors were given with it (a
+/// refused passkey answer, a wrong code): it is void then, and a new one is needed.
+pub const SECOND_FACTOR_FAILURES_PER_LINK: i32 = 5;
+/// The wrong code of an account's Authenticator-App that blocks its codes, counted over all
+/// links of the account within [`TOTP_FAILURE_WINDOW_MS`] of the first wrong one. A blocked
+/// code is refused unchecked and not counted, until that time is over. Only that time ends
+/// the count, a right code does not: whoever reads the mailbox would otherwise get the full
+/// count again after each login of the member. A code has 10^6 values, of which three are
+/// right at a time (the current step and one on either side), so whoever holds the mailbox
+/// and guesses has about 3 chances in 100,000 per such time: about 1 in 100 over a year. The
+/// per-link limit alone would not bound it: an address gets twenty links an hour.
+pub const TOTP_FAILURES_PER_WINDOW: i32 = 10;
+/// See [`TOTP_FAILURES_PER_WINDOW`].
+pub const TOTP_FAILURE_WINDOW_MS: i64 = DAY_MS;
 /// Longer than the browser's own timeout (webauthn-rs asks for 300 s).
 pub const CEREMONY_LIFETIME_MS: i64 = 6 * MINUTE_MS;
 pub const MAX_PASSKEYS: i64 = 20;
@@ -159,6 +175,9 @@ pub struct SessionRef {
     /// When its login happened.
     pub created_at: i64,
     pub method: SessionMethod,
+    /// What it proved after the mailbox, and when: at its login, or later by registering a
+    /// passkey; `None`: nothing.
+    pub second_factor: Option<(SecondFactorKind, i64)>,
     /// When it ends unless used again, as of this request (after its slide).
     pub expires_at: i64,
 }
@@ -171,10 +190,28 @@ impl SessionRef {
     }
 }
 
-/// `Ok` if the login of `session` was at most [`RECENT_LOGIN_MS`] before `at`, else 403
-/// `reauth_required`: for a step that outlives every session, a fresh login, not any cookie.
-pub fn require_recent_login(session: &SessionRef, at: i64) -> Result<(), error::AuthError> {
-    if at - session.created_at <= RECENT_LOGIN_MS {
+/// `Ok` if `session` is a full login of at most [`RECENT_LOGIN_MS`] before `at`: the mailed
+/// link was used in that time, and so was a second factor proven if the account has one
+/// (`has_factor`). Else 403 `reauth_required`. A session proves a second factor at its
+/// login or later, never before, so with the link's time in the limit the factor's is too:
+/// the time of the login decides, and the check of the factor's time holds only against a
+/// row that says otherwise. For a change of the account's second factors:
+/// a cookie of any age must not add one (it would outlive every session) or remove one (the
+/// mailbox alone would open the account again), and a session that proved none must not
+/// change those of an account that has one. The dev login is a full login whatever the
+/// account has.
+pub fn require_fresh_login(
+    session: &SessionRef,
+    has_factor: bool,
+    at: i64,
+) -> Result<(), error::AuthError> {
+    let recent = |proven_at: i64| at - proven_at <= RECENT_LOGIN_MS;
+    let factor_proven = !has_factor
+        || session.method == SessionMethod::Dev
+        || session
+            .second_factor
+            .is_some_and(|(_, proven_at)| recent(proven_at));
+    if recent(session.created_at) && factor_proven {
         Ok(())
     } else {
         Err(crate::types::AuthErrorCode::ReauthRequired.into())
@@ -682,7 +719,16 @@ mod tests {
             id: 1,
             created_at,
             method: SessionMethod::MagicLink,
+            second_factor: None,
             expires_at: created_at + SESSION_IDLE_MS,
+        }
+    }
+
+    fn fresh(session: &SessionRef, has_factor: bool, at: i64) -> bool {
+        match require_fresh_login(session, has_factor, at) {
+            Ok(()) => true,
+            Err(error::AuthError::Code(crate::types::AuthErrorCode::ReauthRequired)) => false,
+            Err(other) => panic!("{other:?}"),
         }
     }
 
@@ -690,14 +736,9 @@ mod tests {
     fn a_login_is_recent_for_fifteen_minutes() {
         assert_eq!(RECENT_LOGIN_MS, 900_000);
         let login = session(1_000);
-        assert!(require_recent_login(&login, 1_000).is_ok());
-        assert!(require_recent_login(&login, 1_000 + RECENT_LOGIN_MS).is_ok());
-        assert!(matches!(
-            require_recent_login(&login, 1_000 + RECENT_LOGIN_MS + 1),
-            Err(error::AuthError::Code(
-                crate::types::AuthErrorCode::ReauthRequired
-            ))
-        ));
+        assert!(fresh(&login, false, 1_000));
+        assert!(fresh(&login, false, 1_000 + RECENT_LOGIN_MS));
+        assert!(!fresh(&login, false, 1_000 + RECENT_LOGIN_MS + 1));
         assert_eq!(login.recent_login_left_ms(1_000), RECENT_LOGIN_MS);
         assert_eq!(
             login.recent_login_left_ms(1_000 + MINUTE_MS),
@@ -705,6 +746,74 @@ mod tests {
         );
         assert_eq!(login.recent_login_left_ms(1_000 + RECENT_LOGIN_MS), 0);
         assert_eq!(login.recent_login_left_ms(1_000 + 2 * RECENT_LOGIN_MS), 0);
+    }
+
+    /// A change of the second factors needs the whole login to be fresh: the link, and for an
+    /// account that has a second factor the proof of one, each at most 15 minutes old.
+    #[test]
+    fn a_fresh_login_of_an_account_with_a_second_factor_has_proven_one_in_time() {
+        let at = 1_000 + RECENT_LOGIN_MS;
+        let proven = |kind, proven_at| SessionRef {
+            second_factor: Some((kind, proven_at)),
+            ..session(1_000)
+        };
+        // The link alone: fresh only while the account has no second factor.
+        assert!(fresh(&session(1_000), false, at));
+        assert!(!fresh(&session(1_000), true, at));
+        assert!(!fresh(&session(1_000), true, 1_000));
+        for kind in [SecondFactorKind::Passkey, SecondFactorKind::Totp] {
+            // Proven with the link, and later in the same login (the session that set the
+            // factor up).
+            assert!(fresh(&proven(kind, 1_000), true, at));
+            assert!(fresh(&proven(kind, 1_000 + MINUTE_MS), true, at));
+            // The link is too old, however fresh the factor is.
+            assert!(!fresh(&proven(kind, at), true, at + 1));
+            // The factor is too old, which a row with a fresh link does not say; the rule
+            // holds all the same.
+            let old_factor = SessionRef {
+                created_at: at,
+                ..proven(kind, 999)
+            };
+            assert!(!fresh(&old_factor, true, at));
+            // The account has no second factor any more: the link's time alone counts.
+            assert!(fresh(&old_factor, false, at));
+        }
+        // The dev login is a full login.
+        let dev = SessionRef {
+            method: SessionMethod::Dev,
+            ..session(1_000)
+        };
+        assert!(fresh(&dev, true, at));
+        assert!(!fresh(&dev, true, at + 1));
+    }
+
+    /// What the limit on wrong codes leaves to somebody who holds a member's mailbox and
+    /// guesses the code of the Authenticator-App: per time the wrong codes are counted in,
+    /// as many guesses as block it, whatever the member does meanwhile (a right code ends no
+    /// count), each right with the chance of the codes that are valid at a moment. About 3
+    /// in 100,000 a day and 1 in 100 over a year.
+    #[test]
+    fn guessing_an_authenticator_code_is_bounded_per_account() {
+        let valid_at_once = i64::from(2 * totp::SKEW_STEPS + 1);
+        let codes = 10_i64.pow(u32::from(totp::DIGITS));
+        let guesses_per_window = i64::from(TOTP_FAILURES_PER_WINDOW);
+        assert_eq!(
+            (valid_at_once, codes, guesses_per_window),
+            (3, 1_000_000, 10)
+        );
+        assert_eq!(TOTP_FAILURE_WINDOW_MS, DAY_MS);
+        // The chance of at least one right guess is at most the sum of the single chances.
+        let per_window_in_a_million = guesses_per_window * valid_at_once * 1_000_000 / codes;
+        assert_eq!(per_window_in_a_million, 30);
+        let windows_a_year = 365 * DAY_MS / TOTP_FAILURE_WINDOW_MS;
+        let per_year_in_a_million = windows_a_year * per_window_in_a_million;
+        assert_eq!(per_year_in_a_million, 10_950);
+        // A link takes half as many wrong second factors as block the account's codes: no
+        // single link gets there, and two do.
+        assert_eq!(
+            2 * SECOND_FACTOR_FAILURES_PER_LINK,
+            TOTP_FAILURES_PER_WINDOW
+        );
     }
 
     #[test]

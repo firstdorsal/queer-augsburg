@@ -5,7 +5,7 @@
 # passkeys, account notices, ceremonies, the server's keys), its types, functions and index, and
 # its columns of `users` (login email, verification, creation, last login, passkey handle). The
 # migration of the second factor, only when it was applied (its table `totp_secrets` is there):
-# its function, that table (the keys of the Authenticator-Apps) and its type; its columns go
+# its functions, that table (the keys of the Authenticator-Apps) and its type; its columns go
 # with migration 2's tables. Interossea stays the login. Writes $W/abandoned, after which
 # "Forward again" and the cleanup of "After the window" refuse. The parked rows stay in $W.
 #
@@ -54,12 +54,13 @@ if [ "$TABLES" = t ]; then
         "DROP FUNCTION fold_login_email"
     )
     # The migration of the second factor may never have run here: what it made goes only when
-    # its table is there. Its function reads that table and the passkeys, so it goes before
-    # them; its type is used by `sessions`, so it goes after them.
+    # its table is there. Its function has_second_factor reads that table and the passkeys, so
+    # it goes before them, and session_is_login calls it and migration 2's session_live, so it
+    # goes first of all; its type is used by `sessions`, so it goes after them.
     case "$(owner_sql "SELECT to_regclass('public.totp_secrets') IS NOT NULL" || true)" in
         t)
             COUNTS="$COUNTS, $(owner_sql "SELECT count(*) FROM totp_secrets") Authenticator-App keys"
-            DROPS=("DROP FUNCTION has_second_factor(text)" "DROP TABLE totp_secrets" "${DROPS[@]}" "DROP TYPE session_second_factor")
+            DROPS=("DROP FUNCTION session_is_login(sessions, bigint)" "DROP FUNCTION has_second_factor(text)" "DROP TABLE totp_secrets" "${DROPS[@]}" "DROP TYPE session_second_factor")
             ;;
         f) ;;
         *) stop "cannot look for the second factor's table; nothing was dropped" ;;

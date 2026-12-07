@@ -36,6 +36,23 @@ describe("assertion start answers", () => {
         expect(isAssertionStart({ ceremony_id: "c1", options: required })).toBe(true);
     });
 
+    it("take a passkey with the ways to reach its authenticator, or with none named", () => {
+        const withTransports = (transports: unknown) => ({
+            ceremony_id: "c1",
+            options: {
+                ...options,
+                allowCredentials: [{ type: "public-key", id: "Y3JlZGVudGlhbC1pZA", transports }]
+            }
+        });
+        expect(isAssertionStart(withTransports(["usb", "nfc", "ble", "internal", "hybrid"]))).toBe(
+            true
+        );
+        expect(isAssertionStart(withTransports([]))).toBe(true);
+        for (const transports of [["cable"], ["usb", 7], "usb", null, ["toString"]]) {
+            expect(isAssertionStart(withTransports(transports))).toBe(false);
+        }
+    });
+
     it.each([
         ["no ceremony", { options }],
         ["an empty ceremony", { ceremony_id: "", options }],

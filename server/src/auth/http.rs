@@ -1,7 +1,7 @@
-//! What the login's handlers share: the session of the request ([`MaybeSession`],
-//! [`RequireSession`]), a JSON body whose rejection is the login's error body ([`AuthJson`]),
-//! the rate limit that runs before any of them ([`rate_limit`]), and the answers that set or
-//! remove the cookie. Every refusal of a route under `/api/auth/` is `{"code", "message"}`.
+//! What the login's handlers share: the session of the request ([`RequireSession`]), a JSON
+//! body whose rejection is the login's error body ([`AuthJson`]), the rate limit that runs
+//! before any of them ([`rate_limit`]), and the answers that set or remove the cookie. Every
+//! refusal of a route under `/api/auth/` is `{"code", "message"}`.
 //!
 //! Generic over the router's state: it only needs the login's context and the database
 //! ([`FromRef`]), so this module depends on neither the server's state nor its handlers.
@@ -24,8 +24,9 @@ use serde::de::DeserializeOwned;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-/// The live session of the request's cookie, if any: one lookup, which also slides the
-/// session. A cookie value no token can have is no cookie, without a query.
+/// The session of the request's cookie, if it is a login (SQL `session_is_login`): one
+/// lookup, which also slides the session. A cookie value no token can have is no cookie,
+/// without a query.
 pub async fn session_of(db: &DB, auth: &AuthContext, headers: &HeaderMap) -> anyhow::Result<Auth> {
     let Some(token_hash) = session_token_hash(headers, auth.secure_cookie()) else {
         return Ok(Auth::anonymous());
@@ -38,30 +39,9 @@ pub async fn session_of(db: &DB, auth: &AuthContext, headers: &HeaderMap) -> any
     )
 }
 
-/// The session of the request, live or none, for a route that works either way (a login
-/// replaces it, a logout ends it). A failed lookup is 500 `internal`.
-pub struct MaybeSession(pub Auth);
-
-impl<S> FromRequestParts<S> for MaybeSession
-where
-    Arc<AuthContext>: FromRef<S>,
-    Arc<DB>: FromRef<S>,
-    S: Send + Sync,
-{
-    type Rejection = AuthError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, AuthError> {
-        let auth = Arc::<AuthContext>::from_ref(state);
-        let db = Arc::<DB>::from_ref(state);
-        session_of(&db, &auth, &parts.headers)
-            .await
-            .map(MaybeSession)
-            .map_err(|e| internal("session lookup", e))
-    }
-}
-
 /// A live session and its user, for a route that needs a login. Without one: 401
-/// `no_session`, and a cookie the request came with is removed ([`no_session`]).
+/// `no_session`, and a cookie the request came with is removed ([`no_session`]). A failed
+/// lookup is 500 `internal`.
 pub struct RequireSession(pub SessionUser);
 
 impl<S> FromRequestParts<S> for RequireSession
@@ -73,15 +53,14 @@ where
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
-        let MaybeSession(found) = MaybeSession::from_request_parts(parts, state)
+        let auth = Arc::<AuthContext>::from_ref(state);
+        let db = Arc::<DB>::from_ref(state);
+        let found = session_of(&db, &auth, &parts.headers)
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|e| internal("session lookup", e).into_response())?;
         match found.into_user() {
             Some(user) => Ok(RequireSession(user)),
-            None => Err(no_session(
-                &Arc::<AuthContext>::from_ref(state),
-                &parts.headers,
-            )),
+            None => Err(no_session(&auth, &parts.headers)),
         }
     }
 }
@@ -139,7 +118,7 @@ pub fn logged_in(
     body: Response,
 ) -> Result<Response, AuthError> {
     if let Some(replaced) = session.replaced {
-        auth.revoke(Revocation::Session(replaced.id));
+        auth.revoke(Revocation::Session(replaced));
     }
     let cookie = session_cookie(&session.cookie_value, auth.secure_cookie())
         .map_err(|e| internal("session cookie", e))?;

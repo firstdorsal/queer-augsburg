@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE sessions\n            SET second_factor = 'Passkey', second_factor_at = $3, credential_id = $2\n            WHERE id = $1 AND second_factor IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "db2a6fc6eb370a5e0a75e43124e26c2a035fe85bf6512927b27871e094eb6e8c"
+}

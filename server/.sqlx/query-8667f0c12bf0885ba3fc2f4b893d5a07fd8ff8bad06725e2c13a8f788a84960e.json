@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT secret, last_used_step, failures, failures_since FROM totp_secrets\n                WHERE user_id = $1 AND confirmed_at IS NOT NULL\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "secret",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "secret"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "last_used_step",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "last_used_step"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "failures_since",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "failures_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "8667f0c12bf0885ba3fc2f4b893d5a07fd8ff8bad06725e2c13a8f788a84960e"
+}

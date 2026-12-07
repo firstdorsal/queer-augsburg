@@ -297,7 +297,8 @@ pub struct AuthConfig {
 pub struct RateLimitConfig {
     /// Requests for a mailed link, per client and minute.
     pub link_requests_per_minute: NonZeroU32,
-    /// Looking at and using a link, together, per client and minute.
+    /// Looking at a link, starting its passkey step and using it, together, per client and
+    /// minute.
     pub link_uses_per_minute: NonZeroU32,
     /// Passkey steps of a session (the start and the finish of a registration, renaming,
     /// deleting), per client and minute.

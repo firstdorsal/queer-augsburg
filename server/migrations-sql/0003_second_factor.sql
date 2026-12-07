@@ -2,8 +2,8 @@
 -- first; an account that has a passkey or an Authenticator-App (TOTP, RFC 6238) then proves
 -- one of them, and the session records which and when.
 -- Everything here is additive: nullable columns, columns with a default, new enum values, a new
--- table, type and function, and one CHECK of sessions made wider. The server from before this
--- migration therefore still runs on it, once its row in _sqlx_migrations is parked
+-- table and type, two new functions, and one CHECK of sessions made wider. The server from
+-- before this migration therefore still runs on it, once its row in _sqlx_migrations is parked
 -- (deployment/README.md "The own login", going back). This file must never change after it ran
 -- in production: its checksum is in that row.
 --
@@ -24,8 +24,10 @@
 CREATE TYPE session_second_factor AS ENUM ('Passkey', 'Totp');
 
 ALTER TABLE sessions
-    -- What the login proved after the mailbox, and when. Null: nothing, which is a login only
-    -- while the account has no second factor (has_second_factor below).
+    -- What the session proved after the mailbox, and when: at its login, or later by setting
+    -- a second factor up (the session that registers a passkey has proven it). Null: nothing.
+    -- Such a session is a login only while its account has no second factor, or if it is of
+    -- the dev login (session_is_login below).
     -- `method` keeps meaning the proof of the mailbox: 'MagicLink' or 'Dev'. 'Passkey' is only
     -- on rows from before this migration, and on those an older server writes during a way
     -- back.
@@ -85,8 +87,9 @@ CREATE TABLE totp_secrets (
     last_used_step bigint,
     -- Wrong codes in the window that began at failures_since, over all links of the account.
     -- At the server's limit the account's codes are refused unchecked until the window is
-    -- over; a right code sets both back. So guessing is bounded per account, not only per
-    -- link. The limit and the window's length are set in the server's code.
+    -- over. Only the window's end sets both back (with the next wrong code after it), a right
+    -- code does not. So guessing is bounded per account, not only per link. The limit and the
+    -- window's length are set in the server's code.
     failures       integer NOT NULL DEFAULT 0 CHECK (failures >= 0),
     failures_since bigint,
     CHECK ((failures = 0) = (failures_since IS NULL)),
@@ -160,3 +163,16 @@ CREATE FUNCTION has_second_factor(user_id text) RETURNS boolean
                     AND t.confirmed_at IS NOT NULL
             );
     END;
+
+-- Whether the session is a login at `now`: it is live, and it proved a second factor, or it is
+-- of the dev login, or its account has no second factor to prove. So a session that proved
+-- none stops being a login the moment its account has a second factor, whatever made it: a
+-- link alone, a passkey alone on a row from before this migration, or an older server during
+-- a way back. Every statement that reads a session as somebody's login asks here; session_live
+-- alone says only that the row has not ended.
+-- Not STRICT, so the planner inlines it.
+CREATE FUNCTION session_is_login(session sessions, now bigint) RETURNS boolean
+    LANGUAGE sql STABLE PARALLEL SAFE
+    RETURN session_live(session, now)
+        AND (session.second_factor IS NOT NULL OR session.method = 'Dev'
+            OR NOT has_second_factor(session.user_id));

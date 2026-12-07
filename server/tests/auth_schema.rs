@@ -844,6 +844,119 @@ async fn an_account_has_a_second_factor_with_a_passkey_or_a_confirmed_authentica
     schema.drop().await;
 }
 
+/// `session_is_login`, the one definition of it: a live session that proved a second factor,
+/// or is of the dev login, or whose account has none to prove. A session that proved none is
+/// no login while its account has a second factor, whatever its method; one that ended is no
+/// login whatever it proved.
+#[tokio::test]
+async fn a_session_is_a_login_if_it_is_live_and_proved_what_its_account_asks_for() {
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let db = schema.migrated(2).await;
+    let pool = &db.pool;
+    // Every kind of row, for an account without a second factor and for one with a passkey:
+    // the label is the token's text.
+    let session =
+        |label: &str, user: &str, method: &str, factor: &str, ends: i64, revoked: &str| {
+            format!(
+            "INSERT INTO sessions (token_hash, user_id, method, second_factor, second_factor_at, \
+             credential_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, \
+             revoked_at) VALUES (sha256('{user} {label}'), '{user}', '{method}', {factor}, \
+             CASE WHEN {factor} IS NULL THEN NULL ELSE 0 END, \
+             CASE WHEN '{method}' = 'Passkey' THEN (SELECT _id FROM webauthn_credentials \
+                 WHERE user_id = '{user}') END, 0, 0, {ends}, 10000, {revoked})"
+        )
+        };
+    let mut statements = vec![
+        "INSERT INTO users (_id) VALUES ('none'), ('passkey')".to_string(),
+        "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, \
+         created_at) VALUES ('c0', 'none', decode(repeat('01', 16), 'hex'), '{}', 'Handy', 0), \
+         ('c1', 'passkey', decode(repeat('01', 16), 'hex'), '{}', 'Handy', 0)"
+            .to_string(),
+    ];
+    for user in ["none", "passkey"] {
+        statements.extend([
+            session("link", user, "MagicLink", "NULL", 2000, "NULL"),
+            session("passkey alone", user, "Passkey", "NULL", 2000, "NULL"),
+            session("dev", user, "Dev", "NULL", 2000, "NULL"),
+            session(
+                "link and passkey",
+                user,
+                "MagicLink",
+                "'Passkey'",
+                2000,
+                "NULL",
+            ),
+            session("link and code", user, "MagicLink", "'Totp'", 2000, "NULL"),
+            session("expired", user, "MagicLink", "'Totp'", 1000, "NULL"),
+            session("revoked", user, "MagicLink", "'Totp'", 2000, "500"),
+        ]);
+    }
+    // The account 'none' has no second factor: its passkey was only there for the row of a
+    // login by passkey alone to name.
+    statements.push("DELETE FROM webauthn_credentials WHERE user_id = 'none'".to_string());
+    for sql in &statements {
+        execute(pool, sql).await.unwrap();
+    }
+    let logins = |now: i64| async move {
+        let labels: Vec<String> = sqlx::query_scalar(
+            "SELECT s.user_id || ': ' || s.method::text || coalesce(' + ' || s.second_factor::text, '') \
+             FROM sessions s WHERE session_is_login(s, $1) ORDER BY s.id",
+        )
+        .bind(now)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        labels
+    };
+    assert_eq!(
+        logins(1000).await,
+        [
+            "none: MagicLink",
+            "none: Passkey",
+            "none: Dev",
+            "none: MagicLink + Passkey",
+            "none: MagicLink + Totp",
+            "passkey: Dev",
+            "passkey: MagicLink + Passkey",
+            "passkey: MagicLink + Totp",
+        ]
+    );
+    // What is live is what `session_live` says, for every row.
+    let disagree: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions s \
+         WHERE session_is_login(s, 1000) AND NOT session_live(s, 1000)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(disagree, 0);
+    assert!(logins(2000).await.is_empty(), "every session has ended");
+    // An Authenticator-App counts as the passkey does, once a code confirmed it.
+    for (sql, expected) in [
+        (
+            "INSERT INTO totp_secrets (user_id, secret, created_at) \
+             VALUES ('none', decode(repeat('5a', 20), 'hex'), 0)",
+            5,
+        ),
+        (
+            "UPDATE totp_secrets SET confirmed_at = 1, last_used_step = 1",
+            3,
+        ),
+    ] {
+        execute(pool, sql).await.unwrap();
+        let of_none = logins(1000)
+            .await
+            .iter()
+            .filter(|label| label.starts_with("none"))
+            .count();
+        assert_eq!(of_none, expected, "{sql}");
+    }
+    drop(db);
+    schema.drop().await;
+}
+
 /// What the server from before migration 2 does with users: create them by id, store a
 /// membership, read one and the member list. None of it may notice the new columns.
 #[tokio::test]
@@ -1144,6 +1257,11 @@ async fn the_rollback_drill() {
 /// ceremonies, the sessions of a deleted passkey, and the members whose contact address is a
 /// folded login email. Asked with sequential scans off, so the plan shows whether an index fits the
 /// statement at all (on a few rows the planner would scan either way).
+///
+/// And the two statements that ask `session_is_login` of many requests or of many rows: the
+/// lookup of a request's session and the ending of an account's sessions that are no login.
+/// The planner writes the function's body into them (it is not STRICT), so they keep their
+/// indexes and no plan calls the function row by row.
 #[tokio::test]
 async fn deletes_by_time_and_by_parent_have_their_indexes() {
     let Some(schema) = TestSchema::new().await else {
@@ -1158,7 +1276,8 @@ async fn deletes_by_time_and_by_parent_have_their_indexes() {
         .unwrap();
     for (statement, index) in [
         (
-            "DELETE FROM sessions WHERE LEAST(idle_expires_at, revoked_at) < 1",
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions \
+             WHERE LEAST(idle_expires_at, revoked_at) < 1 FOR UPDATE SKIP LOCKED)",
             "sessions_ended",
         ),
         // What the foreign key does when a passkey is deleted.
@@ -1186,6 +1305,15 @@ async fn deletes_by_time_and_by_parent_have_their_indexes() {
             "SELECT FROM members WHERE fold_login_email(email) = 'a@example.org'",
             "members_folded_email",
         ),
+        (
+            "SELECT s.id FROM sessions s WHERE s.token_hash = '\\x00' AND session_is_login(s, 1)",
+            "sessions_token_hash_key",
+        ),
+        (
+            "UPDATE sessions s SET revoked_at = 1 \
+             WHERE s.user_id = 'u' AND session_live(s, 1) AND NOT session_is_login(s, 1)",
+            "sessions_user_live",
+        ),
     ] {
         let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {statement}")))
             .fetch_all(&mut connection)
@@ -1196,6 +1324,7 @@ async fn deletes_by_time_and_by_parent_have_their_indexes() {
             plan.split_whitespace().any(|word| word == index),
             "{statement}:\n{plan}"
         );
+        assert!(!plan.contains("session_is_login("), "{statement}:\n{plan}");
     }
     connection.close().await.unwrap();
     schema.drop().await;

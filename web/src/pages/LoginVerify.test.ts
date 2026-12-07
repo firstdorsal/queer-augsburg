@@ -2,7 +2,7 @@
 import { h } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountState, QaClient } from "../api";
+import type { AccountState, AuthFailure, QaClient } from "../api";
 import { loginNotLoadedMessage, RETRY_FAILED } from "../auth";
 import { button, click, dropFocus, flush, mount, testG, unmountAll } from "../testDom";
 import LoginVerify from "./LoginVerify";
@@ -11,14 +11,14 @@ const router = vi.hoisted(() => ({ route: vi.fn() }));
 vi.mock("preact-router", () => ({ route: router.route }));
 
 const client = {
-    inspect_magic_link: vi.fn(),
-    verify_magic_link: vi.fn()
+    inspect_magic_link: vi.fn<QaClient["inspect_magic_link"]>(),
+    verify_magic_link: vi.fn<QaClient["verify_magic_link"]>()
 };
 const g = (loggedIn: boolean | null) =>
     testG({ qaClient: client as unknown as QaClient, loggedIn });
 /** The server's text of a code; the page shows whatever the server says. */
 const serverMessage = (code: string) => `Text des Servers zu ${code}.`;
-const failure = (code: string, status = 400) => ({
+const failure = (code: AuthFailure["code"], status = 400): AuthFailure => ({
     ok: false,
     code,
     status,
@@ -47,9 +47,14 @@ describe("/login/verify", () => {
         client.inspect_magic_link.mockResolvedValue({
             ok: true,
             email: "a@example.org",
-            account_exists: true
+            account_exists: true,
+            second_factors: []
         });
-        client.verify_magic_link.mockResolvedValue({ ok: true, redirect_to: "/dokumente" });
+        client.verify_magic_link.mockResolvedValue({
+            ok: true,
+            redirect_to: "/dokumente",
+            created: false
+        });
     });
 
     it("names the check's status region by what it says, not just Lädt", async () => {
@@ -199,6 +204,25 @@ describe("/login/verify", () => {
         expect(labels).toEqual(["Erneut versuchen", "Neuen Link anfordern"]);
         expect(document.activeElement).toBe(button("Erneut versuchen"));
     });
+
+    it.each(["inspect", "verify"] as const)(
+        "offers only a new link once the link is void (%s answers link_void)",
+        async (step) => {
+            const linkVoid = failure("link_void", 410);
+            if (step === "inspect") client.inspect_magic_link.mockResolvedValue(linkVoid);
+            else client.verify_magic_link.mockResolvedValue(linkVoid);
+            root = await mount(h(LoginVerify, { g: g(false), onLogin: vi.fn() }));
+            await flush();
+            if (step === "verify") await click(button("Als a@example.org anmelden"));
+            expect(root.querySelector('[role="alert"]')?.textContent).toBe(
+                serverMessage("link_void")
+            );
+            // Another try with the same link can only fail again.
+            const labels = [...root.querySelectorAll("button")].map((b) => b.textContent?.trim());
+            expect(labels).toEqual(["Neuen Link anfordern"]);
+            expect(document.activeElement).toBe(button("Neuen Link anfordern"));
+        }
+    );
 
     it("focuses the first way out of a failed link", async () => {
         client.inspect_magic_link.mockResolvedValue(failure("link_used", 410));

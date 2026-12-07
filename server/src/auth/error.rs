@@ -1,7 +1,10 @@
 //! The answers of the routes under `/api/auth/` and of the origin guard when something is
 //! wrong: `{"code", "message"}` (`AuthErrorBody`), with the status of the code.
 
-use super::{MAGIC_LINK_LIFETIME_MS, MAX_PASSKEYS, MAX_PASSKEY_NAME_CHARS, MINUTE_MS};
+use super::{
+    HOUR_MS, MAGIC_LINK_LIFETIME_MS, MAX_PASSKEYS, MAX_PASSKEY_NAME_CHARS, MINUTE_MS,
+    RECENT_LOGIN_MS, SECOND_FACTOR_FAILURES_PER_LINK, TOTP_FAILURE_WINDOW_MS,
+};
 use crate::types::{AuthErrorBody, AuthErrorCode};
 use axum::{
     http::{header, StatusCode},
@@ -15,6 +18,14 @@ pub enum AuthError {
     /// 429 with `Retry-After` in seconds.
     RateLimited {
         retry_after: u64,
+    },
+    /// The account's Authenticator-App is blocked after too many wrong codes: the answer to
+    /// a code that was not looked at for that, and to the wrong code that set the block. It
+    /// has the status and code of `second_factor_rejected`, or of `link_void` if that wrong
+    /// code was also the link's last (the page must offer a new link), and a text of its own
+    /// that names the block ([`totp_blocked_message`]).
+    TotpBlocked {
+        link_void: bool,
     },
 }
 
@@ -45,6 +56,9 @@ impl AuthErrorCode {
             AuthErrorCode::ReauthRequired => StatusCode::FORBIDDEN,
             AuthErrorCode::AccountNeedsBoard => StatusCode::CONFLICT,
             AuthErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+            AuthErrorCode::SecondFactorRequired => StatusCode::UNAUTHORIZED,
+            AuthErrorCode::SecondFactorRejected => StatusCode::UNAUTHORIZED,
+            AuthErrorCode::LinkVoid => StatusCode::GONE,
         }
     }
 
@@ -89,8 +103,12 @@ impl AuthErrorCode {
                 "Es ist ein Fehler aufgetreten. Bitte versuche es später noch einmal."
             }
             AuthErrorCode::ReauthRequired => {
-                "Zum Einrichten eines Passkeys musst du dich gerade erst angemeldet haben. Bitte \
-                 melde dich ab und wieder an."
+                return format!(
+                    "Um einen Passkey oder die Authenticator-App einzurichten oder zu \
+                     entfernen, musst du dich in den letzten {} Minuten angemeldet haben. Bitte \
+                     melde dich neu an.",
+                    RECENT_LOGIN_MS / MINUTE_MS
+                )
             }
             AuthErrorCode::AccountNeedsBoard => {
                 "Für diese Adresse gibt es ein Mitgliedskonto ohne Anmeldeadresse. Bitte wende \
@@ -99,6 +117,27 @@ impl AuthErrorCode {
             AuthErrorCode::InvalidRequest => {
                 "Die Anfrage passt nicht zu dieser Version der Seite. Bitte lade die Seite neu \
                  und versuche es noch einmal."
+            }
+            // Also what a page from before the second step shows: it knows no such step, so
+            // the text says how to get the page that does. The link is still usable.
+            AuthErrorCode::SecondFactorRequired => {
+                "Für dein Konto ist ein zweiter Schritt bei der Anmeldung eingerichtet: ein \
+                 Passkey oder ein Code aus einer Authenticator-App. Bitte lade die Seite neu \
+                 und öffne den Link aus der E-Mail noch einmal."
+            }
+            AuthErrorCode::SecondFactorRejected => {
+                return format!(
+                    "Der Passkey oder der Code wurde nicht angenommen. Bitte versuche es noch \
+                     einmal. Nach {SECOND_FACTOR_FAILURES_PER_LINK} falschen Versuchen brauchst \
+                     du einen neuen Anmeldelink."
+                )
+            }
+            AuthErrorCode::LinkVoid => {
+                return format!(
+                    "Dieser Anmeldelink gilt nicht mehr, weil der zweite Schritt der Anmeldung \
+                     damit {SECOND_FACTOR_FAILURES_PER_LINK}-mal nicht geklappt hat. Bitte \
+                     fordere einen neuen an."
+                )
             }
         };
         text.to_string()
@@ -113,6 +152,19 @@ pub fn body(code: AuthErrorCode) -> AuthErrorBody {
     }
 }
 
+/// What [`AuthError::TotpBlocked`] says instead of the text of its code. The block ends with
+/// the time the wrong codes are counted in, which began at the first of them, so "up to" that
+/// many hours.
+pub fn totp_blocked_message() -> String {
+    format!(
+        "Für dein Konto wurden zu viele falsche Codes eingegeben. Deshalb wird bis zu {} \
+         Stunden lang kein Code aus deiner Authenticator-App angenommen. Prüfe, ob die Uhr \
+         deines Telefons richtig geht. Hast du auch einen Passkey eingerichtet, verwende ihn; \
+         sonst wende dich an den Vorstand.",
+        TOTP_FAILURE_WINDOW_MS / HOUR_MS
+    )
+}
+
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         match self {
@@ -125,6 +177,15 @@ impl IntoResponse for AuthError {
                     Json(body(code)),
                 )
                     .into_response()
+            }
+            AuthError::TotpBlocked { link_void } => {
+                let code = if link_void {
+                    AuthErrorCode::LinkVoid
+                } else {
+                    AuthErrorCode::SecondFactorRejected
+                };
+                let message = totp_blocked_message();
+                (code.status(), Json(AuthErrorBody { code, message })).into_response()
             }
         }
     }
@@ -179,10 +240,18 @@ mod tests {
         assert_eq!(retry_after.as_deref(), Some("1"));
     }
 
-    #[test]
-    fn every_code_has_the_status_and_spelling_of_the_plan() {
+    /// Every code with its status and its spelling. The `match` is there for the compiler:
+    /// it refuses a code that this list would lack.
+    fn codes() -> Vec<(AuthErrorCode, u16, &'static str)> {
         use AuthErrorCode::*;
-        for (code, status, spelling) in [
+        let listed = |code: AuthErrorCode| match code {
+            NoSession | InvalidEmail | InvalidRedirect | RateLimited | LinkInvalid
+            | LinkExpired | LinkUsed | CeremonyInvalid | PasskeyRejected | PasskeyExists
+            | TooManyPasskeys | InvalidName | NotFound | OriginRejected | Internal
+            | ReauthRequired | AccountNeedsBoard | InvalidRequest | SecondFactorRequired
+            | SecondFactorRejected | LinkVoid => code,
+        };
+        [
             (NoSession, 401, "no_session"),
             (InvalidEmail, 400, "invalid_email"),
             (InvalidRedirect, 400, "invalid_redirect"),
@@ -201,17 +270,30 @@ mod tests {
             (ReauthRequired, 403, "reauth_required"),
             (AccountNeedsBoard, 409, "account_needs_board"),
             (InvalidRequest, 400, "invalid_request"),
-        ] {
+            (SecondFactorRequired, 401, "second_factor_required"),
+            (SecondFactorRejected, 401, "second_factor_rejected"),
+            (LinkVoid, 410, "link_void"),
+        ]
+        .map(|(code, status, spelling)| (listed(code), status, spelling))
+        .to_vec()
+    }
+
+    #[test]
+    fn every_code_has_the_status_and_spelling_of_the_plan() {
+        let codes = codes();
+        assert_eq!(codes.len(), 21);
+        for (code, status, spelling) in codes {
             assert_eq!(code.status().as_u16(), status, "{code:?}");
             assert_eq!(serde_json::to_value(code).unwrap(), spelling);
             assert!(code.message().ends_with('.'), "{code:?}");
         }
     }
 
-    /// The two refusals of a passkey step answer a member who is logged in and sets a passkey
-    /// up: their texts speak of that, and send nobody to a login.
+    /// `passkey_rejected` answers a member who is logged in and sets a passkey up, and
+    /// `ceremony_invalid` that member and one in the passkey step of a login: neither text
+    /// speaks of a login or a link, so each fits where it is shown.
     #[test]
-    fn the_texts_of_a_refused_passkey_step_fit_a_registration() {
+    fn the_texts_of_a_refused_passkey_step_name_neither_a_login_nor_a_link() {
         assert_eq!(
             AuthErrorCode::PasskeyRejected.message(),
             "Dieser Passkey konnte nicht eingerichtet werden. Bitte versuche es noch einmal."
@@ -251,5 +333,75 @@ mod tests {
             AuthErrorCode::InvalidName.message(),
             format!("Der Name muss 1 bis {MAX_PASSKEY_NAME_CHARS} Zeichen lang sein.")
         );
+        assert_eq!(
+            AuthErrorCode::ReauthRequired.message(),
+            "Um einen Passkey oder die Authenticator-App einzurichten oder zu entfernen, musst \
+             du dich in den letzten 15 Minuten angemeldet haben. Bitte melde dich neu an."
+        );
+        assert_eq!(RECENT_LOGIN_MS, 15 * MINUTE_MS);
+        assert_eq!(SECOND_FACTOR_FAILURES_PER_LINK, 5);
+        assert!(AuthErrorCode::SecondFactorRejected
+            .message()
+            .contains("Nach 5 falschen Versuchen brauchst du einen neuen Anmeldelink."));
+        assert!(AuthErrorCode::LinkVoid
+            .message()
+            .contains("damit 5-mal nicht geklappt"));
+        assert_eq!(TOTP_FAILURE_WINDOW_MS, 24 * HOUR_MS);
+        assert!(totp_blocked_message().contains("bis zu 24 Stunden lang"));
+    }
+
+    /// A page from before the second step shows the server's text when its click on "Als …
+    /// anmelden" is refused for an account with a second factor: the text says what the
+    /// account needs and how to get the page that asks for it.
+    #[test]
+    fn the_text_of_a_missing_second_factor_helps_a_page_that_knows_no_second_step() {
+        assert_eq!(
+            AuthErrorCode::SecondFactorRequired.message(),
+            "Für dein Konto ist ein zweiter Schritt bei der Anmeldung eingerichtet: ein \
+             Passkey oder ein Code aus einer Authenticator-App. Bitte lade die Seite neu und \
+             öffne den Link aus der E-Mail noch einmal."
+        );
+    }
+
+    /// The block of the Authenticator-App is answered with the code and the status of a
+    /// refused second factor, or of a void link when the wrong code that set it was also the
+    /// link's last, and with a text of its own that names the block, the phone's clock, the
+    /// passkey and the board.
+    #[tokio::test]
+    async fn a_blocked_authenticator_app_answers_with_its_own_text() {
+        let (status, retry_after, blocked) =
+            parts(AuthError::TotpBlocked { link_void: false }).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(retry_after, None);
+        assert_eq!(blocked["code"], "second_factor_rejected");
+        assert_eq!(
+            blocked["message"],
+            "Für dein Konto wurden zu viele falsche Codes eingegeben. Deshalb wird bis zu 24 \
+             Stunden lang kein Code aus deiner Authenticator-App angenommen. Prüfe, ob die Uhr \
+             deines Telefons richtig geht. Hast du auch einen Passkey eingerichtet, verwende \
+             ihn; sonst wende dich an den Vorstand."
+        );
+        assert_eq!(blocked["message"], totp_blocked_message());
+        let (_, _, refused) = parts(AuthErrorCode::SecondFactorRejected.into()).await;
+        assert_eq!(refused["code"], "second_factor_rejected");
+        assert_ne!(refused["message"], blocked["message"]);
+
+        let (status, _, with_the_link) = parts(AuthError::TotpBlocked { link_void: true }).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(with_the_link["code"], "link_void");
+        assert_eq!(with_the_link["message"], blocked["message"]);
+    }
+
+    /// The member's word for it is "Authenticator-App": no text says "TOTP", whichever code
+    /// it is the text of.
+    #[test]
+    fn no_text_says_totp() {
+        let mut texts = vec![totp_blocked_message()];
+        texts.extend(codes().into_iter().map(|(code, _, _)| code.message()));
+        assert_eq!(texts.len(), 22);
+        for text in texts {
+            assert!(!text.to_lowercase().contains("totp"), "{text}");
+            assert!(text.ends_with('.'), "{text}");
+        }
     }
 }

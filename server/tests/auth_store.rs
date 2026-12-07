@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use backend::auth::store::{CeremonyKind, EditorSession, LinkProblem};
+use backend::auth::store::{CeremonyKind, EditorSession, LinkProblem, LoginRefusal};
 use backend::auth::tokens::new_token;
 use backend::auth::{
     CEREMONY_LIFETIME_MS, ENDED_SESSION_RETENTION_MS, MAGIC_LINK_LIFETIME_MS, SESSION_ABSOLUTE_MS,
@@ -20,8 +20,8 @@ mod db_support;
 mod drop_guard;
 use auth_support::store::{
     all_at_once, ceremony_left, expired_ceremony, link, notices_of, older_login_ceremony,
-    passkey_id, session_of, software_passkey, until_lock_waits, warmed, AT_ONCE, CLIENT_A,
-    CLIENT_B, MINUTE, T0,
+    passkey_id, session_of, software_passkey, until_lock_waits, warmed, webauthn, AT_ONCE,
+    CLIENT_A, CLIENT_B, MINUTE, T0,
 };
 use auth_support::{eventually, AuthTest, PASSKEY_ADDED};
 use db_support::submitted_member;
@@ -39,14 +39,17 @@ async fn of_concurrent_uses_of_a_link_exactly_one_wins() {
         let hash = link(&test.db, &format!("race{round}@example.org"), T0).await;
         let uses = (0..4).map(|_| {
             let db = test.db.clone();
-            tokio::spawn(async move { db.login_with_magic_link(&hash, None, T0 + 1).await })
+            tokio::spawn(async move {
+                db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
+                    .await
+            })
         });
         let mut won = 0;
         let mut used = 0;
         for use_ in uses {
             match use_.await.unwrap().unwrap() {
                 Ok(_) => won += 1,
-                Err(LinkProblem::Used) => used += 1,
+                Err(LoginRefusal::Link(LinkProblem::Used)) => used += 1,
                 Err(other) => panic!("{other:?}"),
             }
         }
@@ -96,7 +99,8 @@ async fn of_parallel_uses_of_a_link_on_open_connections_exactly_one_wins() {
                 let (db, barrier) = (db.clone(), barrier.clone());
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    db.login_with_magic_link(&hash, None, T0 + 1).await
+                    db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
+                        .await
                 })
             })
             .collect();
@@ -104,7 +108,7 @@ async fn of_parallel_uses_of_a_link_on_open_connections_exactly_one_wins() {
         for use_ in uses {
             match use_.await.unwrap().unwrap() {
                 Ok(_) => won += 1,
-                Err(LinkProblem::Used) => used += 1,
+                Err(LoginRefusal::Link(LinkProblem::Used)) => used += 1,
                 Err(other) => panic!("{other:?}"),
             }
         }
@@ -183,14 +187,14 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
         Err(LinkProblem::Expired)
     );
     assert_eq!(
-        db.login_with_magic_link(&hash, None, expired)
+        db.login_with_magic_link(&webauthn(), &hash, None, None, expired)
             .await
             .unwrap()
             .err(),
-        Some(LinkProblem::Expired)
+        Some(LoginRefusal::Link(LinkProblem::Expired))
     );
     let login = db
-        .login_with_magic_link(&hash, None, last)
+        .login_with_magic_link(&webauthn(), &hash, None, None, last)
         .await
         .unwrap()
         .unwrap();
@@ -202,11 +206,11 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
     );
     // Used beats expired.
     assert_eq!(
-        db.login_with_magic_link(&hash, None, expired)
+        db.login_with_magic_link(&webauthn(), &hash, None, None, expired)
             .await
             .unwrap()
             .err(),
-        Some(LinkProblem::Used)
+        Some(LoginRefusal::Link(LinkProblem::Used))
     );
     let unknown = new_token().hash;
     assert_eq!(
@@ -214,11 +218,11 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
         Err(LinkProblem::Invalid)
     );
     assert_eq!(
-        db.login_with_magic_link(&unknown, None, T0)
+        db.login_with_magic_link(&webauthn(), &unknown, None, None, T0)
             .await
             .unwrap()
             .err(),
-        Some(LinkProblem::Invalid)
+        Some(LoginRefusal::Link(LinkProblem::Invalid))
     );
     // A new link to the same address now knows the account.
     let again = link(db, "anna@example.org", T0 + 2 * MINUTE).await;
@@ -391,11 +395,11 @@ async fn a_member_without_login_email_is_not_given_a_second_account() {
             "{email}"
         );
         assert_eq!(
-            db.login_with_magic_link(&hash, None, T0 + 1)
+            db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
                 .await
                 .unwrap()
                 .err(),
-            Some(LinkProblem::AccountNeedsBoard),
+            Some(LoginRefusal::Link(LinkProblem::AccountNeedsBoard)),
             "{email}"
         );
         assert!(db.dev_login(email, None, T0 + 1).await.unwrap().is_none());
@@ -413,7 +417,7 @@ async fn a_member_without_login_email_is_not_given_a_second_account() {
         .await;
     let hash = link(db, "alex@example.org", T0 + 2 * MINUTE).await;
     let login = db
-        .login_with_magic_link(&hash, None, T0 + 2 * MINUTE)
+        .login_with_magic_link(&webauthn(), &hash, None, None, T0 + 2 * MINUTE)
         .await
         .unwrap()
         .unwrap();
@@ -685,8 +689,10 @@ async fn revoked_sessions_are_gone_and_logout_all_ends_every_one() {
         Some(Some("r@example.org".to_string()))
     );
     assert_eq!(db.login_email_of("nobody").await.unwrap(), None);
-    assert!(db.revoke_session(a1, now).await.unwrap());
-    assert!(!db.revoke_session(a1, now).await.unwrap(), "only once");
+    let ended = db.revoke_session_of_cookie(&hash_of(&cookie1), now).await;
+    assert_eq!(ended.unwrap(), Some(a1.id));
+    let again = db.revoke_session_of_cookie(&hash_of(&cookie1), now).await;
+    assert_eq!(again.unwrap(), None, "only once");
     assert!(db
         .session_by_token_hash(&hash_of(&cookie1), now)
         .await
@@ -717,14 +723,11 @@ async fn revoked_sessions_are_gone_and_logout_all_ends_every_one() {
     // A login with the cookie of a live session ends that session.
     let hash = link(db, "other@example.org", now).await;
     let login = db
-        .login_with_magic_link(&hash, Some(b), now)
+        .login_with_magic_link(&webauthn(), &hash, None, Some(&hash_of(&cookie_b)), now)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        login.session.replaced.map(|replaced| replaced.id),
-        Some(b.id)
-    );
+    assert_eq!(login.session.replaced, Some(b.id));
     assert!(db
         .session_by_token_hash(&hash_of(&cookie_b), now)
         .await
@@ -739,7 +742,7 @@ async fn an_editor_session_check_sees_expiry_revocation_and_the_capability() {
         return;
     };
     let db = &test.db;
-    let (session, user, _) = session_of(db, "e@example.org", T0).await;
+    let (session, user, cookie) = session_of(db, "e@example.org", T0).await;
     assert_eq!(
         db.editor_session(session, &user, T0).await.unwrap(),
         EditorSession::NoPermission
@@ -769,7 +772,9 @@ async fn an_editor_session_check_sees_expiry_revocation_and_the_capability() {
             .unwrap(),
         EditorSession::Gone
     );
-    db.revoke_session(session, later).await.unwrap();
+    db.revoke_session_of_cookie(&hash_of(&cookie), later)
+        .await
+        .unwrap();
     assert_eq!(
         db.editor_session(session, &user, later).await.unwrap(),
         EditorSession::Gone
@@ -852,6 +857,49 @@ async fn a_registration_ceremony_is_taken_once_by_its_own_session_and_not_after_
         .is_some());
     // What no ceremony id can be never reaches the store (a U+0000 would fail the query).
     assert!(backend::auth::ids::CeremonyId::parse("with\0nul").is_none());
+    test.drop().await;
+}
+
+/// The purge waits for no session's row: one that another transaction holds stays for the
+/// next run, and the others go.
+#[tokio::test]
+async fn the_purge_leaves_a_held_session_row_to_its_next_run() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    let now = T0 + 200 * 24 * 60 * MINUTE;
+    test.execute("INSERT INTO users (_id, email) VALUES ('u', 'u@example.org')")
+        .await;
+    let held = new_token().hash;
+    for hash in [held, new_token().hash] {
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, method, created_at, last_seen_at, \
+             idle_expires_at, absolute_expires_at) VALUES ($1, 'u', 'MagicLink', 0, 0, 1, 2)",
+        )
+        .bind(&hash[..])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let mut holder = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sessions WHERE token_hash = $1 FOR UPDATE")
+        .bind(&held[..])
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let purged = tokio::time::timeout(auth_support::DEADLINE, db.purge_auth(now))
+        .await
+        .expect("the purge waits for no row")
+        .unwrap();
+    assert_eq!(purged.sessions, 1);
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM sessions")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [held.to_vec()]);
+    holder.commit().await.unwrap();
+    assert_eq!(db.purge_auth(now).await.unwrap().sessions, 1);
     test.drop().await;
 }
 
@@ -1002,7 +1050,7 @@ async fn the_minute_housekeeping_runs_on_its_timer() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "h@example.org", T0).await;
+    let (user_session, user, _) = session_of(db, "h@example.org", T0).await;
     let first = expired_ceremony(db, T0).await;
     let purged_at_start = old_mailed_notice(db, &user, T0).await;
     let clock = Arc::new(AtomicI64::new(T0));
@@ -1024,7 +1072,7 @@ async fn the_minute_housekeeping_runs_on_its_timer() {
     // once the clock is past it.
     let second = expired_ceremony(db, T0).await;
     let old = old_mailed_notice(db, &user, T0).await;
-    db.register_passkey(&user, &software_passkey(), "Eins", T0)
+    db.register_passkey(&user, user_session, &software_passkey(), "Eins", T0)
         .await
         .unwrap()
         .unwrap();
@@ -1049,10 +1097,16 @@ async fn the_minute_housekeeping_runs_on_its_timer() {
         })
         .await
     );
-    db.register_passkey(&user, &software_passkey(), "Zwei", T0 + MINUTE)
-        .await
-        .unwrap()
-        .unwrap();
+    db.register_passkey(
+        &user,
+        user_session,
+        &software_passkey(),
+        "Zwei",
+        T0 + MINUTE,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     clock.store(T0 + NOTICE_INTERVAL_MS, Ordering::SeqCst);
     assert!(eventually(|| told(2)).await);
     assert!(test.mails_to("h@example.org", PASSKEY_ADDED, 2)[1]
@@ -1125,11 +1179,11 @@ async fn going_back_deletes_what_only_the_new_server_would_purge() {
     };
     let db = &test.db;
     let now = now_ms();
-    let (_, user, _) = session_of(db, "m@example.org", now).await;
+    let (user_session, user, _) = session_of(db, "m@example.org", now).await;
     session_of(db, "n@example.org", now).await;
     link(db, "new@example.org", now).await;
     older_login_ceremony(db, now).await;
-    db.register_passkey(&user, &software_passkey(), "Bleibt", now)
+    db.register_passkey(&user, user_session, &software_passkey(), "Bleibt", now)
         .await
         .unwrap()
         .unwrap();
@@ -1246,7 +1300,7 @@ async fn a_login_changes_no_capabilities() {
     };
     for (email, at) in [("admin@example.org", T0), ("editor@example.org", T0 + 1)] {
         let hash = link(db, email, at).await;
-        db.login_with_magic_link(&hash, None, at)
+        db.login_with_magic_link(&webauthn(), &hash, None, None, at)
             .await
             .unwrap()
             .unwrap();
@@ -1400,12 +1454,18 @@ async fn concurrent_registrations_cannot_pass_the_passkey_cap() {
     };
     let db = warmed(&test).await;
     for round in 0..10 {
-        let (_, user, _) = session_of(&db, &format!("cap{round}@example.org"), T0).await;
+        let (user_session, user, _) = session_of(&db, &format!("cap{round}@example.org"), T0).await;
         for i in 1..backend::auth::MAX_PASSKEYS {
-            db.register_passkey(&user, &software_passkey(), &format!("n{i}"), T0 + i)
-                .await
-                .unwrap()
-                .unwrap();
+            db.register_passkey(
+                &user,
+                user_session,
+                &software_passkey(),
+                &format!("n{i}"),
+                T0 + i,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         }
         let passkeys: Vec<_> = (0..AT_ONCE).map(|_| software_passkey()).collect();
         let results = all_at_once(|i| {
@@ -1413,7 +1473,7 @@ async fn concurrent_registrations_cannot_pass_the_passkey_cap() {
             let user = user.clone();
             let passkey = passkeys[i].clone();
             async move {
-                db.register_passkey(&user, &passkey, "gleichzeitig", T0 + 100)
+                db.register_passkey(&user, user_session, &passkey, "gleichzeitig", T0 + 100)
                     .await
                     .unwrap()
             }
@@ -1443,39 +1503,47 @@ async fn passkeys_are_limited_per_user_and_unique_per_user() {
         return;
     };
     let db = &test.db;
-    let (_, user, _) = session_of(db, "k@example.org", T0).await;
-    let (_, other, _) = session_of(db, "l@example.org", T0).await;
+    let (user_session, user, _) = session_of(db, "k@example.org", T0).await;
+    let (other_session, other, _) = session_of(db, "l@example.org", T0).await;
     let passkey = software_passkey();
     let info = db
-        .register_passkey(&user, &passkey, "Erster", T0)
+        .register_passkey(&user, user_session, &passkey, "Erster", T0)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .info;
     assert_eq!(
         (info.name.as_str(), info.created_at, info.last_used_at),
         ("Erster", T0, None)
     );
     assert_eq!(
-        db.register_passkey(&user, &passkey, "Nochmal", T0)
+        db.register_passkey(&user, user_session, &passkey, "Nochmal", T0)
             .await
             .unwrap()
             .err(),
         Some(backend::auth::store::RegisterProblem::Exists)
     );
     let copy = db
-        .register_passkey(&other, &passkey, "Kopie", T0)
+        .register_passkey(&other, other_session, &passkey, "Kopie", T0)
+        .await
+        .unwrap()
+        .unwrap()
+        .info;
+    assert_ne!(copy.id, info.id);
+    for i in 1..backend::auth::MAX_PASSKEYS {
+        db.register_passkey(
+            &user,
+            user_session,
+            &software_passkey(),
+            &format!("n{i}"),
+            T0 + i,
+        )
         .await
         .unwrap()
         .unwrap();
-    assert_ne!(copy.id, info.id);
-    for i in 1..backend::auth::MAX_PASSKEYS {
-        db.register_passkey(&user, &software_passkey(), &format!("n{i}"), T0 + i)
-            .await
-            .unwrap()
-            .unwrap();
     }
     assert_eq!(
-        db.register_passkey(&user, &software_passkey(), "zu viel", T0)
+        db.register_passkey(&user, user_session, &software_passkey(), "zu viel", T0)
             .await
             .unwrap()
             .err(),
@@ -1490,18 +1558,23 @@ async fn passkeys_are_limited_per_user_and_unique_per_user() {
         .await
         .unwrap()
         .is_none());
-    assert!(db.delete_passkey(&other, &id, T0).await.unwrap().is_none());
+    use backend::auth::store::DeleteProblem;
+    assert_eq!(
+        db.delete_passkey(&other, other_session, &id, T0)
+            .await
+            .unwrap(),
+        Err(DeleteProblem::NotFound)
+    );
     let renamed = db.rename_passkey(&user, &id, "Neu").await.unwrap().unwrap();
     assert_eq!(renamed.name, "Neu");
+    let deleted = db.delete_passkey(&user, user_session, &id, T0).await;
+    assert_eq!(deleted.unwrap().unwrap().name, "Neu");
     assert_eq!(
-        db.delete_passkey(&user, &id, T0)
+        db.delete_passkey(&user, user_session, &id, T0)
             .await
-            .unwrap()
-            .map(|deleted| deleted.name)
-            .as_deref(),
-        Some("Neu")
+            .unwrap(),
+        Err(DeleteProblem::NotFound)
     );
-    assert!(db.delete_passkey(&user, &id, T0).await.unwrap().is_none());
     // The other user's copy is still there.
     assert_eq!(db.passkey_list(&other).await.unwrap(), [copy]);
     test.drop().await;
@@ -1565,12 +1638,18 @@ async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirme
         ("confirmed", 0, Some(true), vec![Totp]),
         ("both", 1, Some(true), vec![Passkey, Totp]),
     ] {
-        let (_, user, _) = session_of(db, &format!("{name}@example.org"), T0).await;
+        let (user_session, user, _) = session_of(db, &format!("{name}@example.org"), T0).await;
         for number in 0..passkeys {
-            db.register_passkey(&user, &software_passkey(), &format!("Nr. {number}"), T0)
-                .await
-                .unwrap()
-                .unwrap();
+            db.register_passkey(
+                &user,
+                user_session,
+                &software_passkey(),
+                &format!("Nr. {number}"),
+                T0,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         }
         if let Some(confirmed) = app_confirmed {
             // Confirmed with the step of the confirming code, as the schema demands.
@@ -1582,7 +1661,7 @@ async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirme
             .bind(&[0x5a_u8; 20][..])
             .bind(T0)
             .bind(confirmed.then_some(T0 + MINUTE))
-            .bind(confirmed.then_some((T0 + MINUTE) / 30_000))
+            .bind(confirmed.then_some((T0 + MINUTE) / auth_support::second_factor::STEP_MS))
             .execute(&db.pool)
             .await
             .unwrap();
@@ -1601,12 +1680,12 @@ async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirme
     test.drop().await;
 }
 
-/// What the store's methods make for the routes of the login: a session by link or by the dev
-/// login records no second factor and no time of one, and a registration's ceremony is bound
-/// to no link. With a second factor or a link, the same statements are tested where they are
-/// (`auth/store.rs`).
+/// What the store's methods make for an account without a second factor: a session by the
+/// link alone or by the dev login records no second factor and no time of one, and a
+/// registration's ceremony is bound to no link. A login that proves a second factor and a
+/// ceremony of a link are in `auth_second_factor.rs`.
 #[tokio::test]
-async fn the_logins_record_no_second_factor_and_a_registrations_ceremony_no_link() {
+async fn a_login_without_a_second_factor_records_none_and_a_registrations_ceremony_no_link() {
     let Some(test) = AuthTest::new().await else {
         return;
     };

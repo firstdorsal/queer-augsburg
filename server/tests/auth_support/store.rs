@@ -30,10 +30,16 @@ pub async fn link(db: &DB, email: &str, now: i64) -> [u8; 32] {
     token.hash
 }
 
+/// The relying party of the tests' website, for a store method that takes one.
+pub fn webauthn() -> webauthn_rs::Webauthn {
+    let origin = url::Url::parse(super::UI_ORIGIN).unwrap();
+    backend::auth::webauthn::relying_party(&origin).unwrap()
+}
+
 pub async fn session_of(db: &DB, email: &str, now: i64) -> (SessionRef, String, String) {
     let hash = link(db, email, now).await;
     let login = db
-        .login_with_magic_link(&hash, None, now)
+        .login_with_magic_link(&webauthn(), &hash, None, None, now)
         .await
         .unwrap()
         .unwrap();

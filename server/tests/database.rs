@@ -1369,6 +1369,7 @@ async fn handlers_refuse_text_with_a_nul_character_before_writing() {
                 id: 1,
                 created_at: 0,
                 method: SessionMethod::MagicLink,
+                second_factor: None,
                 expires_at: i64::MAX,
             },
         }))

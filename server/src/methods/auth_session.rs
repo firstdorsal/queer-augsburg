@@ -9,8 +9,9 @@ use axum::{
 
 use crate::{
     auth::{
+        cookie::session_token_hash,
         error::{internal, AuthError},
-        http::{clear_cookie, no_session, MaybeSession, RequireSession},
+        http::{clear_cookie, no_session, RequireSession},
         now_ms, Revocation,
     },
     state::AppState,
@@ -38,6 +39,7 @@ pub async fn session(
             user_id,
             email,
             method: session.method,
+            second_factor: session.second_factor.map(|(kind, _)| kind),
             created_at: session.created_at,
             expires_at: session.expires_at,
             recent_login_left_ms: session.recent_login_left_ms(now_ms()),
@@ -49,8 +51,9 @@ pub async fn session(
     }
 }
 
-/// Ends the session of the cookie, if it is live, and removes the cookie. 204 also without a
-/// session: logging out twice is no error.
+/// Ends the session of the cookie and removes the cookie. Also a session that is no login
+/// (it proved no second factor, and its account has one): it would be a login again without
+/// that factor. 204 also without a session: logging out twice is no error.
 #[utoipa::path(
     post,
     path = "/api/auth/logout/",
@@ -62,15 +65,17 @@ pub async fn session(
 )]
 pub async fn logout(
     State(state): State<AppState>,
-    MaybeSession(auth): MaybeSession,
+    headers: HeaderMap,
 ) -> Result<Response, AuthError> {
-    if let Some(session) = auth.session() {
-        state
+    if let Some(token_hash) = session_token_hash(&headers, state.auth.secure_cookie()) {
+        let ended = state
             .db
-            .revoke_session(session, now_ms())
+            .revoke_session_of_cookie(&token_hash, now_ms())
             .await
             .map_err(|e| internal("logout", e))?;
-        state.auth.revoke(Revocation::Session(session.id));
+        if let Some(session_id) = ended {
+            state.auth.revoke(Revocation::Session(session_id));
+        }
     }
     Ok(clear_cookie(
         &state.auth,

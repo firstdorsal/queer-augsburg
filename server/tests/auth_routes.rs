@@ -518,7 +518,7 @@ async fn a_link_logs_in_once_creates_the_account_and_returns_where_it_was_for() 
         let answer = test.call(inspect()).await;
         assert_eq!(
             answer.json(),
-            json!({"email": "neu@example.org", "account_exists": false})
+            json!({"email": "neu@example.org", "account_exists": false, "second_factors": []})
         );
     }
     let answer = test
@@ -552,6 +552,7 @@ async fn a_link_logs_in_once_creates_the_account_and_returns_where_it_was_for() 
     let body = session.json();
     assert_eq!(body["email"], "neu@example.org");
     assert_eq!(body["method"], "MagicLink");
+    assert_eq!(body["second_factor"], serde_json::Value::Null);
     let user_id = body["user_id"].as_str().unwrap().to_string();
     let own = test
         .call(Call::get("/api/get_own_user/").cookie(&value))
@@ -704,16 +705,27 @@ async fn link_routes_are_limited_per_client_with_retry_after() {
         )
         .await;
     assert_eq!(answer.status, StatusCode::ACCEPTED);
-    // Inspect and verify share their own, larger allowance.
+    // Looking at a link, starting its passkey step and using it share their own, larger
+    // allowance.
     until_limited(&test, 30, |i| {
-        let path = if i % 2 == 0 {
-            "/api/auth/magic_link_inspect/"
-        } else {
-            "/api/auth/magic_link_verify/"
-        };
+        let path = [
+            "/api/auth/magic_link_inspect/",
+            "/api/auth/passkey_second_factor_start/",
+            "/api/auth/magic_link_verify/",
+        ][i % 3];
         Call::post(path, json!({"token": "x"})).peer("[2001:db8:7::1]:1")
     })
     .await;
+    for path in [
+        "/api/auth/magic_link_inspect/",
+        "/api/auth/passkey_second_factor_start/",
+        "/api/auth/magic_link_verify/",
+    ] {
+        still_limited(&test, || {
+            Call::post(path, json!({"token": "x"})).peer("[2001:db8:7::1]:1")
+        })
+        .await;
+    }
     test.drop().await;
 }
 
@@ -952,7 +964,17 @@ async fn the_dev_login_exists_only_on_a_dev_server() {
         .await
         .json();
     assert_eq!(session["method"], "Dev");
+    assert_eq!(session["second_factor"], serde_json::Value::Null);
     assert_eq!(session["email"], "dev@example.org");
+    // The row of a dev login: its method, and no second factor.
+    let row: (String, bool, bool, bool) = sqlx::query_as(
+        "SELECT method::text, second_factor IS NULL, second_factor_at IS NULL, \
+             credential_id IS NULL FROM sessions",
+    )
+    .fetch_one(&test.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("Dev".to_string(), true, true, true));
     let own = test
         .call(Call::get("/api/get_own_user/").cookie(&cookie))
         .await
@@ -1438,6 +1460,14 @@ async fn every_refusal_of_the_login_is_its_error_body() {
         ),
         ("/api/auth/magic_link_inspect/", json!({"token": 7})),
         ("/api/auth/magic_link_verify/", json!([])),
+        (
+            "/api/auth/magic_link_verify/",
+            json!({"token": "x", "second_factor": 7}),
+        ),
+        (
+            "/api/auth/passkey_second_factor_start/",
+            json!({"token": 7}),
+        ),
         ("/api/auth/passkey_register_finish/", json!({"name": "x"})),
         ("/api/auth/passkey_rename/", json!({"id": "x"})),
         ("/api/auth/passkey_delete/", json!({"name": 1})),
@@ -1492,13 +1522,15 @@ async fn every_refusal_of_the_login_is_its_error_body() {
         test.call(Call::get("/api/auth/magic_link_request/")).await,
         "method",
     );
-    // A session lookup that fails: 500 `internal`, not a text and not "logged out".
+    // A database that fails, at the lookup of the session, at the logout's statement and at
+    // the login's: 500 `internal`, not a text and not "logged out".
     test.db.pool.close().await;
+    let token = backend::auth::tokens::new_token().value;
     for call in [
         Call::get("/api/auth/session/").cookie(&anna),
         Call::get("/api/auth/passkeys/").cookie(&anna),
         Call::post("/api/auth/logout/", json!({})).cookie(&anna),
-        Call::post("/api/auth/magic_link_verify/", json!({"token": "x"}))
+        Call::post("/api/auth/magic_link_verify/", json!({"token": token}))
             .cookie(&anna)
             .peer(&auth_support::passkeys::next_peer()),
     ] {

@@ -42,6 +42,7 @@ const session: SessionResponseBody = {
     user_id: "u1",
     email: "a@example.org",
     method: "MagicLink",
+    second_factor: null,
     created_at: 1,
     expires_at: 2,
     recent_login_left_ms: 0
@@ -82,8 +83,8 @@ describe.each([
         method: "POST",
         path: "magic_link_inspect",
         body: { token: "tok" },
-        answer: json(200, { email: "a@example.org", account_exists: false }),
-        result: { ok: true, email: "a@example.org", account_exists: false }
+        answer: json(200, { email: "a@example.org", account_exists: false, second_factors: [] }),
+        result: { ok: true, email: "a@example.org", account_exists: false, second_factors: [] }
     },
     {
         name: "verify_magic_link",
@@ -227,7 +228,10 @@ describe("auth errors", () => {
         internal: 500,
         reauth_required: 403,
         account_needs_board: 409,
-        invalid_request: 400
+        invalid_request: 400,
+        second_factor_required: 401,
+        second_factor_rejected: 401,
+        link_void: 410
     };
 
     it.each(Object.entries(statuses) as [AuthErrorCode, number][])(

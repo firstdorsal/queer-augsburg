@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE totp_secrets SET last_used_step = $2\n        WHERE user_id = $1 AND (last_used_step IS NULL OR last_used_step < $2)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "656c0b2dd24ae134792a4a14b019fe9bb620883399889fda52a6bc9b55c723f2"
+}

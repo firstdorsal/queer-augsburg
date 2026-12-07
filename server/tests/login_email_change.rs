@@ -15,7 +15,8 @@ use std::process::Command;
 mod auth_support;
 mod db_support;
 mod drop_guard;
-use auth_support::passkeys::{authenticator, register, session_with_passkey};
+use auth_support::passkeys::{authenticator, register};
+use auth_support::second_factor::{session_without_second_factor, Factor};
 use auth_support::store::until_lock_waits;
 use auth_support::{AuthTest, Call};
 
@@ -25,18 +26,6 @@ const REMOVED: &str = "Passkey von deinem Konto bei Queer Augsburg entfernt";
 async fn user_of(test: &AuthTest, email: &str) -> String {
     test.scalar(&format!("SELECT _id FROM users WHERE email = '{email}'"))
         .await
-}
-
-/// Whether the cookie's session is live, and whose address it has.
-async fn session(test: &AuthTest, cookie: &str) -> Option<serde_json::Value> {
-    let answer = test
-        .call(Call::get("/api/auth/session/").cookie(cookie))
-        .await;
-    match answer.status {
-        StatusCode::OK => Some(answer.json()),
-        StatusCode::UNAUTHORIZED => None,
-        other => panic!("{other}: {}", answer.text()),
-    }
 }
 
 /// The minute's housekeeping now, once its notice mails went out.
@@ -113,7 +102,7 @@ async fn a_changed_login_email_moves_the_login_and_tells_the_old_address() {
         (StatusCode::GONE, "link_expired".to_string())
     );
     assert_eq!(
-        session(&test, &cookie).await.unwrap()["email"],
+        test.session(&cookie).await.unwrap()["email"],
         "neu@example.org"
     );
 
@@ -123,7 +112,7 @@ async fn a_changed_login_email_moves_the_login_and_tells_the_old_address() {
 
     // A link to the new address logs in the same account and verifies the address.
     let by_new = test.login_by_link("neu@example.org").await;
-    assert_eq!(session(&test, &by_new).await.unwrap()["user_id"], user);
+    assert_eq!(test.session(&by_new).await.unwrap()["user_id"], user);
     let verified: Option<i64> = test
         .scalar(&format!(
             "SELECT email_verified_at FROM users WHERE _id = '{user}'"
@@ -149,7 +138,7 @@ async fn a_changed_login_email_moves_the_login_and_tells_the_old_address() {
     test.execute("UPDATE magic_link_tokens SET created_at = created_at - 86400000")
         .await;
     let by_old = test.login_by_link("alt@example.org").await;
-    let other = session(&test, &by_old).await.unwrap();
+    let other = test.session(&by_old).await.unwrap();
     assert_eq!(other["email"], "alt@example.org");
     assert_ne!(other["user_id"], user, "not the account it was changed on");
     let own = test
@@ -166,73 +155,41 @@ async fn a_changed_login_email_moves_the_login_and_tells_the_old_address() {
 }
 
 /// The owner changes an address while its member opens a link to it: the change takes the
-/// links of the address before the account, as the login does, so it waits for the login
-/// instead of deadlocking with it. The login holds its link (a trigger keeps the statement that
-/// uses it up waiting for the test) until the change waits too; it then logs into the account,
-/// and the change follows.
+/// lock of the address before the account, as the login does, so it waits for the login
+/// instead of deadlocking with it. The login is held at its link's row, which the test holds:
+/// it has the lock of the address and not yet the account. The change then waits for the
+/// address; one that took the account first would wait there holding it, and the login could
+/// never finish. Released, the login logs into the account, and the change follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_waits_for_a_link_login_of_the_old_address() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    test.login_by_link("umzug@example.org").await;
-    let user = user_of(&test, "umzug@example.org").await;
-    let answer = test
-        .call(Call::post(
-            "/api/auth/magic_link_request/",
-            json!({"email": "umzug@example.org", "redirect_to": null}),
-        ))
-        .await;
-    assert_eq!(answer.status, StatusCode::ACCEPTED);
-    let unused = test.link_token(2);
-    // The statement that uses a link up waits, holding the link's row, for a lock the test
-    // holds: one of the test's own, by its schema's name.
-    let key: i64 = test
-        .scalar(&format!(
-            "SELECT hashtextextended('{}', 0)",
-            test.schema.name
-        ))
-        .await;
+    let (old, new) = (test.own_address("umzug"), test.own_address("neu"));
+    test.login_by_link(&old).await;
+    let user = user_of(&test, &old).await;
+    let unused = test.link_for(&old).await;
     let mut holder = test.schema.connection().await;
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut holder)
+    let mut held = sqlx::Connection::begin(&mut holder).await.unwrap();
+    let links = sqlx::query("SELECT 1 FROM magic_link_tokens WHERE consumed_at IS NULL FOR UPDATE")
+        .fetch_all(&mut *held)
         .await
         .unwrap();
-    test.execute(&format!(
-        "CREATE FUNCTION wait_for_the_test() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN PERFORM pg_advisory_xact_lock_shared({key}); RETURN NULL; END $$"
-    ))
-    .await;
-    test.execute(
-        "CREATE TRIGGER wait_for_the_test AFTER UPDATE OF consumed_at ON magic_link_tokens \
-         FOR EACH ROW EXECUTE FUNCTION wait_for_the_test()",
-    )
-    .await;
+    assert_eq!(links.len(), 1);
 
     let login = tokio::spawn(
         Call::post("/api/auth/magic_link_verify/", json!({"token": unused})).send(test.router()),
     );
     until_lock_waits(&test, 1, "the login").await;
     let change = {
-        let db = test.db.clone();
-        let user = user.clone();
+        let (db, user, new) = (test.db.clone(), user.clone(), new.clone());
         tokio::spawn(async move {
-            db.change_login_email(
-                &user,
-                "neu@example.org",
-                LoginEmailChange::default(),
-                now_ms(),
-            )
-            .await
+            db.change_login_email(&user, &new, LoginEmailChange::default(), now_ms())
+                .await
         })
     };
     until_lock_waits(&test, 2, "the change").await;
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(key)
-        .execute(&mut holder)
-        .await
-        .unwrap();
+    held.commit().await.unwrap();
 
     let answer = login.await.unwrap();
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
@@ -240,19 +197,20 @@ async fn a_change_waits_for_a_link_login_of_the_old_address() {
     assert_eq!(
         changed,
         LoginEmailChanged::Changed {
-            old_email: Some("umzug@example.org".to_string()),
-            new_email: "neu@example.org".to_string(),
+            old_email: Some(old),
+            new_email: new.clone(),
             sessions_revoked: 0,
             passkeys_removed: 0,
         }
     );
     // The login came first: into the account, which has the new address now.
-    let by_link = session(&test, &answer.session_cookie().unwrap())
+    let by_link = test
+        .session(&answer.session_cookie().unwrap())
         .await
         .unwrap();
     assert_eq!(
         (&by_link["user_id"], &by_link["email"]),
-        (&json!(user), &json!("neu@example.org"))
+        (&json!(user), &json!(new))
     );
     assert_eq!(test.scalar::<i64>("SELECT count(*) FROM users").await, 1);
     sqlx::Connection::close(holder).await.unwrap();
@@ -271,8 +229,9 @@ async fn a_link_request_for_the_old_address_waits_for_the_change() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    test.login_by_link("umzug@example.org").await;
-    let user = user_of(&test, "umzug@example.org").await;
+    let (old, new) = (test.own_address("umzug"), test.own_address("neu"));
+    test.login_by_link(&old).await;
+    let user = user_of(&test, &old).await;
     let mut holder = test.schema.connection().await;
     let mut held = sqlx::Connection::begin(&mut holder).await.unwrap();
     sqlx::query("SELECT 1 FROM users WHERE _id = $1 FOR UPDATE")
@@ -282,16 +241,10 @@ async fn a_link_request_for_the_old_address_waits_for_the_change() {
         .unwrap();
 
     let change = {
-        let db = test.db.clone();
-        let user = user.clone();
+        let (db, user) = (test.db.clone(), user.clone());
         tokio::spawn(async move {
-            db.change_login_email(
-                &user,
-                "neu@example.org",
-                LoginEmailChange::default(),
-                now_ms(),
-            )
-            .await
+            db.change_login_email(&user, &new, LoginEmailChange::default(), now_ms())
+                .await
         })
     };
     until_lock_waits(&test, 1, "the change").await;
@@ -299,15 +252,11 @@ async fn a_link_request_for_the_old_address_waits_for_the_change() {
     let requested = now_ms();
     let request = {
         let db = test.db.clone();
+        // The address as a member may type it.
+        let typed = old.to_uppercase();
         tokio::spawn(async move {
-            db.store_magic_link(
-                "Umzug@Example.org",
-                "/ich",
-                &token.hash,
-                &[7; 32],
-                requested,
-            )
-            .await
+            db.store_magic_link(&typed, "/ich", &token.hash, &[7; 32], requested)
+                .await
         })
     };
     until_lock_waits(&test, 2, "the request").await;
@@ -322,7 +271,7 @@ async fn a_link_request_for_the_old_address_waits_for_the_change() {
     assert_eq!(
         stored,
         Some(LinkTarget {
-            email: "umzug@example.org".to_string(),
+            email: old,
             account_exists: false,
         })
     );
@@ -381,18 +330,26 @@ async fn a_change_to_the_same_or_a_taken_address_or_of_nobody_changes_nothing() 
     test.drop().await;
 }
 
-/// On request the passkeys go, and with them the sessions that name them; or every session
-/// ends. The removed passkeys are told to the new address, the change to the old one: two
-/// mails from one minute's housekeeping.
+/// On request the passkeys go, and with them the sessions that name them (the one that
+/// registered the passkey, and the one of a login that proved it) and those that proved no
+/// second factor, which without the passkeys would be logins again; or every session ends.
+/// The removed passkeys are told to the new address, the change to the old one: two mails
+/// from one minute's housekeeping.
 #[tokio::test]
 async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let by_link = test.login_by_link("alt@example.org").await;
+    let registering = test.login_by_link("alt@example.org").await;
     let user = user_of(&test, "alt@example.org").await;
-    register(&test, &by_link, &mut authenticator(), "Handy").await;
-    let by_passkey = session_with_passkey(&test, "alt@example.org", "Handy").await;
+    let mut key = authenticator();
+    register(&test, &registering, &mut key, "Handy").await;
+    let by_passkey = test
+        .login_by_link_with("alt@example.org", Factor::Passkey(&mut key))
+        .await;
+    // A session an older server made with the link alone: no login while the passkey is there.
+    let unproven = session_without_second_factor(&test, "alt@example.org", "MagicLink", None).await;
+    assert!(test.session(&unproven).await.is_none());
     // The registration's own notice went out (the two link mails and it), and is marked
     // mailed an interval ago, so the next notice to the login email is due at once.
     test.mails(3);
@@ -428,12 +385,13 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
         LoginEmailChanged::Changed {
             old_email: Some("alt@example.org".to_string()),
             new_email: "neu@example.org".to_string(),
-            sessions_revoked: 1,
+            sessions_revoked: 3,
             passkeys_removed: 1,
         }
     );
-    assert!(session(&test, &by_passkey).await.is_none());
-    assert!(session(&test, &by_link).await.is_some());
+    for ended in [&by_passkey, &registering, &unproven] {
+        assert!(test.session(ended).await.is_none());
+    }
     assert_eq!(
         test.scalar::<i64>("SELECT count(*) FROM webauthn_credentials")
             .await,
@@ -454,6 +412,8 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
         ]
     );
 
+    // Without a passkey the link alone logs the account in again.
+    let by_link = test.login_by_link("neu@example.org").await;
     let changed = test
         .db
         .change_login_email(
@@ -475,7 +435,7 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
             ..
         }
     ));
-    assert!(session(&test, &by_link).await.is_none());
+    assert!(test.session(&by_link).await.is_none());
     test.drop().await;
 }
 

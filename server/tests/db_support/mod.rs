@@ -242,9 +242,10 @@ impl Drop for TestSchema {
     /// - a process that ends without unwinding: a panic while panicking, `panic = "abort"`
     ///   (which no profile sets), a kill such as a CI job timeout or Ctrl-C;
     /// - a hanging test, and a server that is gone;
-    /// - a `#[tokio::test(flavor = "multi_thread")]` test (none uses one): its worker threads
-    ///   keep polling the test's tasks while this waits, so a task can log in again and take a
-    ///   lock after its session was ended, and the `DROP` then gives up after its lock wait.
+    /// - a `#[tokio::test(flavor = "multi_thread")]` test (the login's tests of requests that
+    ///   run at the same time are such): its worker threads keep polling the test's tasks
+    ///   while this waits, so a task can log in again and take a lock after its session was
+    ///   ended, and the `DROP` then gives up after its lock wait.
     fn drop(&mut self) {
         if self.removed {
             return;

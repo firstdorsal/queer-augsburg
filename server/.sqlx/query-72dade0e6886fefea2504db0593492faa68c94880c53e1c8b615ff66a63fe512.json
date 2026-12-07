@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, redirect_to, consumed_at, expires_at, voided_at\n            FROM magic_link_tokens WHERE token_hash = $1 FOR UPDATE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "redirect_to",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "redirect_to"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "consumed_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "consumed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "voided_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "magic_link_tokens",
+            "name": "voided_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "72dade0e6886fefea2504db0593492faa68c94880c53e1c8b615ff66a63fe512"
+}

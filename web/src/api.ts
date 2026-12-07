@@ -21,6 +21,7 @@ import { GetUsersResponseBody } from "./apiTypes/GetUsersResponseBody";
 import type { MagicLinkInspectResponseBody } from "./apiTypes/MagicLinkInspectResponseBody";
 import type { MagicLinkRequestBody } from "./apiTypes/MagicLinkRequestBody";
 import type { MagicLinkTokenBody } from "./apiTypes/MagicLinkTokenBody";
+import type { MagicLinkVerifyRequestBody } from "./apiTypes/MagicLinkVerifyRequestBody";
 import type { MagicLinkVerifyResponseBody } from "./apiTypes/MagicLinkVerifyResponseBody";
 import { Meeting } from "./apiTypes/Meeting";
 import type { MeetingLinkResponseBody } from "./apiTypes/MeetingLinkResponseBody";
@@ -1030,7 +1031,7 @@ export class QaClient {
 
     /** Uses the link up and logs in (the server sets the session cookie). */
     verify_magic_link = async (token: string): Promise<AuthResult<MagicLinkVerifyResponseBody>> => {
-        const body: MagicLinkTokenBody = { token };
+        const body: MagicLinkVerifyRequestBody = { token };
         const result = await this.authRequest<MagicLinkVerifyResponseBody>(
             "POST",
             "magic_link_verify",

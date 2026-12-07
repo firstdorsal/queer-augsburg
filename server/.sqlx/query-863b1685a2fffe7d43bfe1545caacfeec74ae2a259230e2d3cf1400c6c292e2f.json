@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (\n                    SELECT FROM sessions s\n                    WHERE s.id = $1 AND s.user_id = $2\n                        AND CASE WHEN session_is_login(s, $3)\n                            THEN slide_session(s.id, $3, $4, $5) IS NOT NULL\n                            ELSE false END\n                ) AS \"live!\",\n                EXISTS (\n                    SELECT FROM users\n                    WHERE _id = $2 AND 'UpdateDocuments' = ANY(capabilities)\n                ) AS \"may_edit!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "may_edit!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "863b1685a2fffe7d43bfe1545caacfeec74ae2a259230e2d3cf1400c6c292e2f"
+}

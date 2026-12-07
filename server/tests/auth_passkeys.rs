@@ -1,7 +1,7 @@
 //! Passkeys end to end through the real router, with a software authenticator
 //! (`webauthn-authenticator-rs` `SoftPasskey`) in the browser's place: register, list, rename
-//! and delete, and every way a registration must fail. No route asks for a passkey's answer:
-//! the check of one is tested where it is (`methods/auth_passkeys.rs`, `auth/store.rs`).
+//! and delete, every way a registration must fail, and the sessions a deleted passkey ends.
+//! A login that asks for a passkey's answer is in `auth_second_factor.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -14,8 +14,9 @@ mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{
     authenticator, create, create_on, flags, next_peer, register, register_finish, register_start,
-    session_with_passkey,
+    with_claimed_id,
 };
+use auth_support::second_factor::{session_without_second_factor, Factor};
 use auth_support::{AuthTest, Call, PASSKEY_ADDED, PASSKEY_REMOVED};
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
@@ -125,28 +126,28 @@ async fn registrations_belong_to_their_session_and_are_limited() {
             "{name:?}"
         );
     }
+    // A second ceremony, started while the account has no passkey to exclude from it.
+    let second = register_start(&test, &here).await.json();
+    // The first ceremony was left for its own session, which stores the passkey with it.
+    let answer = register_finish(&test, &here, ceremony, credential.clone(), "Handy").await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
     // The same credential id stored for this user already: 409, and the ceremony is used up.
+    // The id is claimed by another authenticator's registration, as a client of its own can
+    // send it.
     let raw_id = URL_SAFE_NO_PAD
         .decode(credential["rawId"].as_str().unwrap())
         .unwrap();
     let anna: String = test
         .scalar("SELECT _id FROM users WHERE email = 'anna@example.org'")
         .await;
-    sqlx::query(
-        "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) \
-         VALUES ('copy', $1, $2, '{}', 'Kopie', 0)",
-    )
-    .bind(&anna)
-    .bind(&raw_id)
-    .execute(&test.db.pool)
-    .await
-    .unwrap();
-    let answer = register_finish(&test, &here, ceremony, credential.clone(), "Handy").await;
+    let ceremony = second["ceremony_id"].as_str().unwrap();
+    let claimed = with_claimed_id(&create(&mut authenticator(), &second["options"]), &raw_id);
+    let answer = register_finish(&test, &here, ceremony, claimed.clone(), "Nochmal").await;
     assert_eq!(
         (answer.status, answer.code()),
         (StatusCode::CONFLICT, "passkey_exists".to_string())
     );
-    let answer = register_finish(&test, &here, ceremony, credential.clone(), "Handy").await;
+    let answer = register_finish(&test, &here, ceremony, claimed, "Nochmal").await;
     assert_eq!(answer.code(), "ceremony_invalid");
     test.execute("DELETE FROM webauthn_credentials").await;
     // The same credential id stored for another user: no clash (ids are unique per user, and
@@ -222,7 +223,7 @@ async fn registrations_belong_to_their_session_and_are_limited() {
     }
     let start = register_start(&test, &here).await.json();
     let nineteenth = create(&mut phone, &start["options"]);
-    register(&test, &there, &mut phone, "Nummer 20").await;
+    register(&test, &here, &mut phone, "Nummer 20").await;
     let answer = register_finish(
         &test,
         &here,
@@ -303,6 +304,8 @@ async fn rename_and_delete_only_ones_own() {
         .call(Call::post("/api/auth/passkey_delete/", json!({"id": id})).cookie(&anna))
         .await;
     assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    // The session that registered the passkey proved it by that, and went with it.
+    assert!(answer.clears_cookie());
     // Mails: one added at once; the removal within ten minutes of it waits for the
     // housekeeping.
     test.mails_to("anna@example.org", PASSKEY_ADDED, 1);
@@ -310,6 +313,7 @@ async fn rename_and_delete_only_ones_own() {
         .notices_when_due("anna@example.org", PASSKEY_REMOVED)
         .await;
     assert!(removed.text.contains("der Passkey „Laptop“ entfernt"));
+    let anna = test.login_by_link("anna@example.org").await;
     let answer = test
         .call(Call::post("/api/auth/passkey_delete/", json!({"id": id})).cookie(&anna))
         .await;
@@ -511,9 +515,10 @@ async fn credential_ids_outside_16_to_1023_bytes_are_refused() {
 }
 
 /// A new passkey outlives every session, so adding one needs a login of the last 15 minutes, at the
-/// start and for the ceremony at its end.
+/// start and for the ceremony at its end. What else a change of the second factors asks of a
+/// login is in `auth_second_factor.rs`.
 #[tokio::test]
-async fn adding_a_passkey_needs_a_recent_login() {
+async fn adding_a_passkey_needs_a_login_of_the_last_fifteen_minutes() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
@@ -563,8 +568,11 @@ async fn adding_a_passkey_needs_a_recent_login() {
         (answer.status, answer.code()),
         (StatusCode::FORBIDDEN, "reauth_required".to_string())
     );
-    // …and a ceremony started in time, whose login is then set further back, at the end.
-    let fresh = test.login_by_link("anna@example.org").await;
+    // …and a ceremony started in time, whose login is then set further back, at the end. The
+    // account has a passkey by now, so its login proves it.
+    let fresh = test
+        .login_by_link_with("anna@example.org", Factor::Passkey(&mut phone))
+        .await;
     let start = register_start(&test, &fresh).await.json();
     age_login(16).await;
     let credential = create(&mut authenticator(), &start["options"]);
@@ -588,18 +596,6 @@ async fn adding_a_passkey_needs_a_recent_login() {
     test.drop().await;
 }
 
-/// Whether the cookie's session is live.
-async fn live(test: &AuthTest, cookie: &str) -> bool {
-    let answer = test
-        .call(Call::get("/api/auth/session/").cookie(cookie))
-        .await;
-    match answer.status {
-        StatusCode::OK => true,
-        StatusCode::UNAUTHORIZED => false,
-        other => panic!("{other}: {}", answer.text()),
-    }
-}
-
 /// The ids of the sessions that name the passkey `name`.
 async fn sessions_of_passkey(test: &AuthTest, name: &str) -> Vec<i64> {
     sqlx::query_scalar(
@@ -613,38 +609,39 @@ async fn sessions_of_passkey(test: &AuthTest, name: &str) -> Vec<i64> {
 }
 
 /// Deleting a passkey ends exactly the sessions that name it: a lost device's session goes
-/// with its passkey, whether the passkey was the second factor of the session's login or, in
-/// a row a release with a login by passkey alone wrote, the whole login. The open editors of
-/// those sessions are told at once, and when the request's own session is one of them, its
-/// cookie is removed. The link session and the other passkey's session stay.
+/// with its passkey. Those are the sessions of a login that proved it as its second factor,
+/// the session that registered it, and a row a release with a login by passkey alone wrote.
+/// Their open editors are told at once, and when the request's own session is one of them,
+/// its cookie is removed. The sessions that proved the account's other passkey stay.
 #[tokio::test]
 async fn deleting_a_passkey_ends_the_sessions_that_name_it() {
     use backend::auth::Revocation;
+    const ANNA: &str = "anna@example.org";
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let link = test.login_by_link("anna@example.org").await;
-    register(&test, &link, &mut authenticator(), "Handy").await;
-    register(&test, &link, &mut authenticator(), "Laptop").await;
-    let by_phone = session_with_passkey(&test, "anna@example.org", "Handy").await;
-    let by_phone_alone = session_with_passkey(&test, "anna@example.org", "Handy").await;
-    let by_laptop = session_with_passkey(&test, "anna@example.org", "Laptop").await;
+    let setup = test.login_by_link(ANNA).await;
+    let (mut phone, mut laptop) = (authenticator(), authenticator());
+    register(&test, &setup, &mut phone, "Handy").await;
+    register(&test, &setup, &mut laptop, "Laptop").await;
+    let by_phone = test
+        .login_by_link_with(ANNA, Factor::Passkey(&mut phone))
+        .await;
+    let by_laptop = test
+        .login_by_link_with(ANNA, Factor::Passkey(&mut laptop))
+        .await;
+    let other_laptop = test
+        .login_by_link_with(ANNA, Factor::Passkey(&mut laptop))
+        .await;
+    // The row of a login by the passkey alone: no login while the account has a passkey, and
+    // a session of the phone's passkey all the same.
+    let by_phone_alone = session_without_second_factor(&test, ANNA, "Passkey", Some("Handy")).await;
+    assert!(test.session(&by_phone_alone).await.is_none());
+    // The session that registered both proved the first by that.
     let phone_sessions = sessions_of_passkey(&test, "Handy").await;
-    assert_eq!(phone_sessions.len(), 2);
-    // The row of a login by the passkey alone, which the server reads as any session.
-    test.execute(&format!(
-        "UPDATE sessions SET method = 'Passkey', second_factor = NULL, second_factor_at = NULL \
-         WHERE id = {}",
-        phone_sessions[1]
-    ))
-    .await;
-    let session = test
-        .call(Call::get("/api/auth/session/").cookie(&by_phone_alone))
-        .await
-        .json();
-    assert_eq!(session["method"], "Passkey");
+    assert_eq!(phone_sessions.len(), 3);
     let ids = test
-        .call(Call::get("/api/auth/passkeys/").cookie(&link))
+        .call(Call::get("/api/auth/passkeys/").cookie(&setup))
         .await
         .json();
     let id_of = |name: &str| {
@@ -658,39 +655,23 @@ async fn deleting_a_passkey_ends_the_sessions_that_name_it() {
     };
     let (phone_id, laptop_id) = (id_of("Handy"), id_of("Laptop"));
     let mut revocations = test.state.auth.subscribe_revocations();
+    let mut told = || {
+        let mut ids = Vec::new();
+        while let Ok(revocation) = revocations.try_recv() {
+            match revocation {
+                Revocation::Session(id) => ids.push(id),
+                Revocation::User(user) => panic!("every session of {user}"),
+            }
+        }
+        ids.sort_unstable();
+        ids
+    };
 
-    // From a session of the phone itself: both of its sessions end, this one's cookie goes.
+    // From a session of the laptop: the phone's sessions end, this one stays with its cookie.
     let answer = test
         .call(
             Call::post("/api/auth/passkey_delete/", json!({"id": phone_id}))
-                .cookie(&by_phone)
-                .peer(&next_peer()),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
-    assert!(answer.clears_cookie());
-    let mut told = Vec::new();
-    while let Ok(revocation) = revocations.try_recv() {
-        told.push(revocation);
-    }
-    assert_eq!(
-        told,
-        phone_sessions
-            .iter()
-            .map(|id| Revocation::Session(*id))
-            .collect::<Vec<_>>()
-    );
-    assert!(!live(&test, &by_phone).await);
-    assert!(!live(&test, &by_phone_alone).await);
-    assert!(live(&test, &by_laptop).await);
-    assert!(live(&test, &link).await);
-
-    // From the link session: the laptop's session ends, this one stays with its cookie.
-    let laptop_sessions = sessions_of_passkey(&test, "Laptop").await;
-    let answer = test
-        .call(
-            Call::post("/api/auth/passkey_delete/", json!({"id": laptop_id}))
-                .cookie(&link)
+                .cookie(&by_laptop)
                 .peer(&next_peer()),
         )
         .await;
@@ -700,13 +681,28 @@ async fn deleting_a_passkey_ends_the_sessions_that_name_it() {
         "{:?}",
         answer.set_cookies()
     );
-    assert_eq!(
-        revocations.try_recv().unwrap(),
-        Revocation::Session(laptop_sessions[0])
-    );
-    assert!(revocations.try_recv().is_err());
-    assert!(!live(&test, &by_laptop).await);
-    assert!(live(&test, &link).await);
+    assert_eq!(told(), phone_sessions);
+    assert!(test.session(&setup).await.is_none());
+    assert!(test.session(&by_phone).await.is_none());
+    assert!(test.session(&by_phone_alone).await.is_none());
+    assert!(test.session(&by_laptop).await.is_some());
+    assert!(test.session(&other_laptop).await.is_some());
+
+    // From a session of the laptop itself: both of its sessions end, this one's cookie goes.
+    let laptop_sessions = sessions_of_passkey(&test, "Laptop").await;
+    assert_eq!(laptop_sessions.len(), 2);
+    let answer = test
+        .call(
+            Call::post("/api/auth/passkey_delete/", json!({"id": laptop_id}))
+                .cookie(&by_laptop)
+                .peer(&next_peer()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
+    assert!(answer.clears_cookie());
+    assert_eq!(told(), laptop_sessions);
+    assert!(test.session(&by_laptop).await.is_none());
+    assert!(test.session(&other_laptop).await.is_none());
     // The ended sessions keep their row (for questions about a login) without the passkey.
     assert_eq!(
         test.scalar::<i64>(
@@ -714,7 +710,7 @@ async fn deleting_a_passkey_ends_the_sessions_that_name_it() {
              AND revoked_at IS NOT NULL"
         )
         .await,
-        3
+        5
     );
     test.drop().await;
 }

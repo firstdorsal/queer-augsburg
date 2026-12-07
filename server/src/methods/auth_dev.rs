@@ -3,15 +3,17 @@
 
 use axum::{
     extract::State,
+    http::HeaderMap,
     response::{IntoResponse, Response},
     Json,
 };
 
 use crate::{
     auth::{
+        cookie::session_token_hash,
         email::parse_login_email,
         error::{internal, AuthError},
-        http::{logged_in, AuthJson, MaybeSession},
+        http::{logged_in, AuthJson},
         now_ms,
     },
     state::AppState,
@@ -32,13 +34,14 @@ use crate::{
 )]
 pub async fn dev_login(
     State(state): State<AppState>,
-    MaybeSession(auth): MaybeSession,
+    headers: HeaderMap,
     AuthJson(body): AuthJson<DevLoginRequestBody>,
 ) -> Result<Response, AuthError> {
     let email = parse_login_email(&body.email).ok_or(AuthErrorCode::InvalidEmail)?;
+    let replaced = session_token_hash(&headers, state.auth.secure_cookie());
     let session = state
         .db
-        .dev_login(&email, auth.session(), now_ms())
+        .dev_login(&email, replaced.as_ref(), now_ms())
         .await
         .map_err(|e| internal("dev_login", e))?
         .ok_or(AuthErrorCode::AccountNeedsBoard)?;

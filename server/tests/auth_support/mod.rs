@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod passkeys;
+pub mod second_factor;
 pub mod store;
 
 use crate::db_support::TestSchema;
@@ -179,8 +180,43 @@ impl AuthTest {
         token_in(&links[count - 1].text)
     }
 
-    /// A session as a mailed link makes it: request, open, use. Returns the cookie's value.
-    pub async fn login_by_link(&self, email: &str) -> String {
+    /// A login email that only this test has: `name` and the test's schema. The lock of an
+    /// address (`magic_link:<address>`) is one per database, not per schema, so tests that
+    /// log the same address in at the same moment wait for each other. A test that takes a
+    /// waiting statement to have reached the lock the test holds it at needs an address
+    /// nobody else locks.
+    pub fn own_address(&self, name: &str) -> String {
+        format!("{name}.{}@example.org", self.schema.name)
+    }
+
+    /// The row of the cookie's session, whatever it is worth as a login: its id.
+    pub async fn session_id(&self, cookie: &str) -> i64 {
+        let hash = backend::auth::tokens::parse_token(cookie).unwrap();
+        sqlx::query_scalar("SELECT id FROM sessions WHERE token_hash = $1")
+            .bind(&hash[..])
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The session of the cookie as `GET /api/auth/session/` answers it; `None` if the
+    /// cookie's session is no login (401 `no_session`).
+    pub async fn session(&self, cookie: &str) -> Option<serde_json::Value> {
+        let answer = self
+            .call(Call::get("/api/auth/session/").cookie(cookie))
+            .await;
+        match answer.status {
+            StatusCode::OK => Some(answer.json()),
+            StatusCode::UNAUTHORIZED => {
+                assert_eq!(answer.code(), "no_session");
+                None
+            }
+            other => panic!("{other}: {}", answer.text()),
+        }
+    }
+
+    /// A link mailed to `email`, as the member asks for it: its token.
+    pub async fn link_for(&self, email: &str) -> String {
         let sent = self.link_mails().len();
         let answer = self
             .call(Call::post(
@@ -190,16 +226,29 @@ impl AuthTest {
             .await;
         assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text());
         let token = self.link_token(sent + 1);
+        // Out of the way of the per-address cooldown and hourly cap for the next link.
+        self.execute("UPDATE magic_link_tokens SET created_at = created_at - 7200000")
+            .await;
+        token
+    }
+
+    /// A session as a mailed link alone makes it: request, open, use. The account needs no
+    /// second factor, or this fails ([`second_factor`] has the login of one that does).
+    /// Returns the cookie's value.
+    pub async fn login_by_link(&self, email: &str) -> String {
+        let token = self.link_for(email).await;
         let answer = self
             .call(Call::post(
                 "/api/auth/magic_link_verify/",
                 serde_json::json!({"token": token}),
             ))
             .await;
-        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-        // Out of the way of the per-address cooldown and hourly cap for the next login.
-        self.execute("UPDATE magic_link_tokens SET created_at = created_at - 86400000")
-            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "the link alone logs {email} in: {}",
+            answer.text()
+        );
         answer.session_cookie().unwrap()
     }
 

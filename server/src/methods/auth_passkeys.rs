@@ -14,8 +14,8 @@ use crate::{
         http::{clear_cookie, no_session, AuthJson, RequireSession},
         ids::{CeremonyId, PasskeyId},
         notices::start_notices,
-        now_ms, passkey_name, require_recent_login,
-        store::RegisterProblem,
+        now_ms, passkey_name, require_fresh_login,
+        store::{DeleteProblem, RegisterProblem},
         webauthn::{registration_options, CREDENTIAL_ID_LENGTHS},
         Revocation, MAX_PASSKEYS,
     },
@@ -31,6 +31,21 @@ const REJECTED: AuthError = AuthError::Code(AuthErrorCode::PasskeyRejected);
 
 fn state_json(state: &impl serde::Serialize, route: &str) -> Result<serde_json::Value, AuthError> {
     serde_json::to_value(state).map_err(|e| internal(route, e))
+}
+
+/// Whether the account has a second factor, which a change of them asks the session's login
+/// to have proven ([`require_fresh_login`]).
+async fn has_second_factor(
+    state: &AppState,
+    user_id: &str,
+    route: &str,
+) -> Result<bool, AuthError> {
+    let factors = state
+        .db
+        .second_factors_of(user_id)
+        .await
+        .map_err(|e| internal(route, e))?;
+    Ok(!factors.is_empty())
 }
 
 #[utoipa::path(
@@ -53,13 +68,14 @@ pub async fn passkeys(
 }
 
 /// Starts registering a passkey for the logged-in user. The ceremony belongs to this session,
-/// whose login must be at most 15 minutes old (else 403 `reauth_required`).
+/// whose login must be a full one of the last 15 minutes: the link, and the second factor if
+/// the account has one (else 403 `reauth_required`).
 #[utoipa::path(
     post,
     path = "/api/auth/passkey_register_start/",
     responses(
         (status = 200, description = "The ceremony; options is PublicKeyCredentialCreationOptionsJSON", body = PasskeyRegisterStartResponseBody),
-        (status = 401, description = "no_session", body = crate::types::AuthErrorBody),
+        (status = 401, description = "no_session, also for a session that proved no second factor though the account has one", body = crate::types::AuthErrorBody),
         (status = 403, description = "reauth_required: the login is older than 15 minutes", body = crate::types::AuthErrorBody),
         (status = 409, description = "too_many_passkeys", body = crate::types::AuthErrorBody),
         (status = 429, description = "rate_limited", body = crate::types::AuthErrorBody)
@@ -73,7 +89,8 @@ pub async fn passkey_register_start(
 ) -> Result<Response, AuthError> {
     const ROUTE: &str = "passkey_register_start";
     let (user_id, session) = (user.user_id, user.session);
-    require_recent_login(&session, now_ms())?;
+    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    require_fresh_login(&session, has_factor, now_ms())?;
     let Some(profile) = state
         .db
         .registration_profile(&user_id, Uuid::new_v4())
@@ -112,7 +129,10 @@ pub async fn passkey_register_start(
     .into_response())
 }
 
-/// Stores the new passkey under `name` and mails the login email about it.
+/// Stores the new passkey under `name` and mails the login email about it. This session has
+/// proven the passkey from here on. The account's other sessions that proved no second
+/// factor end, and their open editors close: with a second factor, the link alone is no
+/// login any more.
 #[utoipa::path(
     post,
     path = "/api/auth/passkey_register_finish/",
@@ -120,7 +140,7 @@ pub async fn passkey_register_start(
     responses(
         (status = 201, description = "Registered", body = PasskeyResponseBody),
         (status = 400, description = "invalid_name, invalid_request, or ceremony_invalid (unknown, expired, used or of another session)", body = crate::types::AuthErrorBody),
-        (status = 401, description = "no_session, or passkey_rejected (also for a credential id too short or too long)", body = crate::types::AuthErrorBody),
+        (status = 401, description = "no_session (also when the session ended while the passkey was made), or passkey_rejected (also for a credential id too short or too long)", body = crate::types::AuthErrorBody),
         (status = 403, description = "reauth_required: the ceremony started more than 15 minutes after the login", body = crate::types::AuthErrorBody),
         (status = 409, description = "passkey_exists or too_many_passkeys", body = crate::types::AuthErrorBody),
         (status = 429, description = "rate_limited", body = crate::types::AuthErrorBody)
@@ -129,6 +149,7 @@ pub async fn passkey_register_start(
 )]
 pub async fn passkey_register_finish(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     RequireSession(user): RequireSession,
     AuthJson(body): AuthJson<PasskeyRegisterFinishRequestBody>,
 ) -> Result<Response, AuthError> {
@@ -145,7 +166,8 @@ pub async fn passkey_register_finish(
         .map_err(|e| internal(ROUTE, e))?
         .ok_or(AuthErrorCode::CeremonyInvalid)?;
     // The start checked it; again here, for the time the ceremony was made.
-    require_recent_login(&session, ceremony.created_at)?;
+    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    require_fresh_login(&session, has_factor, ceremony.created_at)?;
     let ceremony_state: PasskeyRegistration =
         serde_json::from_value(ceremony.state).map_err(|e| internal(ROUTE, e))?;
     let credential: RegisterPublicKeyCredential =
@@ -158,20 +180,26 @@ pub async fn passkey_register_finish(
     if !CREDENTIAL_ID_LENGTHS.contains(&passkey.cred_id().len()) {
         return Err(REJECTED);
     }
-    let info = match state
+    let registered = match state
         .db
-        .register_passkey(&user_id, &passkey, &name, now)
+        .register_passkey(&user_id, session, &passkey, &name, now)
         .await
         .map_err(|e| internal(ROUTE, e))?
     {
-        Ok(info) => info,
+        Ok(registered) => registered,
         Err(RegisterProblem::TooManyPasskeys) => return Err(AuthErrorCode::TooManyPasskeys.into()),
         Err(RegisterProblem::Exists) => return Err(AuthErrorCode::PasskeyExists.into()),
+        Err(RegisterProblem::NoLogin) => return Ok(no_session(&state.auth, &headers)),
     };
+    for revoked in &registered.revoked_sessions {
+        state.auth.revoke(Revocation::Session(*revoked));
+    }
     notify(&state, &user_id, now).await;
     Ok((
         StatusCode::CREATED,
-        Json(PasskeyResponseBody { passkey: info }),
+        Json(PasskeyResponseBody {
+            passkey: registered.info,
+        }),
     )
         .into_response())
 }
@@ -207,17 +235,20 @@ pub async fn passkey_rename(
     Ok(Json(PasskeyResponseBody { passkey }).into_response())
 }
 
-/// Deletes one of the user's passkeys, ends the sessions its logins made (this one too, if it
-/// was made with it: then the cookie is removed) and tells the login email about it. A passkey
-/// step like the others.
+/// Deletes one of the user's passkeys, ends the sessions whose logins proved it (this one too,
+/// if it did: then the cookie is removed) and those of the account that proved no second
+/// factor, and tells the login email about it. Like adding one, it needs a full login of the
+/// last 15 minutes (else 403 `reauth_required`): a cookie of any age must not take an
+/// account's second factors away. A passkey step like the others.
 #[utoipa::path(
     post,
     path = "/api/auth/passkey_delete/",
     request_body = PasskeyDeleteRequestBody,
     responses(
-        (status = 204, description = "Deleted; the sessions of its logins ended, and the cookie is removed if this session was one of them"),
+        (status = 204, description = "Deleted; the sessions whose logins proved it and the account's sessions that proved no second factor ended, and the cookie is removed if this session was one of them"),
         (status = 400, description = "invalid_request", body = crate::types::AuthErrorBody),
-        (status = 401, description = "no_session", body = crate::types::AuthErrorBody),
+        (status = 401, description = "no_session, also for a session that proved no second factor though the account has one, and when the session ended while the request ran", body = crate::types::AuthErrorBody),
+        (status = 403, description = "reauth_required: the login is older than 15 minutes", body = crate::types::AuthErrorBody),
         (status = 404, description = "not_found (also for another user's passkey)", body = crate::types::AuthErrorBody),
         (status = 429, description = "rate_limited", body = crate::types::AuthErrorBody)
     ),
@@ -225,18 +256,26 @@ pub async fn passkey_rename(
 )]
 pub async fn passkey_delete(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     RequireSession(user): RequireSession,
     AuthJson(body): AuthJson<PasskeyDeleteRequestBody>,
 ) -> Result<Response, AuthError> {
+    const ROUTE: &str = "passkey_delete";
     let (user_id, session) = (user.user_id, user.session);
-    let id = PasskeyId::parse(&body.id).ok_or(AuthErrorCode::NotFound)?;
     let now = now_ms();
-    let deleted = state
+    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    require_fresh_login(&session, has_factor, now)?;
+    let id = PasskeyId::parse(&body.id).ok_or(AuthErrorCode::NotFound)?;
+    let deleted = match state
         .db
-        .delete_passkey(&user_id, &id, now)
+        .delete_passkey(&user_id, session, &id, now)
         .await
-        .map_err(|e| internal("passkey_delete", e))?
-        .ok_or(AuthErrorCode::NotFound)?;
+        .map_err(|e| internal(ROUTE, e))?
+    {
+        Ok(deleted) => deleted,
+        Err(DeleteProblem::NotFound) => return Err(AuthErrorCode::NotFound.into()),
+        Err(DeleteProblem::NoLogin) => return Ok(no_session(&state.auth, &headers)),
+    };
     for revoked in &deleted.revoked_sessions {
         state.auth.revoke(Revocation::Session(*revoked));
     }

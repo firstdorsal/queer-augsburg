@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE totp_secrets\n                SET failures = CASE WHEN failures_since + $3 > $2 THEN failures + 1 ELSE 1 END,\n                    failures_since = CASE WHEN failures_since + $3 > $2 THEN failures_since\n                        ELSE $2 END\n                WHERE user_id = $1 AND confirmed_at IS NOT NULL\n                RETURNING failures\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "failures"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f87b0da6d4eba51d5a6258dd6c4efc60e9ef42fcbdd16d2210e14de1b5967f70"
+}

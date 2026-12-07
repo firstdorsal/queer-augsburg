@@ -123,7 +123,10 @@ const AUTH_ERROR_CODES: Record<AuthErrorCode, true> = {
     internal: true,
     reauth_required: true,
     account_needs_board: true,
-    invalid_request: true
+    invalid_request: true,
+    second_factor_required: true,
+    second_factor_rejected: true,
+    link_void: true
 };
 
 export const isAuthErrorCode = (code: unknown): code is AuthErrorCode =>

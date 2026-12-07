@@ -7,7 +7,12 @@ import { RememberedFocus } from "../focus";
 import { G } from "../types";
 
 /** Codes after which only a new link helps. */
-const DEAD_LINK: ReadonlyArray<AuthFailure["code"]> = ["link_invalid", "link_expired", "link_used"];
+const DEAD_LINK: ReadonlyArray<AuthFailure["code"]> = [
+    "link_invalid",
+    "link_expired",
+    "link_used",
+    "link_void"
+];
 /**
  * The address is the contact address of a member without login email (409): neither another
  * try nor a new link to it can log in until the board sets the login email.

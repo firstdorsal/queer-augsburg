@@ -1314,8 +1314,8 @@ sed -i 's/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=9c8d7e6f/' "$R/.env"
 refused "abandon on the new server" '^STOP: qa-server does not run the tag from before' abandon --drop
 abandon_untouched "on the new server"
 # What migration 2 made goes in one statement, as it always did; what the second factor's
-# migration made goes around it when its table is there, its function before the tables it
-# reads and its type after the table that uses it.
+# migration made goes around it when its table is there, its functions before the tables and
+# the function they read and its type after the table that uses it.
 OWN_LOGIN_DROP='DROP FUNCTION session_live, slide_session, login_needs_board; DROP TABLE webauthn_ceremonies, account_notices, sessions, webauthn_credentials, magic_link_tokens, auth_keys; DROP TYPE webauthn_ceremony_kind, account_notice_kind, session_method; DROP INDEX members_folded_email; ALTER TABLE users DROP COLUMN email, DROP COLUMN email_verified_at, DROP COLUMN created_at, DROP COLUMN last_login_at, DROP COLUMN webauthn_user_id; DROP FUNCTION fold_login_email'
 abandon_setup
 drill STUB_SECOND_FACTOR_TABLE=f abandon --drop || fail "abandon without the second factor's migration: $(out)"
@@ -1328,7 +1328,7 @@ park release
 drill abandon --drop || fail "abandon: $(out)"
 ends_with "OWN LOGIN DROPPED" || fail "abandon did not end on its line: $(out)"
 [ -e "$D/dropped" ] && [ -s "$D/W/abandoned" ] || fail "abandon did not drop and record it"
-[ "$(cat "$D/dropped")" = "DROP FUNCTION has_second_factor(text); DROP TABLE totp_secrets; $OWN_LOGIN_DROP; DROP TYPE session_second_factor" ] ||
+[ "$(cat "$D/dropped")" = "DROP FUNCTION session_is_login(sessions, bigint); DROP FUNCTION has_second_factor(text); DROP TABLE totp_secrets; $OWN_LOGIN_DROP; DROP TYPE session_second_factor" ] ||
     fail "abandon did not drop what the second factor's migration made around what migration 2 made, in one statement: $(cat "$D/dropped")"
 [ "$(grep -c 'DROP ' "$D/log")" = 1 ] || fail "abandon dropped in more than one statement: $(cat "$D/log")"
 grep -qx "dropped: 7 login emails, 3 passkeys, 0 sessions, 0 links, 2 Authenticator-App keys, and every table, type and users column of the own login's migrations" "$D/out" ||
