@@ -1,7 +1,8 @@
-//! Migration 2 of the own login (`migrations-sql/0002_own_auth.sql`) against a real Postgres,
-//! in a schema per test (`db_support`): its constraints, that the statements of the server
-//! from before it still work on it, and the rollback drill of deployment/README.md (park the
-//! migration's row, the old server's migrator starts, the row back makes it whole again).
+//! The migrations of the own login (`migrations-sql/0002_own_auth.sql`) and of its second
+//! factor (`…_second_factor.sql`) against a real Postgres, in a schema per test (`db_support`):
+//! their constraints, that the statements of the server from before each still work on it, and
+//! the rollback drill of deployment/README.md (park the rows of the migrations an older server
+//! does not know, its migrator starts, the rows back make it whole again).
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +10,8 @@ use backend::db::MIGRATOR;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPool;
 use sqlx::{AssertSqlSafe, Connection};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 mod db_support;
 mod drop_guard;
@@ -28,6 +31,53 @@ async fn refused_by(pool: &PgPool, sql: &str) -> String {
         Err(sqlx::Error::Database(e)) => e.constraint().unwrap_or("-").to_string(),
         Err(e) => panic!("{sql}: {e}"),
     }
+}
+
+/// The files of `migrations-sql`, oldest first.
+fn migration_files() -> Vec<PathBuf> {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations-sql");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The migrator of an older server: it knows only the first `known` migrations.
+async fn older_migrator(known: usize) -> Migrator {
+    let directory = tempfile::tempdir().unwrap();
+    for file in &migration_files()[..known] {
+        std::fs::copy(file, directory.path().join(file.file_name().unwrap())).unwrap();
+    }
+    let migrator = Migrator::new(directory.path()).await.unwrap();
+    assert_eq!(migrator.iter().count(), known);
+    migrator
+}
+
+/// How many migrations come before the one of the second factor. It is found by its name
+/// (`…_second_factor.sql`), not by its number, which is given when its branch is merged.
+fn migrations_before_the_second_factor() -> usize {
+    migration_files()
+        .iter()
+        .position(|file| {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            name.ends_with("_second_factor.sql")
+        })
+        .unwrap()
+}
+
+/// The CHECK constraints of `sessions`: name and definition.
+async fn session_checks(pool: &PgPool) -> BTreeMap<String, String> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
+         WHERE conrelid = 'sessions'::regclass AND contype = 'c'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
 }
 
 #[tokio::test]
@@ -254,15 +304,16 @@ async fn sessions_links_credentials_and_ceremonies_keep_their_shape() {
     )
     .await
     .unwrap();
-    // Only a passkey login's session names a passkey. A notice of a passkey names it, one of a
-    // changed login email names nothing and has its recipient.
+    // Only a session made with a passkey names one (the migration of the second factor gave
+    // the rule its name and its second half). A notice of a passkey names it, one of a changed
+    // login email names nothing and has its recipient.
     for (sql, constraint) in [
         (
             session
                 .replace(hash, &hash.replace("01'", "03'"))
                 .replace("method, created_at", "method, credential_id, created_at")
                 .replace("'MagicLink', 0", "'MagicLink', 'c', 0"),
-            "sessions_check1",
+            "sessions_credential_factor",
         ),
         (
             "INSERT INTO account_notices (user_id, kind, changed_at) \
@@ -318,6 +369,481 @@ async fn sessions_links_credentials_and_ceremonies_keep_their_shape() {
     schema.drop().await;
 }
 
+/// The migration of the second factor on a database the server from before it has filled: the
+/// rows stay, and of the CHECKs of `sessions` exactly one is replaced. 0002 gave `credential_id
+/// IS NULL OR method = 'Passkey'` no name, so the migration finds it by its definition; the
+/// constraints are read here before and after, and every other one is the same by name and
+/// definition. The migrators end one before that migration and with it, so a later migration
+/// that changes `sessions` again does not change what is read here.
+#[tokio::test]
+async fn the_second_factor_migration_widens_the_one_check_about_the_passkey_of_a_session() {
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let pool = schema.pool(2).await;
+    let before_it = migrations_before_the_second_factor();
+    older_migrator(before_it).await.run(&pool).await.unwrap();
+    for sql in [
+        "INSERT INTO users (_id, email) VALUES ('u', 'u@example.org')",
+        "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) \
+         VALUES ('c', 'u', decode(repeat('01', 16), 'hex'), '{}', 'Handy', 0)",
+        // A link login and a passkey login of the server from before.
+        "INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at, \
+         last_seen_at, idle_expires_at, absolute_expires_at) VALUES \
+         (decode(repeat('01', 32), 'hex'), 'u', 'MagicLink', NULL, 0, 0, 10, 20), \
+         (decode(repeat('02', 32), 'hex'), 'u', 'Passkey', 'c', 0, 0, 10, 20)",
+        "INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, \
+         expires_at) VALUES (decode(repeat('00', 32), 'hex'), 'u@example.org', '/ich', \
+         decode(repeat('00', 32), 'hex'), 0, 1)",
+        "INSERT INTO webauthn_ceremonies (_id, kind, user_id, state, created_at, expires_at) \
+         VALUES ('before', 'Authentication', 'u', '{}', 0, 1)",
+    ] {
+        execute(&pool, sql).await.unwrap();
+    }
+    let before = session_checks(&pool).await;
+    assert_eq!(before.len(), 3, "{before:?}");
+    let about_the_passkey: Vec<&String> = before
+        .iter()
+        .filter(|(_, definition)| definition.contains("credential_id"))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(about_the_passkey.len(), 1, "{before:?}");
+    let about_the_expiry = before
+        .iter()
+        .find(|(_, definition)| definition.contains("idle_expires_at"))
+        .map(|(name, _)| name.clone())
+        .unwrap();
+
+    older_migrator(before_it + 1)
+        .await
+        .run(&pool)
+        .await
+        .unwrap();
+    let mut expected = before.clone();
+    expected.remove(about_the_passkey[0]);
+    expected.insert(
+        "sessions_credential_factor".to_string(),
+        "CHECK (((credential_id IS NULL) OR (method = 'Passkey'::session_method) OR \
+         (NOT (second_factor IS DISTINCT FROM 'Passkey'::session_second_factor))))"
+            .to_string(),
+    );
+    expected.insert(
+        "sessions_second_factor_with_its_time".to_string(),
+        "CHECK (((second_factor IS NULL) = (second_factor_at IS NULL)))".to_string(),
+    );
+    assert_eq!(session_checks(&pool).await, expected);
+
+    // The rows from before: no second factor, no failure, no link.
+    let sessions: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT method::text, credential_id, second_factor IS NULL AND second_factor_at IS NULL \
+         FROM sessions ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sessions,
+        [
+            ("MagicLink".to_string(), None, true),
+            ("Passkey".to_string(), Some("c".to_string()), true)
+        ]
+    );
+    let link: (i32, Option<i64>) =
+        sqlx::query_as("SELECT second_factor_failures, voided_at FROM magic_link_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(link, (0, None));
+    let ceremony_link: Option<i64> =
+        sqlx::query_scalar("SELECT magic_link_token_id FROM webauthn_ceremonies")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ceremony_link, None);
+
+    // `factor` is the second factor and its time.
+    let session = |number: u8, method: &str, credential: &str, factor: &str, idle: i64| {
+        format!(
+            "INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor, \
+             second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at) \
+             VALUES (decode(repeat('{number:02x}', 32), 'hex'), 'u', '{method}', {credential}, \
+             {factor}, 0, 0, {idle}, 20)"
+        )
+    };
+    for (sql, constraint) in [
+        // A second factor has its time, and there is no time without one.
+        (
+            session(3, "MagicLink", "NULL", "'Totp', NULL", 10),
+            "sessions_second_factor_with_its_time",
+        ),
+        (
+            session(3, "MagicLink", "NULL", "NULL, 5", 10),
+            "sessions_second_factor_with_its_time",
+        ),
+        // A session names a passkey only if it was made with one: not with another second
+        // factor, and not without any (where a rule written with `=` would be null and pass).
+        (
+            session(3, "MagicLink", "'c'", "'Totp', 5", 10),
+            "sessions_credential_factor",
+        ),
+        (
+            session(3, "MagicLink", "'c'", "NULL, NULL", 10),
+            "sessions_credential_factor",
+        ),
+        (
+            session(3, "Dev", "'c'", "NULL, NULL", 10),
+            "sessions_credential_factor",
+        ),
+        // The other CHECK without a name is still there: the idle expiry within the absolute.
+        (
+            session(3, "MagicLink", "NULL", "NULL, NULL", 30),
+            about_the_expiry.as_str(),
+        ),
+    ] {
+        assert_eq!(refused_by(&pool, &sql).await, constraint, "{sql}");
+    }
+    for sql in [
+        session(3, "MagicLink", "'c'", "'Passkey', 5", 10),
+        session(4, "MagicLink", "NULL", "'Totp', 5", 10),
+        session(5, "MagicLink", "NULL", "NULL, NULL", 10),
+        session(6, "Dev", "NULL", "NULL, NULL", 10),
+        // What a server from before this migration writes for a passkey login.
+        session(7, "Passkey", "'c'", "NULL, NULL", 10),
+    ] {
+        execute(&pool, &sql).await.unwrap();
+    }
+    // A deleted passkey leaves its sessions without it, whichever way they named it.
+    execute(&pool, "DELETE FROM webauthn_credentials WHERE _id = 'c'")
+        .await
+        .unwrap();
+    let left: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT method::text, second_factor::text FROM sessions \
+         WHERE credential_id IS NULL AND (method = 'Passkey' OR second_factor = 'Passkey') \
+         ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            ("Passkey".to_string(), None),
+            ("MagicLink".to_string(), Some("Passkey".to_string())),
+            ("Passkey".to_string(), None)
+        ]
+    );
+    pool.close().await;
+    schema.drop().await;
+}
+
+/// The migration drops nothing it is not sure about: without the CHECK of 0002 about a
+/// session's passkey, or with a second CHECK that mentions `credential_id`, it fails, and the
+/// database is left as it was (a migration is one transaction).
+#[tokio::test]
+async fn the_second_factor_migration_fails_unless_it_finds_exactly_the_check_it_replaces() {
+    let before_it = migrations_before_the_second_factor();
+    let with_it = older_migrator(before_it + 1).await;
+    let its_version = with_it.iter().last().unwrap().version;
+    for another in [false, true] {
+        let Some(schema) = TestSchema::new().await else {
+            return;
+        };
+        let pool = schema.pool(2).await;
+        older_migrator(before_it).await.run(&pool).await.unwrap();
+        let before = session_checks(&pool).await;
+        let about_the_passkey = before
+            .iter()
+            .find(|(_, definition)| definition.contains("credential_id"))
+            .map(|(name, _)| name.clone())
+            .unwrap();
+        let (change, found) = if another {
+            (
+                "ALTER TABLE sessions ADD CONSTRAINT sessions_another \
+                 CHECK (credential_id <> 'x')"
+                    .to_string(),
+                format!("found: sessions_another, {about_the_passkey}"),
+            )
+        } else {
+            (
+                format!("ALTER TABLE sessions DROP CONSTRAINT {about_the_passkey}"),
+                "found: none".to_string(),
+            )
+        };
+        execute(&pool, &change).await.unwrap();
+        let changed = session_checks(&pool).await;
+        // On a connection of its own: sqlx returns this error with its migration lock still
+        // held by the session.
+        let mut refused_on = schema.connection().await;
+        let refused = with_it.run(&mut refused_on).await.unwrap_err();
+        refused_on.close().await.unwrap();
+        assert!(
+            matches!(
+                refused,
+                sqlx::migrate::MigrateError::ExecuteMigration(_, version)
+                    if version == its_version
+            ),
+            "{refused}"
+        );
+        let message = format!("{refused:?}");
+        assert!(
+            message.contains("sessions must have exactly one CHECK that mentions credential_id")
+                && message.contains(&found),
+            "{message}"
+        );
+        assert_eq!(session_checks(&pool).await, changed);
+        let (applied, anything_new): (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM _sqlx_migrations), \
+             to_regclass('totp_secrets') IS NOT NULL \
+             OR to_regtype('session_second_factor') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((applied, anything_new), (before_it as i64, false));
+        pool.close().await;
+        schema.drop().await;
+    }
+}
+
+/// The migration of the second factor beside the sessions: the key of an Authenticator-App,
+/// the failures and the voiding of a link, the link of a login ceremony, and the four new kinds
+/// of notices.
+#[tokio::test]
+async fn authenticator_apps_link_failures_bound_ceremonies_and_their_notices_keep_their_shape() {
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let db = schema.migrated(2).await;
+    let pool = &db.pool;
+    execute(
+        pool,
+        "INSERT INTO users (_id, email) VALUES ('u', 'u@example.org'), ('v', 'v@example.org')",
+    )
+    .await
+    .unwrap();
+    // `columns` and `values` are further ones, each starting with a comma.
+    let secret = |user: &str, bytes: usize, columns: &str, values: &str| {
+        format!(
+            "INSERT INTO totp_secrets (user_id, secret, created_at{columns}) \
+             VALUES ('{user}', decode(repeat('5a', {bytes}), 'hex'), 0{values})"
+        )
+    };
+    execute(pool, &secret("u", 20, "", "")).await.unwrap();
+    // As set up: not confirmed, no code accepted, no wrong one counted.
+    let fresh: (Option<i64>, Option<i64>, i32, Option<i64>) = sqlx::query_as(
+        "SELECT confirmed_at, last_used_step, failures, failures_since FROM totp_secrets",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(fresh, (None, None, 0, None));
+    for (sql, constraint) in [
+        // One per account, of an account that exists; the key is 20 bytes.
+        (secret("u", 20, "", ""), "totp_secrets_user_id_key"),
+        (secret("nobody", 20, "", ""), "totp_secrets_user_id_fkey"),
+        (secret("v", 19, "", ""), "totp_secrets_secret_check"),
+        (secret("v", 21, "", ""), "totp_secrets_secret_check"),
+        // Failures are counted from 0, and exactly a count above 0 has its window's start.
+        (
+            secret("v", 20, ", failures, failures_since", ", -1, 1"),
+            "totp_secrets_failures_check",
+        ),
+        (secret("v", 20, ", failures", ", 1"), "totp_secrets_check"),
+        (
+            secret("v", 20, ", failures_since", ", 1"),
+            "totp_secrets_check",
+        ),
+        // A confirmed secret has the step of its confirming code, which so cannot log in.
+        (
+            secret("v", 20, ", confirmed_at", ", 1"),
+            "totp_secrets_confirmed_with_its_step",
+        ),
+        (
+            "UPDATE totp_secrets SET confirmed_at = 1 WHERE user_id = 'u'".to_string(),
+            "totp_secrets_confirmed_with_its_step",
+        ),
+    ] {
+        assert_eq!(refused_by(pool, &sql).await, constraint, "{sql}");
+    }
+    // Confirmed with its step: as the confirmation of a setup does it, and stored at once.
+    let confirmed_and_counting = secret(
+        "v",
+        20,
+        ", confirmed_at, last_used_step, failures, failures_since",
+        ", 1, 60000000, 9, 2",
+    );
+    for sql in [
+        "UPDATE totp_secrets SET confirmed_at = 1, last_used_step = 60000000 WHERE user_id = 'u'",
+        confirmed_and_counting.as_str(),
+    ] {
+        execute(pool, sql).await.unwrap();
+    }
+
+    // A link starts without failures and is not void.
+    let link_id: i64 = sqlx::query_scalar(
+        "INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, \
+         expires_at) VALUES (decode(repeat('00', 32), 'hex'), 'u@example.org', '/ich', \
+         decode(repeat('00', 32), 'hex'), 0, 10) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let link: (i32, Option<i64>) =
+        sqlx::query_as("SELECT second_factor_failures, voided_at FROM magic_link_tokens")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(link, (0, None));
+    // A failure count is never negative. A voided link is expired by then (the expiry is what
+    // a server from before obeys) and was not used; it stays so, and a used link is not voided.
+    // One statement after the other on the one link, which expires at 10.
+    let voided = "magic_link_tokens_voided_is_expired_and_unused";
+    for (change, refused) in [
+        (
+            "second_factor_failures = -1",
+            Some("magic_link_tokens_second_factor_failures_check"),
+        ),
+        ("voided_at = 3", Some(voided)),
+        ("consumed_at = 2", None),
+        ("voided_at = 3, expires_at = 3", Some(voided)),
+        ("consumed_at = NULL", None),
+        (
+            "second_factor_failures = 5, voided_at = 3, expires_at = 3",
+            None,
+        ),
+        ("consumed_at = 4", Some(voided)),
+        ("expires_at = 4", Some(voided)),
+        ("expires_at = 2", None),
+    ] {
+        let sql = format!("UPDATE magic_link_tokens SET {change}");
+        match refused {
+            Some(constraint) => assert_eq!(refused_by(pool, &sql).await, constraint, "{sql}"),
+            None => execute(pool, &sql).await.unwrap(),
+        }
+    }
+
+    // A login ceremony names the link it belongs to, or none; a deleted link takes its
+    // ceremonies along and no other.
+    let ceremony = |id: &str, link: &str| {
+        format!(
+            "INSERT INTO webauthn_ceremonies (_id, kind, user_id, magic_link_token_id, state, \
+             created_at, expires_at) VALUES ('{id}', 'Authentication', 'u', {link}, '{{}}', 0, 1)"
+        )
+    };
+    let sql = ceremony("unknown", &(link_id + 1).to_string());
+    assert_eq!(
+        refused_by(pool, &sql).await,
+        "webauthn_ceremonies_magic_link_token_id_fkey"
+    );
+    for sql in [
+        ceremony("bound", &link_id.to_string()),
+        ceremony("unbound", "NULL"),
+    ] {
+        execute(pool, &sql).await.unwrap();
+    }
+    execute(pool, "DELETE FROM magic_link_tokens")
+        .await
+        .unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT _id FROM webauthn_ceremonies")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["unbound"]);
+
+    // The new kinds of notices name nothing, by the CHECK migration 2 already had, and go to
+    // the account's login email.
+    for kind in [
+        "TotpAdded",
+        "TotpRemoved",
+        "SecondFactorsRemoved",
+        "TotpBlocked",
+    ] {
+        let sql = format!(
+            "INSERT INTO account_notices (user_id, kind, detail, changed_at) \
+             VALUES ('u', '{kind}', 'x', 0)"
+        );
+        assert_eq!(
+            refused_by(pool, &sql).await,
+            "account_notices_check1",
+            "{sql}"
+        );
+        execute(pool, &sql.replace("'x'", "NULL")).await.unwrap();
+    }
+
+    // A deleted user takes its Authenticator-App and its notices along.
+    execute(pool, "DELETE FROM users WHERE _id = 'u'")
+        .await
+        .unwrap();
+    let left: (Vec<String>, i64) = sqlx::query_as(
+        "SELECT ARRAY(SELECT user_id FROM totp_secrets), (SELECT count(*) FROM account_notices)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(left, (vec!["v".to_string()], 0));
+    drop(db);
+    schema.drop().await;
+}
+
+/// `has_second_factor`, the one definition of it: a passkey, or an Authenticator-App that a
+/// code confirmed. One that is set up but not confirmed is none.
+#[tokio::test]
+async fn an_account_has_a_second_factor_with_a_passkey_or_a_confirmed_authenticator_app() {
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let db = schema.migrated(2).await;
+    let pool = &db.pool;
+    for sql in [
+        "INSERT INTO users (_id) VALUES ('none'), ('passkey'), ('unconfirmed'), ('confirmed'), \
+         ('both')",
+        "INSERT INTO webauthn_credentials (_id, user_id, credential_id, passkey, name, created_at) \
+         VALUES ('c1', 'passkey', decode(repeat('01', 16), 'hex'), '{}', 'Handy', 0), \
+         ('c2', 'both', decode(repeat('01', 16), 'hex'), '{}', 'Handy', 0)",
+        "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) \
+         VALUES ('unconfirmed', decode(repeat('5a', 20), 'hex'), 0, NULL, NULL), \
+         ('confirmed', decode(repeat('5a', 20), 'hex'), 0, 1, 1), \
+         ('both', decode(repeat('5a', 20), 'hex'), 0, 1, 1)",
+    ] {
+        execute(pool, sql).await.unwrap();
+    }
+    let with_one = || async {
+        let with_one: Vec<String> =
+            sqlx::query_scalar("SELECT _id FROM users WHERE has_second_factor(_id) ORDER BY _id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        with_one
+    };
+    assert_eq!(with_one().await, ["both", "confirmed", "passkey"]);
+    let without: Vec<String> =
+        sqlx::query_scalar("SELECT _id FROM users WHERE NOT has_second_factor(_id) ORDER BY _id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(without, ["none", "unconfirmed"]);
+    // An account that does not exist has none; no account at all is no answer.
+    let (nobody, null): (Option<bool>, Option<bool>) =
+        sqlx::query_as("SELECT has_second_factor('nobody'), has_second_factor(NULL)")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!((nobody, null), (Some(false), None));
+    // The confirming code makes it one; the last factor removed, there is none.
+    for sql in [
+        "UPDATE totp_secrets SET confirmed_at = 2, last_used_step = 2 \
+         WHERE user_id = 'unconfirmed'",
+        "DELETE FROM webauthn_credentials WHERE user_id = 'passkey'",
+        "DELETE FROM webauthn_credentials WHERE user_id = 'both'",
+        "DELETE FROM totp_secrets WHERE user_id = 'confirmed'",
+    ] {
+        execute(pool, sql).await.unwrap();
+    }
+    assert_eq!(with_one().await, ["both", "unconfirmed"]);
+    drop(db);
+    schema.drop().await;
+}
+
 /// What the server from before migration 2 does with users: create them by id, store a
 /// membership, read one and the member list. None of it may notice the new columns.
 #[tokio::test]
@@ -366,9 +892,154 @@ async fn the_server_from_before_still_works_on_the_new_schema() {
     schema.drop().await;
 }
 
-/// deployment/README.md "The own login", going back: the row of migration 2 is parked, the
-/// image from before (whose migrator knows only 0001) starts on the database, and forward
-/// again the parked row makes the full migrator a no-op.
+/// What the server from before the second factor (release `3fff8c39`) does with rows that
+/// only a server after it makes: a session that proved a second factor, a voided link, a login
+/// ceremony bound to its link. Its statements are kept here word for word (`auth/store.rs` of
+/// that release: `session_by_token_hash`, `inspect_magic_link`, `login_with_magic_link`,
+/// `take_ceremony`, `purge_auth`), because the server's own change with the second factor.
+/// None of them may notice the new columns, and a voided link is one it refuses too. What that
+/// server writes itself, rows without the new columns, the tests above store. The four new
+/// kinds of notices are the one thing it cannot read, as their migration says.
+#[tokio::test]
+async fn the_server_from_before_the_second_factor_still_works_on_the_new_schema() {
+    use backend::auth::store::CeremonyKind;
+    use backend::types::SessionMethod;
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let db = schema.migrated(2).await;
+    let pool = &db.pool;
+    let now = 100_i64;
+    for sql in [
+        "INSERT INTO users (_id, email) VALUES ('u', 'u@example.org')",
+        "INSERT INTO sessions (token_hash, user_id, method, second_factor, second_factor_at, \
+         created_at, last_seen_at, idle_expires_at, absolute_expires_at) VALUES \
+         (decode(repeat('01', 32), 'hex'), 'u', 'MagicLink', 'Totp', 5, 5, 5, 500, 900)",
+        "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) \
+         VALUES ('u', decode(repeat('5a', 20), 'hex'), 0, 1, 1)",
+        // Voided at 50 after five wrong proofs, which also moved its expiry there from 600;
+        // and a link in use, with the ceremony of its second step.
+        "INSERT INTO magic_link_tokens (token_hash, email, redirect_to, requester, created_at, \
+         expires_at, second_factor_failures, voided_at) VALUES \
+         (decode(repeat('02', 32), 'hex'), 'u@example.org', '/ich', \
+         decode(repeat('00', 32), 'hex'), 0, 50, 5, 50), \
+         (decode(repeat('03', 32), 'hex'), 'u@example.org', '/ich', \
+         decode(repeat('00', 32), 'hex'), 60, 660, 1, NULL)",
+        "INSERT INTO webauthn_ceremonies (_id, kind, user_id, magic_link_token_id, state, \
+         created_at, expires_at) SELECT ceremony._id, 'Authentication', 'u', t.id, '{}', 60, 420 \
+         FROM magic_link_tokens t, (VALUES ('taken'), ('purged')) AS ceremony (_id) \
+         WHERE t.voided_at IS NULL",
+    ] {
+        execute(pool, sql).await.unwrap();
+    }
+
+    // A request with the session's cookie: live, and slid.
+    let session: Option<(i64, String, i64, SessionMethod, Option<i64>)> = sqlx::query_as(
+        r#"
+            SELECT s.id, s.user_id, s.created_at, s.method AS "method: SessionMethod",
+                slide_session(s.id, $2, $3, $4) AS "expires_at?"
+            FROM sessions s
+            WHERE s.token_hash = $1 AND session_live(s, $2)
+            "#,
+    )
+    .bind(&[1_u8; 32][..])
+    .bind(now)
+    .bind(1000_i64)
+    .bind(now - 60)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    let (_, user_id, created_at, method, expires_at) = session.unwrap();
+    assert_eq!(
+        (user_id.as_str(), created_at, method, expires_at),
+        ("u", 5, SessionMethod::MagicLink, Some(900))
+    );
+
+    // The voided link: its page says "expired" (`expires_at <= now`), and its use finds no row.
+    let inspected: (String, Option<i64>, i64, bool, bool) = sqlx::query_as(
+        r#"
+            SELECT t.email, t.consumed_at, t.expires_at,
+                EXISTS (SELECT FROM users u WHERE u.email = t.email) AS "account_exists!",
+                login_needs_board(t.email) AS "needs_board!"
+            FROM magic_link_tokens t WHERE t.token_hash = $1
+            "#,
+    )
+    .bind(&[2_u8; 32][..])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        inspected,
+        ("u@example.org".to_string(), None, 50, true, false)
+    );
+    assert!(inspected.2 <= now);
+    let used: Option<(String, String)> = sqlx::query_as(
+        r#"
+            UPDATE magic_link_tokens SET consumed_at = $2
+            WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > $2
+            RETURNING email, redirect_to
+            "#,
+    )
+    .bind(&[2_u8; 32][..])
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    assert_eq!(used, None);
+
+    // A ceremony bound to a link is a login ceremony to it like any other.
+    let taken: Option<(CeremonyKind, Option<String>, serde_json::Value, i64)> = sqlx::query_as(
+        r#"
+            DELETE FROM webauthn_ceremonies
+            WHERE _id = $1 AND expires_at > $2 AND session_id IS NOT DISTINCT FROM $3
+            RETURNING kind AS "kind: CeremonyKind", user_id, state, created_at
+            "#,
+    )
+    .bind("taken")
+    .bind(now)
+    .bind(None::<i64>)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        taken,
+        Some((
+            CeremonyKind::Authentication,
+            Some("u".to_string()),
+            serde_json::json!({}),
+            60
+        ))
+    );
+
+    // Its hourly purge: the links go, with the ceremony that is still bound to one of them,
+    // and the session once it has ended long enough.
+    let links = sqlx::query("DELETE FROM magic_link_tokens WHERE created_at < $1")
+        .bind(1000_i64)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    let sessions =
+        sqlx::query("DELETE FROM sessions WHERE LEAST(idle_expires_at, revoked_at) < $1")
+            .bind(1000_i64)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    let ceremonies: i64 = sqlx::query_scalar("SELECT count(*) FROM webauthn_ceremonies")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!((links, sessions, ceremonies), (2, 1, 0));
+    drop(db);
+    schema.drop().await;
+}
+
+/// deployment/README.md "The own login", going back: the rows of the migrations an older image
+/// does not know are parked, that image (whose migrator knows only the ones before) starts on
+/// the database, and forward again the parked rows make the full migrator a no-op. Once for
+/// every older image there is: the one from before the own login knows only 0001, each later
+/// one a migration more.
 #[tokio::test]
 async fn the_rollback_drill() {
     let Some(schema) = TestSchema::new().await else {
@@ -382,84 +1053,83 @@ async fn the_rollback_drill() {
     )
     .await
     .unwrap();
-
-    // The image from before refuses a database with a migration it does not know.
-    let old_dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/migrations-sql/0001_initial.sql"
-        ),
-        old_dir.path().join("0001_initial.sql"),
-    )
-    .unwrap();
-    let old = Migrator::new(old_dir.path()).await.unwrap();
-    assert_eq!(old.iter().count(), 1);
-    // On a connection of its own: sqlx returns this error with its migration lock still
-    // held by the session (the old server exits on it, which ends the session).
-    let mut refused_on = schema.connection().await;
-    let refused = old.run(&mut refused_on).await.unwrap_err();
-    assert!(
-        matches!(refused, sqlx::migrate::MigrateError::VersionMissing(2)),
-        "{refused}"
-    );
-    refused_on.close().await.unwrap();
-
-    // Parked: the row is copied away and deleted.
-    let parked: (i64, String, Vec<u8>) = sqlx::query_as(
-        "SELECT version, description, checksum FROM _sqlx_migrations WHERE version = 2",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let full_row: Vec<String> =
-        sqlx::query_scalar("SELECT t::text FROM _sqlx_migrations t WHERE version = 2")
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let files = migration_files();
+    let versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
+    assert_eq!(versions, (1..=files.len() as i64).collect::<Vec<_>>());
     // The checksum sqlx keeps is the SHA-384 of the file as it is: the rollout compares a
-    // release's 0002_own_auth.sql with the parked row by `sha384sum`.
-    {
+    // release's migration files with the parked rows by `sha384sum`.
+    for (version, file) in versions.iter().zip(&files) {
         use sha2::{Digest, Sha384};
-        let file = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/migrations-sql/0002_own_auth.sql"
-        ))
-        .unwrap();
-        assert_eq!(parked.2, Sha384::digest(&file).to_vec());
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{version:04}_")), "{name}");
+        let checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+                .bind(version)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let file = std::fs::read(file).unwrap();
+        assert_eq!(checksum, Sha384::digest(&file).to_vec(), "{name}");
     }
-    execute(
-        pool,
-        "CREATE TABLE parked AS SELECT * FROM _sqlx_migrations WHERE version = 2",
-    )
-    .await
-    .unwrap();
-    execute(pool, "DELETE FROM _sqlx_migrations WHERE version = 2")
-        .await
-        .unwrap();
-    old.run(pool).await.unwrap();
-    // The old server works on it; the rows of the own login stay untouched.
-    db.create_user("during-rollback").await.unwrap();
-    assert!(db.get_user("u").await.unwrap().is_some());
 
-    // Forward again: exactly the parked row back, and the full migrator has nothing to do.
-    execute(pool, "INSERT INTO _sqlx_migrations SELECT * FROM parked")
-        .await
-        .unwrap();
-    MIGRATOR.run(pool).await.unwrap();
-    let back: (i64, String, Vec<u8>) = sqlx::query_as(
-        "SELECT version, description, checksum FROM _sqlx_migrations WHERE version = 2",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(back, parked);
-    let row_again: Vec<String> =
-        sqlx::query_scalar("SELECT t::text FROM _sqlx_migrations t WHERE version = 2")
+    for known in 1..files.len() {
+        let unknown = &versions[known..];
+        // The older image refuses a database with a migration it does not know.
+        let old = older_migrator(known).await;
+        // On a connection of its own: sqlx returns this error with its migration lock still
+        // held by the session (the old server exits on it, which ends the session).
+        let mut refused_on = schema.connection().await;
+        let refused = old.run(&mut refused_on).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                sqlx::migrate::MigrateError::VersionMissing(version) if version == unknown[0]
+            ),
+            "{refused}"
+        );
+        refused_on.close().await.unwrap();
+
+        // Parked: the rows are copied away and deleted.
+        let rows = || async {
+            let rows: Vec<(i64, String, Vec<u8>, String)> = sqlx::query_as(
+                "SELECT version, description, checksum, t::text FROM _sqlx_migrations t \
+                 WHERE version >= $1 ORDER BY version",
+            )
+            .bind(unknown[0])
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(row_again, full_row);
+            rows
+        };
+        let parked = rows().await;
+        let parked_versions: Vec<i64> = parked.iter().map(|row| row.0).collect();
+        assert_eq!(parked_versions, unknown);
+        for sql in [
+            "CREATE TABLE parked AS SELECT * FROM _sqlx_migrations WHERE version >= ",
+            "DELETE FROM _sqlx_migrations WHERE version >= ",
+        ] {
+            execute(pool, &format!("{sql}{}", unknown[0]))
+                .await
+                .unwrap();
+        }
+        old.run(pool).await.unwrap();
+        // The older server works on it; the rows of the own login stay untouched.
+        db.create_user(&format!("during-rollback-to-{known}"))
+            .await
+            .unwrap();
+        assert!(db.get_user("u").await.unwrap().is_some());
+
+        // Forward again: exactly the parked rows back, and the full migrator has nothing to do.
+        execute(
+            pool,
+            "INSERT INTO _sqlx_migrations SELECT * FROM parked ORDER BY version",
+        )
+        .await
+        .unwrap();
+        execute(pool, "DROP TABLE parked").await.unwrap();
+        MIGRATOR.run(pool).await.unwrap();
+        assert_eq!(rows().await, parked);
+    }
     let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE _id = 'u'")
         .fetch_one(pool)
         .await
@@ -470,9 +1140,9 @@ async fn the_rollback_drill() {
 }
 
 /// The statements that delete by time or by a parent row find their rows by an index: the
-/// hourly purges, the cascades from a deleted user or a purged session to their ceremonies,
-/// the sessions of a deleted passkey, and the members whose contact address is a folded login
-/// email. Asked with sequential scans off, so the plan shows whether an index fits the
+/// hourly purges, the cascades from a deleted user, a purged session or a purged link to their
+/// ceremonies, the sessions of a deleted passkey, and the members whose contact address is a
+/// folded login email. Asked with sequential scans off, so the plan shows whether an index fits the
 /// statement at all (on a few rows the planner would scan either way).
 #[tokio::test]
 async fn deletes_by_time_and_by_parent_have_their_indexes() {
@@ -507,6 +1177,10 @@ async fn deletes_by_time_and_by_parent_have_their_indexes() {
         (
             "DELETE FROM webauthn_ceremonies WHERE session_id = 1",
             "webauthn_ceremonies_session",
+        ),
+        (
+            "DELETE FROM webauthn_ceremonies WHERE magic_link_token_id = 1",
+            "webauthn_ceremonies_magic_link_token",
         ),
         (
             "SELECT FROM members WHERE fold_login_email(email) = 'a@example.org'",

@@ -6,14 +6,16 @@
 # `Listening on` within 60 s; its start line about the trusted proxies names traefik's address
 # alone (what O1 required of turing's config.yml), it logs that the Interossea login's legacy
 # routes are on (cached old bundles renew without pause on a 404), and nothing mentions a dev
-# login; migration 2 is in _sqlx_migrations with success = t; pg-owner-check.sql passes. Both
-# start lines are matched exactly as the server prints them.
+# login; _sqlx_migrations has exactly the release's migrations with success = t;
+# pg-owner-check.sql passes. Both start lines are matched exactly as the server prints them.
 #
-# Stops: no release checked out, no O1 record of its images or no way back kept by day step 1
-# (nothing was changed); the tag names another build than O1 pulled (qa-server not started;
-# "Going back"). After the start, with the new server left running ("Going back"): another
-# image, no `Listening on` within 60 s, other trusted proxies, no line about the legacy routes
-# or a dev login in its log, migration 2 not applied, an object qa_app does not own.
+# Stops: no release checked out, no O1 record of its images, no way back kept by day step 1 or
+# a checkout whose migrations are not an unbroken 0001, 0002, … (nothing was changed); the tag
+# names another build than O1 pulled (qa-server not started; "Going back"). After the start,
+# with the new server left running ("Going back"): another image, no `Listening on` within
+# 60 s, other trusted proxies, no line about the legacy routes or a dev login in its log,
+# _sqlx_migrations that cannot be read or does not have exactly the release's migrations with
+# success = t, an object qa_app does not own.
 #
 #     bash deployment/own-auth/on-turing.sh day4-server
 #
@@ -31,6 +33,7 @@ SHA=$(cat "$W/sha")
 WANT=$(release_image server)
 [ -n "$WANT" ] || stop "$W/release-images names no server image: O1 did not finish"
 way_back_kept
+MIGRATIONS=$(checked_out_migrations "nothing was changed")
 bash "$W/src/deployment/set-server-image.sh" .env "$SHA"
 docker compose -p results pull qa-server
 HAVE=$(image_id "$SERVER:$SHA")
@@ -60,8 +63,11 @@ PROXIES=$(grep '^auth: trusted proxies: ' <<<"$LOG" | sort -u || true)
 LEGACY_WANT='auth: Interossea legacy routes ON (auth.interosseaLegacyRoutes), until the cleanup release'
 grep -qxF "$LEGACY_WANT" <<<"$LOG" ||
     stop "the new server does not log '$LEGACY_WANT': its qa-server.yml lacks auth.interosseaLegacyRoutes: true, and cached old bundles would renew without pause; \"Going back\""
-[ "$(owner_sql "SELECT success FROM _sqlx_migrations WHERE version = 2")" = t ] ||
-    stop "migration 2 is not in _sqlx_migrations with success = t: \"Going back\""
+RELEASE_VERSIONS=$(cut -d' ' -f1 <<<"$MIGRATIONS")
+APPLIED_VERSIONS=$(owner_sql "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version") ||
+    stop "cannot read the versions in _sqlx_migrations: \"Going back\""
+[ "$APPLIED_VERSIONS" = "$RELEASE_VERSIONS" ] ||
+    stop "_sqlx_migrations has the migrations '${APPLIED_VERSIONS//$'\n'/ }' with success = t, not '${RELEASE_VERSIONS//$'\n'/ }' of the release: \"Going back\""
 docker exec -i qa-pg psql -X -q -v ON_ERROR_STOP=1 -U qa_owner -d queer-augsburg <"$W/src/deployment/pg-owner-check.sql" ||
     stop "pg-owner-check.sql names objects qa_app does not own (above): \"Going back\""
 echo "NEW SERVER LISTENING $WANT"

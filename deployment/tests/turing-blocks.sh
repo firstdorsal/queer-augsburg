@@ -11,10 +11,12 @@
 #   compose file, two spaces for production's config).
 # Each step of the own login stops at its first failing command, refuses to run without
 # on-turing.sh, documents its success line, and ends with it; the README's index names every
-# step, and names no step that is not there. server/migrations-sql/ holds 0001 and 0002 alone
-# ("Going back" parks migration 2 alone, and O1 refuses any other). The S3 lifecycle rule of
-# "Backups off-host" is valid JSON for the AWS CLI once its placeholder is filled, and expires
-# the backup archives alone.
+# step, and names no step that is not there. server/migrations-sql/ holds what O1 takes as a
+# release's migrations (an unbroken 0001, 0002, …), and the steps park, restore and count the
+# migrations after 0001 by what the database, the parked files and the release say, never by a
+# version written into a step (the next migration's row would stay in the table, and the old
+# server would refuse the database). The S3 lifecycle rule of "Backups off-host" is valid JSON
+# for the AWS CLI once its placeholder is filled, and expires the backup archives alone.
 # What the steps do is deployment/tests/own-auth-drill.sh (stand-ins) and own-auth-sql.sh
 # (Postgres).
 #
@@ -92,10 +94,33 @@ diff <(printf '%s\n' "${steps[@]}" | sort) <(printf '%s\n' "$index") >"$work/ind
     fail "README 'The own login' and deployment/own-auth differ (< script only, > README only): $(cat "$work/index.diff")"
 pass "the README's index of the own login names each of the ${#steps[@]} steps, and nothing else"
 
+# The migrations of this tree are what O1 takes (lib.sh's own rule, run here), so a release cut
+# from it is not refused on the day.
 migrations=$(cd "$DEPLOYMENT/../server/migrations-sql" && ls)
-[ "$migrations" = "$(printf '0001_initial.sql\n0002_own_auth.sql')" ] ||
-    fail "server/migrations-sql/ holds $(echo "$migrations" | tr '\n' ' '), not 0001 and 0002 alone: the own login's 'Going back' parks migration 2 alone and O1 refuses the release; a migration after it waits for the own login's 'After the window'"
-pass "server/migrations-sql/ holds 0001 and 0002 alone"
+taken=$(OWN_AUTH_RUNNER=1 bash -c '. "$1" && release_migrations "O1 would refuse a release with them" "$2"' bash "$OWN/lib.sh" "$migrations" 2>"$work/migrations.err") ||
+    fail "server/migrations-sql/ holds $(echo "$migrations" | tr '\n' ' '): $(cat "$work/migrations.err")"
+[ "$(awk '{ print $2 }' <<<"$taken")" = "$migrations" ] || fail "lib.sh's release_migrations does not name every file of server/migrations-sql/: $taken"
+last=$(printf '%04d' "$(wc -l <<<"$taken")")
+# "Going back" parks the row of every migration after 0001, "Forward again" puts back those the
+# release has, abandon refuses while one is in the table, day step 4 asks for all of the
+# release. A step that asked _sqlx_migrations for one version by its number would leave the
+# next migration out: the old server would refuse the database with its row.
+# The one statement that may: every version after 1, which lib.sh reads. It is left out by
+# its text, so the same comparison anywhere else is caught.
+later='owner_sql "SELECT version FROM _sqlx_migrations WHERE version > 1 ORDER BY version")'
+[ "$(cat "$OWN"/*.sh | grep -cF -- "$later")" = 1 ] && grep -qF -- "$later" "$OWN/lib.sh" ||
+    fail "lib.sh no longer reads every version after 1 from _sqlx_migrations, in one place"
+numbered=$(grep -n '' "$OWN"/*.sh)
+if grep -E '_sqlx_migrations.*version *(=|!=|<>|>=?|<=?|IN) *\(?[0-9]' <<<"${numbered//"$later"/}"; then
+    fail "a step asks _sqlx_migrations for a version by its number (above): the migrations after 0001 are those the database, the parked files and the release name"
+fi
+for use in 'back1-old-server|^TO_PARK=\$\(later_rows_to_park ' 'back1-old-server|^park_later_rows ' 'forward-again|^parked_rows_fit_release ' \
+    'forward-again|^applied_rows_fit_release ' 'forward-again|^restore_parked_rows ' \
+    'o1-checkout|^parked_rows_fit_release ' 'o1-checkout|^MIGRATIONS=\$\(release_migrations ' 'abandon|^APPLIED=\$\(applied_later_versions ' \
+    'day4-server|^MIGRATIONS=\$\(checked_out_migrations '; do
+    grep -qE -- "${use#*|}" "$OWN/${use%%|*}.sh" || fail "${use%%|*}.sh no longer takes the migrations from lib.sh (${use#*|})"
+done
+pass "server/migrations-sql/ holds an unbroken 0001 to $last, as O1 takes them, and no step names a migration after 0001 by its number"
 
 # The lifecycle rule of "Backups off-host": the one put-bucket-lifecycle-configuration line,
 # its JSON argument with the owner's number of days filled in.

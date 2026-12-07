@@ -128,9 +128,9 @@ async fn the_migrations_can_be_run_again_on_every_start() {
             .fetch_all(&test.db.pool)
             .await
             .unwrap();
-    // 0001_initial.sql and 0002_own_auth.sql, each once.
-    assert_eq!(applied, [1, 2]);
-    assert_eq!(applied.len(), backend::db::MIGRATOR.iter().count());
+    // Every migration of `migrations-sql`, each once.
+    let every: Vec<i64> = (1..=backend::db::MIGRATOR.iter().count() as i64).collect();
+    assert_eq!(applied, every);
     test.drop().await;
 }
 

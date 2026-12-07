@@ -8,11 +8,12 @@
 # Stops, with nothing checked out: no O0 record; a release checked out already, or the remains of
 # an O1 cut off before it could clean up (the STOP names the commands); turing's
 # config.yml without traefik's address as the trusted proxy; a release whose privacy notice
-# still has a placeholder of the owner's; a release image CI never pushed;
-# migrations other than 0001 and 0002 ("Going back" parks migration 2 alone); a
-# 0002_own_auth.sql that is not the one whose row is parked. After the checkout: the render, a
-# staged compose file without exactly one plain web image line, or the build of the import
-# image fails; the checkout and $W/staged are then removed again, so O1 can simply run again.
+# still has a placeholder of the owner's; a release image CI never pushed; migrations that
+# are not an unbroken 0001, 0002, … (at least those two); a migration file that is not the
+# one whose row is parked (a parked row of a version the release does not have stays parked,
+# and O1 says so). After the checkout: the render, a staged compose file without exactly one
+# plain web image line, or the build of the import image fails; the checkout and $W/staged are
+# then removed again, so O1 can simply run again.
 #
 #     bash deployment/own-auth/on-turing.sh o1-checkout <short sha>
 #
@@ -51,17 +52,10 @@ docker pull "$WEB:$SHA"
 SERVER_ID=$(image_id "$SERVER:$SHA")
 WEB_ID=$(image_id "$WEB:$SHA")
 [ -n "$SERVER_ID" ] && [ -n "$WEB_ID" ] || stop "the pulled release images have no image ID; nothing was changed"
-MIGRATIONS=$(git -C "$REPO" ls-tree --name-only "$SHA" server/migrations-sql/)
-if [ "$MIGRATIONS" != "$(printf 'server/migrations-sql/0001_initial.sql\nserver/migrations-sql/0002_own_auth.sql')" ]; then
-    stop "the release's migrations are not 0001 and 0002 alone: \"Going back\" parks only migration 2; nothing was changed"
-fi
-if [ -e "$W/sqlx-0002.row" ]; then
-    PARKED=$(cut -f5 "$W/sqlx-0002.row" | sed 's/^\\\\x//')
-    RELEASE=$(git -C "$REPO" cat-file blob "$SHA:server/migrations-sql/0002_own_auth.sql" | sha384sum | cut -d' ' -f1)
-    if [ "$PARKED" != "$RELEASE" ]; then
-        stop "the release's 0002_own_auth.sql is not the one whose row is parked; nothing was changed"
-    fi
-fi
+LISTED=$(git -C "$REPO" ls-tree --name-only "$SHA" server/migrations-sql/)
+MIGRATIONS=$(release_migrations "nothing was changed" "$LISTED")
+release_file() { git -C "$REPO" cat-file blob "$SHA:server/migrations-sql/$1"; }
+parked_rows_fit_release "$MIGRATIONS" "nothing was changed" release_file
 # A failure from the checkout on removes what this run made: a half-done O1 left in place
 # would refuse the next O1 as "checked out already".
 undo_checkout() {

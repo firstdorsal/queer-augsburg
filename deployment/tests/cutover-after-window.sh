@@ -47,8 +47,9 @@ tr -s ' \n' ' ' <"$work/after.md" >"$work/after-flat.txt"
 for wording in 'Then one commit removes from the template the service `qa-db`' \
     '**Not in this release: the `migration_hashes` table (a migration), the `mongo-source` feature with `server/Dockerfile.migrate` and the feature'"'"'s CI steps.**' \
     'They go with the release of the own login'"'"'s "After the window"' \
-    'the own login'"'"'s "Going back" parks migration 2 alone and its O1 refuses a release with any migration but `0001` and `0002`' \
-    'its `import-login-emails`, which brings the login emails over from Interossea, is a binary of the feature' \
+    'the own login'"'"'s "Going back" parks the row of every migration after `0001`, and `abandon` then drops what the own login'"'"'s migrations made and leaves every parked row parked' \
+    'The migration that drops `migration_hashes`, applied before then, would have its row parked with the others and never put back after an `abandon`' \
+    'the own login'"'"'s `import-login-emails`, which brings the login emails over from Interossea, is a binary of the feature' \
     'Only if the owner gives the own login up before its O0 do they go in this release' \
     'this release runs on turing before the own login'"'"'s O0 or after its day step 1, never in between' \
     'every release the own login checks out (O1, also for a new release commit) must contain it'; do

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT factor.kind AS \"kind!: SecondFactorKind\"\n            FROM (VALUES\n                ('Passkey'::session_second_factor,\n                    EXISTS (SELECT FROM webauthn_credentials c WHERE c.user_id = $1)),\n                ('Totp',\n                    EXISTS (SELECT FROM totp_secrets t\n                            WHERE t.user_id = $1 AND t.confirmed_at IS NOT NULL))\n            ) AS factor (kind, present)\n            WHERE factor.present\n            ORDER BY factor.kind\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!: SecondFactorKind",
+        "type_info": {
+          "Custom": {
+            "name": "session_second_factor",
+            "kind": {
+              "Enum": [
+                "Passkey",
+                "Totp"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cee015b53e1df9ba4f48cfbb773cecba4df45c12b24a0a0ba05d726a1ac324e7"
+}

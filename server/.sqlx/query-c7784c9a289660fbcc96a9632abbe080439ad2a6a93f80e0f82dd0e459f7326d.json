@@ -13,7 +13,11 @@
               "Enum": [
                 "PasskeyAdded",
                 "PasskeyRemoved",
-                "LoginEmailChanged"
+                "LoginEmailChanged",
+                "TotpAdded",
+                "TotpRemoved",
+                "SecondFactorsRemoved",
+                "TotpBlocked"
               ]
             }
           }

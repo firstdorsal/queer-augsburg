@@ -3,9 +3,15 @@
 # "The own login", "Going back"). In this order:
 #   - the old build must be at hand: the tag day step 1 noted must name the image ID it noted
 #     (pulled first when it is not here); otherwise nothing is changed;
-#   - qa-server stops; migration 2's row of _sqlx_migrations is parked in $W/sqlx-0002.row (the
-#     old server refuses a database with a migration it does not know), copied into a new file
-#     and checked first, so a second run never overwrites the one copy "Forward again" needs;
+#   - the row of every migration after 0001 that _sqlx_migrations has is copied into a new file
+#     and checked as a row (one line of six fields, its version, success t, a checksum of 96
+#     hex digits). A parked file is never written over, so a second run keeps the one copy
+#     "Forward again" needs: a row whose file is there already must be the row in that file.
+#     Any refusal here changes nothing, qa-server keeps running;
+#   - qa-server stops; each checked copy becomes the parked row of its migration (the old
+#     server refuses a database with a migration it does not know), in a file of its own,
+#     $W/sqlx-<version, four digits>.row ($W/sqlx-0002.row for migration 2), and the rows are
+#     deleted in one statement. A file without its row in the table is parked already;
 #   - while no server runs, what only the new server's housekeeping would delete (the old one
 #     never deletes anything of the own login): every session, link and ceremony, the account
 #     notices that were mailed, and those not mailed whose change is older than a day (the
@@ -14,10 +20,13 @@
 #     server start (it reads Interossea's public key at its start and exits without it); it
 #     must run the noted image ID and log `Listening on`.
 #
-# Stops: no day step 1 record; the old tag names another build (nothing changed); qa-pg does not
-# answer or the own login's tables cannot be looked for (qa-server stays stopped); Interossea
-# does not answer (qa-server not started); the old server runs another image or does not
-# listen within 60 s.
+# Stops, with nothing changed: no day step 1 record; the old tag names another build; qa-pg
+# does not answer or answers something else than the versions of _sqlx_migrations; a row cannot
+# be copied; the copy of a row is not that row (not one line, not six fields, another version,
+# success not t, no checksum of 96 hex digits); a parked file is not the row the table has of
+# its migration. With qa-server stopped: the own login's tables cannot be looked for. Then:
+# Interossea does not answer (qa-server not started); the old server runs another image or does
+# not listen within 60 s.
 #
 #     bash deployment/own-auth/on-turing.sh back1-old-server
 #
@@ -41,19 +50,9 @@ HAVE=$(image_id "$SERVER:$OLD")
 if [ "$HAVE" != "$OLD_ID" ]; then
     stop "$SERVER:$OLD is image '$HAVE', not '$OLD_ID' that ran before the own login. If 'docker image inspect $OLD_ID' still finds it: docker tag $OLD_ID $SERVER:$OLD, then run this again; nothing was changed"
 fi
+TO_PARK=$(later_rows_to_park "nothing was changed")
 docker compose -p results stop qa-server
-case "$(owner_sql "SELECT count(*) FROM _sqlx_migrations WHERE version = 2" || true)" in
-    1)
-        # Into a new file first: a second run must never overwrite the one copy that
-        # "Forward again" needs.
-        owner_sql "COPY (SELECT * FROM _sqlx_migrations WHERE version = 2) TO STDOUT" >"$W/sqlx-0002.row.new"
-        [ "$(wc -l <"$W/sqlx-0002.row.new")" = 1 ] || stop "the copy of migration 2's row is not one line; qa-server stays stopped"
-        mv "$W/sqlx-0002.row.new" "$W/sqlx-0002.row"
-        owner_sql "DELETE FROM _sqlx_migrations WHERE version = 2"
-        ;;
-    0) echo "migration 2 is not applied: nothing to park" ;;
-    *) stop "cannot count migration 2 in _sqlx_migrations; qa-server stays stopped" ;;
-esac
+park_later_rows "$TO_PARK"
 TABLES=$(own_login_tables "qa-server stays stopped")
 case "$TABLES" in
     t)

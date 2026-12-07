@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # "Abandoning the own login": after "Going back" steps 1 and 2, when the own login is not to
 # come back (README "The own login", "Abandoning the own login"). Drops, in one transaction,
-# everything migration 2 made: its tables (sessions, links, passkeys, account notices,
-# ceremonies, the server's keys), its types, functions and index, and its columns of `users`
-# (login email, verification, creation, last login, passkey handle). Interossea stays the
-# login. Writes $W/abandoned, after which "Forward again" and the cleanup of "After the window"
-# refuse.
+# everything the own login's migrations made. Migration 2: its tables (sessions, links,
+# passkeys, account notices, ceremonies, the server's keys), its types, functions and index, and
+# its columns of `users` (login email, verification, creation, last login, passkey handle). The
+# migration of the second factor, only when it was applied (its table `totp_secrets` is there):
+# its function, that table (the keys of the Authenticator-Apps) and its type; its columns go
+# with migration 2's tables. Interossea stays the login. Writes $W/abandoned, after which
+# "Forward again" and the cleanup of "After the window" refuse. The parked rows stay in $W.
 #
 # It then removes /backup/own-auth from the backup volume, the dump of Interossea that O3 and
 # day step 3 wrote for the rollout (every Interossea login email), and names every dump that
@@ -15,9 +17,10 @@
 # lifecycle rule, and the operator's copies of turing's disks with their own retention (README
 # "Backups off-host").
 #
-# Stops, with nothing dropped: no --drop; qa-server does not run the tag from before the own
-# login; migration 2 still in _sqlx_migrations (not parked by "Going back" step 1); qa-pg does
-# not answer; the schema is not the one migration 2 made (the transaction fails whole).
+# Stops, with nothing dropped: no --drop; no day step 1 record; qa-server does not run the tag
+# from before the own login; a migration after 0001 still in _sqlx_migrations (not parked by
+# "Going back" step 1); qa-pg does not answer; the schema is not the one these migrations made
+# (the transaction fails whole).
 #
 #     bash deployment/own-auth/on-turing.sh abandon --drop
 #
@@ -35,17 +38,37 @@ cd "$RESULTS"
 if [ "$(server_tag)" != "$(cat "$W/pre-own-auth/server-tag")" ]; then
     stop "qa-server does not run the tag from before the own login: \"Going back\" first; nothing was dropped"
 fi
-case "$(owner_sql "SELECT count(*) FROM _sqlx_migrations WHERE version = 2" || true)" in
-    0) ;;
-    1) stop "migration 2 is in _sqlx_migrations: \"Going back\" step 1 first; nothing was dropped" ;;
-    *) stop "cannot count migration 2 in _sqlx_migrations; nothing was dropped" ;;
-esac
+APPLIED=$(applied_later_versions "nothing was dropped")
+[ -z "$APPLIED" ] ||
+    stop "_sqlx_migrations still has the row of migration ${APPLIED//$'\n'/ and }: \"Going back\" step 1 first; nothing was dropped"
 TABLES=$(own_login_tables "nothing was dropped")
 if [ "$TABLES" = t ]; then
     COUNTS=$(owner_sql "SELECT format('%s login emails, %s passkeys, %s sessions, %s links', (SELECT count(*) FROM users WHERE email IS NOT NULL), (SELECT count(*) FROM webauthn_credentials), (SELECT count(*) FROM sessions), (SELECT count(*) FROM magic_link_tokens))")
-    # Without CASCADE: anything else that depends on these fails the whole transaction.
-    owner_sql "DROP FUNCTION session_live, slide_session, login_needs_board; DROP TABLE webauthn_ceremonies, account_notices, sessions, webauthn_credentials, magic_link_tokens, auth_keys; DROP TYPE webauthn_ceremony_kind, account_notice_kind, session_method; DROP INDEX members_folded_email; ALTER TABLE users DROP COLUMN email, DROP COLUMN email_verified_at, DROP COLUMN created_at, DROP COLUMN last_login_at, DROP COLUMN webauthn_user_id; DROP FUNCTION fold_login_email"
-    echo "dropped: $COUNTS, and every table, type and users column of migration 2"
+    # What migration 2 made, one statement per kind of object.
+    DROPS=(
+        "DROP FUNCTION session_live, slide_session, login_needs_board"
+        "DROP TABLE webauthn_ceremonies, account_notices, sessions, webauthn_credentials, magic_link_tokens, auth_keys"
+        "DROP TYPE webauthn_ceremony_kind, account_notice_kind, session_method"
+        "DROP INDEX members_folded_email"
+        "ALTER TABLE users DROP COLUMN email, DROP COLUMN email_verified_at, DROP COLUMN created_at, DROP COLUMN last_login_at, DROP COLUMN webauthn_user_id"
+        "DROP FUNCTION fold_login_email"
+    )
+    # The migration of the second factor may never have run here: what it made goes only when
+    # its table is there. Its function reads that table and the passkeys, so it goes before
+    # them; its type is used by `sessions`, so it goes after them.
+    case "$(owner_sql "SELECT to_regclass('public.totp_secrets') IS NOT NULL" || true)" in
+        t)
+            COUNTS="$COUNTS, $(owner_sql "SELECT count(*) FROM totp_secrets") Authenticator-App keys"
+            DROPS=("DROP FUNCTION has_second_factor(text)" "DROP TABLE totp_secrets" "${DROPS[@]}" "DROP TYPE session_second_factor")
+            ;;
+        f) ;;
+        *) stop "cannot look for the second factor's table; nothing was dropped" ;;
+    esac
+    # One psql -c, so one transaction. Without CASCADE: anything else that depends on these
+    # fails the whole transaction.
+    printf -v STATEMENT '%s; ' "${DROPS[@]}"
+    owner_sql "${STATEMENT%; }"
+    echo "dropped: $COUNTS, and every table, type and users column of the own login's migrations"
 else
     echo "no tables of the own login: nothing to drop"
 fi

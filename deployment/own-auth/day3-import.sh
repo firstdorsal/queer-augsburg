@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Day step 3: the login emails, from a fresh dump of Interossea (it still runs, but nobody can
-# reach the app) (README "The own login", "The day"). The import applies migration 2 first;
-# the server of day step 4 finds it applied. It runs twice: the second run must write nothing.
+# reach the app) (README "The own login", "The day"). The import first applies every migration
+# of the release that the database lacks (migration 2 and those after it); the server of day
+# step 4 finds them applied. It runs twice: the second run must write nothing.
 # Reports in $W/import.txt and $W/import-again.txt. Anything but its success line → "Going
 # back".
 #

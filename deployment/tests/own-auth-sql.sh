@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# The SQL of the own login's steps (deployment/own-auth) on a real Postgres with migrations 0001
-# and 0002: the steps run as on-turing.sh sends them, against a docker stand-in that hands
-# `docker exec qa-pg psql …` (and pg_restore) to this Postgres and answers the rest.
+# The SQL of the own login's steps (deployment/own-auth) on a real Postgres with every migration
+# of server/migrations-sql: the steps run as on-turing.sh sends them, against a docker stand-in
+# that hands `docker exec qa-pg psql …` (and pg_restore) to this Postgres and answers the rest.
 # - "Going back" step 1 deletes every session, link and ceremony and the account notices that
 #   were mailed or are older than a day; it keeps passkeys, login emails, the server's keys and
-#   the fresh unmailed notices; it parks migration 2's row.
-# - "Forward again" puts the row back and deletes unmailed notices older than a day.
-# - abandon drops everything migration 2 made: the schema is then the one 0001 alone makes,
-#   object for object (pg_dump --schema-only), and the users' rows are kept; it removes the
+#   the fresh unmailed notices; it parks the row of every migration after 0001, each in its own
+#   file, and a second way back after "Forward again" finds each file to be the row it deletes.
+# - "Forward again" puts the rows back (their checksums are those of the files) and deletes
+#   unmailed notices older than a day; it refuses a release whose migration file is not the one
+#   a parked row was made from; with a release checked out that has 0001 and 0002 alone, only
+#   migration 2's row goes back and the later ones stay parked, and they go back once the
+#   release that has them is checked out.
+# - Day step 4 finds exactly the release's migrations with success = t, or says which it finds.
+# - abandon drops everything the migrations after 0001 made: the schema is then the one 0001
+#   alone makes, object for object (pg_dump --schema-only), and the users' rows are kept. Three
+#   times: with every migration applied, with the later ones' rows parked before migration 2's,
+#   and with migration 2 alone (the second factor's migration never applied). It removes the
 #   rollout's dump of Interossea from the backup volume and names the dumps whose table of
 #   contents still has the own login's tables.
 # - login-support: account, without-login-email, revoke-sessions, delete-passkey (also while a
@@ -80,15 +88,25 @@ apply() { # <file>
         echo 'BEGIN;'
         cat "$1"
         echo
-        echo "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES ($((10#$version)), '$(basename "$1" .sql)', true, '\\x00', 0);"
+        # The checksum as sqlx keeps it: the SHA-384 of the file ("Forward again" compares it).
+        echo "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES ($((10#$version)), '$(basename "$1" .sql)', true, '\\x$(sha384sum "$1" | cut -d' ' -f1)', 0);"
         echo 'COMMIT;'
     } | sql -f -
 }
 schema() { pg_dump -U qa_owner -d "$POSTGRES_DB" --schema-only --no-owner --exclude-table=_sqlx_migrations | grep -vE '^(--|SET |SELECT pg_catalog|\\(un)?restrict )' | sed '/^$/d'; }
-apply "$ROOT/server/migrations-sql/0001_initial.sql"
+command -v sha384sum >/dev/null || fail "needs GNU coreutils (sha384sum), as turing has them"
+migrations=("$ROOT"/server/migrations-sql/*.sql)
+LAST=${#migrations[@]}
+[ "$LAST" -ge 2 ] || fail "server/migrations-sql has $LAST migrations, not at least 0001 and 0002"
+apply "${migrations[0]}"
 schema >"$work/schema-0001.sql"
-apply "$ROOT/server/migrations-sql/0002_own_auth.sql"
-pass "postgres $have: migrations 0001 and 0002 applied"
+own_login_applied() { # [how many migrations]: 0002 and those after it applied, up to that many in all (default: every one)
+    local migration
+    for migration in "${migrations[@]:1:${1:-$LAST}-1}"; do apply "$migration"; done
+}
+own_login_applied
+later=$(seq -s , 2 "$LAST")
+pass "postgres $have: migrations 0001 to $(printf '%04d' "$LAST") applied"
 
 # --- Stand-ins --------------------------------------------------------------------------------
 mkdir -p "$work/bin" "$work/backup"
@@ -110,7 +128,7 @@ case "$*" in
     # abandon's own shell command on the backup volume, /backup in $STUB_BACKUP.
     "run --rm -v qa-backup:/backup postgres:18.6-alpine sh -c "*) exec sh -c "${8//\/backup\//$STUB_BACKUP/}" ;;
     "image inspect "*" --format {{.Id}}" | "inspect qa-server --format {{.Image}}") echo sha256:old ;;
-    "logs qa-server") echo "Listening on [::]:80" ;;
+    "logs qa-server") printf '%s\n' 'auth: trusted proxies: 192.168.160.27/32 (X-Forwarded-For is read from these peers only)' 'auth: Interossea legacy routes ON (auth.interosseaLegacyRoutes), until the cleanup release' 'Listening on http://[::]:80' ;;
     "compose -p results "* | "update "* | "run --rm --network qa-interossea-server "* | "pull "*) ;;
     *) echo "unexpected docker $*" >&2; exit 99 ;;
 esac
@@ -169,6 +187,7 @@ INSERT INTO account_notices (user_id, kind, detail, changed_at, claimed_at, mail
     ('u-anna', 'PasskeyAdded', 'Telefon', $NOW - $DAY, $NOW - $DAY, $NOW - $DAY),
     ('u-anna', 'PasskeyAdded', 'Laptop', $NOW - 2 * $DAY, NULL, NULL),
     ('u-anna', 'PasskeyRemoved', 'Alt', $NOW - $HOUR, NULL, NULL);
+INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) VALUES ('u-anna', decode(repeat('ab', 20), 'hex'), $NOW, $NOW, 1);
 SQL
 }
 count() { sql -c "SELECT count(*) FROM $1"; }
@@ -368,7 +387,19 @@ grep -qx 'deleted: 1 sessions, 0 passkeys, 0 ceremonies, 0 account notices, 1 li
 pass "login-support: delete-account waits for a passkey login and for a link login of the account, and their sessions go with it"
 
 # --- "Going back" step 1 and "Forward again" ---------------------------------------------------
+table_versions() { sql -c "SELECT coalesce(string_agg(version::text, ',' ORDER BY version), '') FROM _sqlx_migrations"; }
+parked_row() { printf '%s/sqlx-%04d.row' "$W" "$1"; } # <version>
+parked() { # <first version>: every migration from it on has its row parked, one line whose checksum is the file's
+    local version
+    for version in $(seq "$1" "$LAST"); do
+        [ "$(wc -l <"$(parked_row "$version")")" = 1 ] &&
+            [ "$(cut -f1,5 "$(parked_row "$version")")" = "$(printf '%s\t\\\\x%s' "$version" "$(sha384sum "${migrations[version - 1]}" | cut -d' ' -f1)")" ] ||
+            fail "the row of migration $version is not parked in $(parked_row "$version")"
+    done
+}
+table_rows() { sql -c "SELECT string_agg(t::text, ' ' ORDER BY version) FROM _sqlx_migrations t"; }
 keys=$(count auth_keys)
+rows_before=$(table_rows)
 step back1-old-server || fail "going back step 1: $(out)"
 last_line_is "$work/out" "OLD SERVER LISTENING" || fail "going back step 1 did not end on its line: $(out)"
 grep -qx 'own login deleted: 4 sessions, 3 links, 1 ceremonies, 2 account notices (mailed, or older than a day)' "$work/out" ||
@@ -376,22 +407,119 @@ grep -qx 'own login deleted: 4 sessions, 3 links, 1 ceremonies, 2 account notice
 for table in sessions magic_link_tokens webauthn_ceremonies; do [ "$(count "$table")" = 0 ] || fail "going back left rows in $table"; done
 [ "$(sql -c "SELECT string_agg(detail, ',' ORDER BY detail) FROM account_notices")" = "Alt,Telefon" ] ||
     fail "going back did not keep exactly the fresh unmailed notices"
-[ "$(count webauthn_credentials)" = 1 ] && [ "$(count auth_keys)" = "$keys" ] && [ "$(sql -c "SELECT count(*) FROM users WHERE email IS NOT NULL")" = 3 ] ||
-    fail "going back took passkeys, keys or login emails"
-[ "$(sql -c 'SELECT count(*) FROM _sqlx_migrations WHERE version = 2')" = 0 ] && [ "$(wc -l <"$W/sqlx-0002.row")" = 1 ] ||
-    fail "going back did not park migration 2's row"
-pass "going back step 1: sessions, links, ceremonies and mailed or day-old notices go; passkeys, keys, login emails and fresh notices stay; the row is parked"
+[ "$(count webauthn_credentials)" = 1 ] && [ "$(count auth_keys)" = "$keys" ] && [ "$(sql -c "SELECT count(*) FROM users WHERE email IS NOT NULL")" = 3 ] &&
+    [ "$(count totp_secrets)" = 1 ] || fail "going back took passkeys, keys, login emails or the keys of Authenticator-Apps"
+# What the server from before the own login starts on: version 1 alone.
+[ "$(table_versions)" = 1 ] || fail "going back left the migrations $(table_versions) in _sqlx_migrations, not 1 alone"
+parked 2
+pass "going back step 1: sessions, links, ceremonies and mailed or day-old notices go; passkeys, keys, login emails and fresh notices stay; the row of every migration after 0001 is parked in its own file"
+
+# A release whose last migration file is not the one its parked row was made from: refused
+# before anything changes.
+mkdir -p "$work/changed/server/migrations-sql"
+cp "${migrations[@]}" "$work/changed/server/migrations-sql/"
+echo "-- changed" >>"$work/changed/server/migrations-sql/$(basename "${migrations[LAST - 1]}")"
+ln -sfn "$work/changed" "$W/src"
+if step forward-again; then fail "forward again took a release whose migration $LAST is not the parked row's: $(out)"; fi
+grep -qx "STOP: the release's $(basename "${migrations[LAST - 1]}") is not the one whose row is parked ($(parked_row "$LAST")): a migration never changes after it ran in production; nothing was changed" "$work/out" ||
+    fail "forward again with a changed migration $LAST did not say why: $(out)"
+[ "$(table_versions)" = 1 ] && ! grep -q 'compose' "$work/log" || fail "forward again with a changed migration $LAST put a row back or stopped qa-server: $(cat "$work/log")"
+ln -sfn "$ROOT" "$W/src"
+pass "forward again refuses a release whose migration file is not the one a parked row was made from"
 
 sql -c "UPDATE account_notices SET changed_at = $NOW - 2 * $DAY WHERE detail = 'Alt'"
 step forward-again || fail "forward again: $(out)"
 last_line_is "$work/out" "FORWARD READY: day step 2 next" || fail "forward again did not end on its line: $(out)"
 grep -qx 'account notices older than a day, not mailed, deleted: 1' "$work/out" || fail "forward again did not delete the day-old notice: $(out)"
 [ "$(sql -c "SELECT string_agg(detail, ',') FROM account_notices")" = Telefon ] || fail "forward again deleted a fresh notice"
-[ "$(sql -c 'SELECT count(*) FROM _sqlx_migrations WHERE version = 2')" = 1 ] || fail "forward again did not put the row back"
-pass "forward again: the parked row goes back, unmailed notices older than a day go"
+[ "$(table_versions)" = "1,$later" ] && [ "$(table_rows)" = "$rows_before" ] || fail "forward again did not put the rows back as they were: $(table_rows)"
+pass "forward again: the parked rows go back, unmailed notices older than a day go"
+
+# --- Day step 4 and the migrations -------------------------------------------------------------
+# With every migration of the release applied, day step 4 gets past its question to
+# _sqlx_migrations and on to the owner check, which stops here: the objects of this database
+# are qa_owner's, since this test applies the migrations as qa_owner. With one row's success f
+# it stops at the question and names the versions it found.
+cp "$R/.env" "$work/env.before"
+echo 9c8d7e6f >"$W/sha"
+echo "server sha256:old" >"$W/release-images"
+ALL=$(seq -s ' ' 1 "$LAST")
+if step day4-server; then fail "day step 4 passed although qa_owner owns the objects: $(out)"; fi
+grep -q '^STOP: pg-owner-check.sql names objects qa_app does not own' "$work/out" ||
+    fail "day step 4 did not get past the migrations to the owner check with every migration applied: $(out)"
+sql -c "UPDATE _sqlx_migrations SET success = false WHERE version = $LAST"
+if step day4-server; then fail "day step 4 passed with migration $LAST not successful: $(out)"; fi
+grep -qx "STOP: _sqlx_migrations has the migrations '$(seq -s ' ' 1 "$((LAST - 1))")' with success = t, not '$ALL' of the release: \"Going back\"" "$work/out" ||
+    fail "day step 4 with migration $LAST not successful did not name the versions it found: $(out)"
+sql -c "UPDATE _sqlx_migrations SET success = true WHERE version = $LAST"
+[ "$(table_rows)" = "$rows_before" ] || fail "the rows are not as they were after the day step 4 cases"
+cp "$work/env.before" "$R/.env"
+rm "$W/sha" "$W/release-images"
+pass "day step 4 finds exactly the release's migrations with success = t, and names the versions it finds otherwise"
+
+# The next way back finds each row in the table and in its file: COPY writes a row that was put
+# back from its file exactly as that file has it, so the files stay and the rows are deleted.
+cp -r "$W" "$work/W.before"
+step back1-old-server || fail "going back again: $(out)"
+[ "$(table_versions)" = 1 ] || fail "going back again left the migrations $(table_versions) in _sqlx_migrations"
+for version in $(seq 2 "$LAST"); do
+    cmp -s "$work/W.before/$(basename "$(parked_row "$version")")" "$(parked_row "$version")" || fail "going back again changed the parked row of migration $version"
+done
+pass "going back after forward again: each row is the one its file holds, and goes"
+
+# A release checked out that has 0001 and 0002 alone: "Forward again" puts back migration 2's row
+# and leaves the later ones parked; the way back from there parks migration 2's row beside them.
+mkdir -p "$work/older/server/migrations-sql"
+cp "${migrations[0]}" "${migrations[1]}" "$work/older/server/migrations-sql/"
+ln -s "$DEPLOYMENT" "$work/older/deployment"
+ln -sfn "$work/older" "$W/src"
+step forward-again || fail "forward again with a release that has 0001 and 0002 alone: $(out)"
+if [ "$LAST" -gt 2 ]; then
+    last_line_is "$work/out" "FORWARD READY: day step 2 next (STILL PARKED: MIGRATION $(seq -s ' AND ' 3 "$LAST"))" ||
+        fail "forward again with a release that has 0001 and 0002 alone did not end on its line naming the rows left: $(out)"
+fi
+[ "$(table_versions)" = 1,2 ] || fail "forward again with a release that has 0001 and 0002 alone left the migrations $(table_versions) in _sqlx_migrations, not 1 and 2"
+for version in $(seq 3 "$LAST"); do
+    grep -q "^migration $version stays parked ($(parked_row "$version")): the release has no migration $version," "$work/out" ||
+        fail "forward again did not say that the row of migration $version stays parked: $(out)"
+done
+parked 3
+step back1-old-server || fail "going back with later rows parked already: $(out)"
+[ "$(table_versions)" = 1 ] || fail "going back with later rows parked already left the migrations $(table_versions) in _sqlx_migrations"
+parked 2
+pass "forward again with a release that has 0001 and 0002 alone puts back migration 2's row only; the way back parks it beside the rows parked already"
+
+# "Forward with a new release commit": forward again ran with the older release, then the
+# release that has every migration is checked out and forward again runs once more. The rows
+# that stayed parked go back beside migration 2's, and the table is as it was.
+step forward-again || fail "forward again with the older release, before the newer one: $(out)"
+[ "$(table_versions)" = 1,2 ] || fail "forward again with the older release left the migrations $(table_versions) in _sqlx_migrations, not 1 and 2"
+ln -sfn "$ROOT" "$W/src"
+step forward-again || fail "forward again with the newer release after the older one: $(out)"
+last_line_is "$work/out" "FORWARD READY: day step 2 next" || fail "forward again with the newer release did not end on its plain line: $(out)"
+grep -qx 'migration 2 is applied already' "$work/out" || fail "forward again with the newer release did not find migration 2 applied: $(out)"
+for version in $(seq 3 "$LAST"); do
+    grep -qx "migration $version: parked row put back" "$work/out" || fail "forward again with the newer release did not put migration $version back: $(out)"
+done
+[ "$(table_versions)" = "1,$later" ] && [ "$(table_rows)" = "$rows_before" ] || fail "forward again with the newer release did not leave the rows as they were: $(table_rows)"
+parked 2
+step back1-old-server || fail "going back after the newer release's forward again: $(out)"
+[ "$(table_versions)" = 1 ] || fail "going back after the newer release's forward again left the migrations $(table_versions) in _sqlx_migrations"
+pass "forward again with the older release and then with the newer one: every row is back as it was, the files stay"
 
 # --- Abandoning the own login -----------------------------------------------------------------
-step back1-old-server >/dev/null || fail "going back before abandoning: $(out)"
+# abandoned <what> <the line that counts what it dropped>: abandon ran to its end, and the schema
+# is the one of 0001 alone again.
+abandoned() {
+    step abandon --drop || fail "abandon ($1): $(out)"
+    last_line_is "$work/out" "OWN LOGIN DROPPED" || fail "abandon ($1) did not end on its line: $(out)"
+    grep -qx "$2" "$work/out" || fail "abandon ($1) did not count what it dropped: $(out)"
+    schema >"$work/schema-abandoned.sql"
+    diff "$work/schema-0001.sql" "$work/schema-abandoned.sql" >"$work/schema.diff" ||
+        fail "after abandon ($1) the schema is not the one of 0001 alone (< 0001, > after abandon): $(cat "$work/schema.diff")"
+    [ "$(table_versions)" = 1 ] || fail "abandon ($1) changed _sqlx_migrations: $(table_versions)"
+}
+# Every migration applied, their rows parked by the way back above.
 pg_dump -U qa_owner -d "$POSTGRES_DB" -Fc -f "$work/backup/pre-own-auth-20261124-090000-000000002.pgdump"
 printf '%s\n' pre-own-auth-20261124-090000-000000002 >"$W/dumps"
 printf 'QA_SERVER_IMAGE_TAG=1a2b3c4d\n' >"$R/.env"
@@ -399,16 +527,47 @@ printf 'QA_SERVER_IMAGE_TAG=1a2b3c4d\n' >"$R/.env"
 mkdir -p "$work/backup/own-auth/interossea" "$work/backup/interossea/interossea"
 for f in own-auth/interossea/users.bson own-auth/interossea/users.metadata.json interossea/interossea/users.bson; do echo x >"$work/backup/$f"; done
 users_before=$(sql -c "SELECT string_agg(_id || capabilities::text, ',' ORDER BY _id) FROM users")
-step abandon --drop || fail "abandon: $(out)"
-last_line_is "$work/out" "OWN LOGIN DROPPED" || fail "abandon did not end on its line: $(out)"
-grep -qx 'dropped: 3 login emails, 1 passkeys, 0 sessions, 0 links, and every table, type and users column of migration 2' "$work/out" ||
-    fail "abandon did not count what it dropped: $(out)"
+# While a row is in the table abandon drops nothing: here the last migration's, put back by hand.
+sql -c "COPY _sqlx_migrations FROM STDIN" <"$(parked_row "$LAST")"
+if step abandon --drop; then fail "abandon dropped while migration $LAST is in _sqlx_migrations: $(out)"; fi
+grep -qx "STOP: _sqlx_migrations still has the row of migration $LAST: \"Going back\" step 1 first; nothing was dropped" "$work/out" || fail "abandon with migration $LAST in the table did not say why: $(out)"
+[ "$(count magic_link_tokens)" = 0 ] && [ ! -e "$W/abandoned" ] || fail "a refused abandon dropped or recorded something"
+sql -c "DELETE FROM _sqlx_migrations WHERE version = $LAST"
+abandoned "every migration applied" "dropped: 3 login emails, 1 passkeys, 0 sessions, 0 links, 1 Authenticator-App keys, and every table, type and users column of the own login's migrations"
 grep -qx '    /backup/pre-own-auth-20261124-090000-000000002.pgdump' "$work/out" || fail "abandon did not name the dump that holds the own login: $(out)"
 grep -qx "removed from the backup volume: /backup/own-auth, the rollout's dump of Interossea (2 files)" "$work/out" || fail "abandon did not say that it removed the rollout's dump of Interossea: $(out)"
 [ ! -e "$work/backup/own-auth" ] || fail "abandon left the rollout's dump of Interossea in the backup volume"
 [ -s "$work/backup/interossea/interossea/users.bson" ] || fail "abandon took Interossea's weekly dump"
-schema >"$work/schema-abandoned.sql"
-diff "$work/schema-0001.sql" "$work/schema-abandoned.sql" >"$work/schema.diff" ||
-    fail "after abandon the schema is not the one of 0001 alone (< 0001, > after abandon): $(cat "$work/schema.diff")"
 [ "$(sql -c "SELECT string_agg(_id || capabilities::text, ',' ORDER BY _id) FROM users")" = "$users_before" ] || fail "abandon changed the users' rows"
-pass "abandon: the schema is the one of 0001 alone, the users' rows are kept, the rollout's dump of Interossea is gone and the dump with the own login is named"
+parked 2
+pass "abandon: the schema is the one of 0001 alone, the users' rows are kept, the parked rows stay, the rollout's dump of Interossea is gone and the dump with the own login is named"
+
+# again [how many migrations]: the own login from the start on this database, for the next case.
+again() {
+    rm -f "$W/abandoned" "$W"/sqlx-*.row
+    own_login_applied "$@"
+    printf 'QA_SERVER_IMAGE_TAG=9c8d7e6f\n' >"$R/.env"
+}
+# The rows of the migrations after 0002 parked before migration 2's (a way back to a release
+# that has 0001 and 0002 alone came first): what they made is there, and goes too.
+again
+sql -c "INSERT INTO users (_id, capabilities, email, email_verified_at, created_at) VALUES ('u-nora', '{}', 'nora@example.org', $NOW, $NOW);
+    INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) VALUES ('u-nora', decode(repeat('ab', 20), 'hex'), $NOW, $NOW, 1), ('u-anna', decode(repeat('cd', 20), 'hex'), $NOW, NULL, NULL)"
+for version in $(seq 3 "$LAST"); do
+    sql -c "COPY (SELECT * FROM _sqlx_migrations WHERE version = $version) TO STDOUT" >"$(parked_row "$version")"
+    sql -c "DELETE FROM _sqlx_migrations WHERE version = $version"
+done
+step back1-old-server || fail "going back with the later rows parked before: $(out)"
+[ "$(table_versions)" = 1 ] || fail "going back with the later rows parked before left the migrations $(table_versions) in _sqlx_migrations"
+parked 2
+abandoned "the later rows parked before migration 2's" "dropped: 1 login emails, 0 passkeys, 0 sessions, 0 links, 2 Authenticator-App keys, and every table, type and users column of the own login's migrations"
+sql -c "DELETE FROM users WHERE _id = 'u-nora'"
+# Migration 2 alone: the second factor's migration was never applied, so nothing of it is there
+# to drop or to count.
+again 2
+[ "$(sql -c "SELECT to_regclass('public.totp_secrets') IS NULL")" = t ] || fail "the second factor's table is there with migration 2 alone"
+step back1-old-server || fail "going back with migration 2 alone: $(out)"
+[ "$(table_versions)" = 1 ] && [ "$(cd "$W" && echo sqlx-*.row)" = sqlx-0002.row ] || fail "going back with migration 2 alone did not park its row alone: $(cd "$W" && echo sqlx-*)"
+abandoned "migration 2 alone" "dropped: 0 login emails, 0 passkeys, 0 sessions, 0 links, and every table, type and users column of the own login's migrations"
+[ "$(sql -c "SELECT string_agg(_id || capabilities::text, ',' ORDER BY _id) FROM users")" = "$users_before" ] || fail "abandon changed the users' rows"
+pass "abandon with the later rows parked before migration 2's, and with migration 2 alone: the schema is the one of 0001 alone each time"

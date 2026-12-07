@@ -15,7 +15,9 @@ use super::{
     SESSION_ABSOLUTE_MS, SESSION_IDLE_MS, SESSION_TOUCH_INTERVAL_MS,
 };
 use crate::db::{store_member_data, DB};
-use crate::types::{AdminCreateMemberLoginEmail, PasskeyInfo, SessionMethod, SubmittedMember};
+use crate::types::{
+    AdminCreateMemberLoginEmail, PasskeyInfo, SecondFactorKind, SessionMethod, SubmittedMember,
+};
 use crate::utils::generate_id;
 use anyhow::Context;
 use rand::RngCore;
@@ -911,6 +913,35 @@ impl DB {
         .await?;
         tx.commit().await?;
         Ok(Some(session))
+    }
+
+    // second factors ---------------------------------------------------------------------
+
+    /// The second factors the account has: `Passkey` if it has at least one passkey, `Totp` if
+    /// a code confirmed its Authenticator-App (a secret that is set up but not confirmed is
+    /// none), in the order the enum declares them, so `Passkey` before `Totp`. These two
+    /// conditions must agree with the SQL function `has_second_factor` (the migration of the
+    /// second factor), which is true exactly when this list is not empty; for a user that does
+    /// not exist the list is empty.
+    pub async fn second_factors_of(&self, user_id: &str) -> anyhow::Result<Vec<SecondFactorKind>> {
+        let kinds = sqlx::query_scalar!(
+            r#"
+            SELECT factor.kind AS "kind!: SecondFactorKind"
+            FROM (VALUES
+                ('Passkey'::session_second_factor,
+                    EXISTS (SELECT FROM webauthn_credentials c WHERE c.user_id = $1)),
+                ('Totp',
+                    EXISTS (SELECT FROM totp_secrets t
+                            WHERE t.user_id = $1 AND t.confirmed_at IS NOT NULL))
+            ) AS factor (kind, present)
+            WHERE factor.present
+            ORDER BY factor.kind
+            "#,
+            user_id
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(kinds)
     }
 
     // account notices --------------------------------------------------------------------

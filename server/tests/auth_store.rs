@@ -1895,3 +1895,56 @@ async fn a_user_handle_is_given_once_and_later_starts_write_nothing() {
         .is_none());
     test.drop().await;
 }
+
+/// The second factors of an account: its passkeys as one, named first, then its
+/// Authenticator-App once a code confirmed it. The list is empty exactly when the SQL function
+/// `has_second_factor` says the account has none.
+#[tokio::test]
+async fn an_account_names_its_second_factors_a_passkey_first_and_only_a_confirmed_app() {
+    use backend::types::SecondFactorKind::{Passkey, Totp};
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    for (name, passkeys, app_confirmed, factors) in [
+        ("none", 0, None, vec![]),
+        ("passkey", 2, None, vec![Passkey]),
+        ("unconfirmed", 0, Some(false), vec![]),
+        ("confirmed", 0, Some(true), vec![Totp]),
+        ("both", 1, Some(true), vec![Passkey, Totp]),
+    ] {
+        let (_, user, _) = session_of(db, &format!("{name}@example.org"), T0).await;
+        for number in 0..passkeys {
+            db.register_passkey(&user, &software_passkey(), &format!("Nr. {number}"), T0)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if let Some(confirmed) = app_confirmed {
+            // Confirmed with the step of the confirming code, as the schema demands.
+            sqlx::query(
+                "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, \
+                 last_used_step) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&user)
+            .bind(&[0x5a_u8; 20][..])
+            .bind(T0)
+            .bind(confirmed.then_some(T0 + MINUTE))
+            .bind(confirmed.then_some((T0 + MINUTE) / 30_000))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            db.second_factors_of(&user).await.unwrap(),
+            factors,
+            "{name}"
+        );
+        let has_one: bool = test
+            .scalar(&format!("SELECT has_second_factor('{user}')"))
+            .await;
+        assert_eq!(has_one, !factors.is_empty(), "{name}");
+    }
+    assert!(db.second_factors_of("nobody").await.unwrap().is_empty());
+    test.drop().await;
+}

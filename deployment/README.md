@@ -80,8 +80,9 @@ EOF
 ```
 
 `set-server-image.sh` prints the tag it replaced; going back is the same with that tag, as long
-as that tag knows every migration the database has (since the own login: a tag from its
-release commit on; further back is "The own login" → "Going back"). `S` is
+as that tag knows every migration the database has (a tag from before a migration does not
+start on a database that has it; back behind the own login's release commit is "The own
+login" → "Going back"). `S` is
 the deployment directory of a checkout of the Postgres cutover commit or a later one: turing's
 own checkout is older and carries local edits (`update-deployment.sh` would reset them), so the
 cutover makes one in `/root/qa-cutover/src`. A server older than the cutover reads MongoDB, so
@@ -1237,13 +1238,15 @@ of `admin.yml`. `mongodb/` stays: it also builds `qa-interossea-db`.
 
 **Not in this release: the `migration_hashes` table (a migration), the `mongo-source` feature
 with `server/Dockerfile.migrate` and the feature's CI steps.** They go with the release of the
-own login's "After the window" ("The own login"): the own login's "Going back" parks migration
-2 alone and its O1 refuses a release with any migration but `0001` and `0002`, so a migration
-before then leaves the own login without a way back, and its `import-login-emails`, which
-brings the login emails over from Interossea, is a binary of the feature, built from
-`server/Dockerfile.migrate`. Only if the owner gives the own login up before its O0 do they go
-in this release (giving it up later needs a plan of its own: the blocks below follow the own
-login's state on turing).
+own login's "After the window" ("The own login"): the own login's "Going back" parks the row of
+every migration after `0001`, and `abandon` then drops what the own login's migrations made and
+leaves every parked row parked. The migration that drops `migration_hashes`, applied before
+then, would have its row parked with the others and never put back after an `abandon`: the
+table gone, and no row in `_sqlx_migrations` that says so. And the own login's
+`import-login-emails`, which brings the login emails over from Interossea, is a binary of the
+feature, built from `server/Dockerfile.migrate`. Only if the owner gives the own login up before
+its O0 do they go in this release (giving it up later needs a plan of its own: the blocks below
+follow the own login's state on turing).
 
 **When, against the own login** (whose blocks keep their state in `/root/qa-own-auth`): this
 release runs on turing before the own login's O0 or after its day step 1, never in between. A
@@ -1434,12 +1437,16 @@ Interossea runs as before. So:
 -   **While the `mongo-source` feature still exists**: `import-login-emails`, which brings the
     login emails over from Interossea, is one of its binaries (O1 builds it from
     `server/Dockerfile.migrate`).
--   **Its migration is migration 2, and no other comes until this rollout's "After the
-    window"**: "Going back" parks version 2 alone, and O1 refuses a release with any migration
-    but `0001` and `0002` (`deployment/tests/turing-blocks.sh` fails on a third file in
-    `server/migrations-sql/`). The cutover's "After the window" therefore leaves its
-    `migration_hashes` migration and the `mongo-source` feature to this rollout's "After the
-    window" (see there).
+-   **Its migrations are every one after `0001`, `0002_own_auth.sql` first, until this
+    rollout's "After the window"**: "Going back" parks the row of each, O1 takes a release
+    whose migrations are an unbroken `0001`, `0002`, … (`deployment/tests/turing-blocks.sh`
+    holds `server/migrations-sql/` to that rule), and `abandon` drops what they made. So a
+    migration that comes inside the window only adds, since the server from before the own
+    login must run on what it made once its row is parked, and it comes with its part of
+    `abandon` (`deployment/tests/own-auth-sql.sh` fails while the schema after `abandon` is not
+    the one of `0001` alone). No step names such a migration by its number. The cutover's
+    "After the window" therefore leaves its `migration_hashes` migration, which drops a table,
+    and the `mongo-source` feature to this rollout's "After the window" (see there).
 
 The way back of both images is a reference the registry never moves, so nothing is tagged on
 turing (no `:pre-own-auth`, unlike the cutover's `:pre-postgres`, which named an untagged
@@ -1661,14 +1668,22 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     CHECKED OUT, RENDERED AND BUILT`: both release images pulled and their IDs noted (the day
     downloads nothing), a checkout of the release commit (its first 8 characters, as CI tags
     the images), its files rendered with production's `config.yml`, and the image with the
-    import tool (`qa-migrate:<sha>`). Stops, with nothing checked out, before O0, without the
-    trusted proxy line, on a release whose `web/src/pages/Impressum.tsx` still has
-    `<MAIL_OPERATOR>` or `<RETENTION_MONTHS>`, on a release image CI never pushed, on any migration but `0001` and
-    `0002`, and on a `0002_own_auth.sql` that is not byte for byte the one whose row "Going
-    back" parked (its checksum is in that row). When the render or the build of the import image
-    fails after the checkout, it removes the checkout and `staged` again: O1 once more after
-    the cause is fixed. Only an O1 cut off before it could clean up leaves them; the next O1
-    then names the two commands that remove them.
+    import tool (`qa-migrate:<sha>`). Stops, with nothing checked out: on an argument that is no
+    short sha, before O0, while a release is checked out, without the trusted proxy line, on a
+    release whose `web/src/pages/Impressum.tsx` git cannot read or that still has
+    `<MAIL_OPERATOR>` or `<RETENTION_MONTHS>`, on a release image CI never pushed or one
+    without an image ID, on migrations that are not an unbroken `0001`, `0002`, … (a gap, fewer
+    than these two, or a file that is no `<four digits>_<name>.sql`), on a parked file that is
+    not the row of its version (one line of six fields, the version in the file's name,
+    `success` `t`, a checksum of 96 hex digits), and on a migration file that git cannot read
+    or that is not byte for byte the one whose row "Going back" parked (the file's checksum is
+    in that row). A parked row of a version the release does not have is no reason to stop: O1
+    says that it stays parked. When something fails after the checkout (the checkout is not at
+    the commit, the render, a staged compose file that does not name the web's image once, the
+    build of the import image), it removes the checkout and `staged` again, or names the
+    command that does when it cannot: O1 once more after the cause is fixed. Only an O1 cut
+    off before it could clean up leaves them; the next O1 then names the two commands that
+    remove them.
 -   **O2.** `bash deployment/own-auth/on-turing.sh o2-compare` → `COMPARED: read every diff
     above (<n> of 4 differ)`. Prints every diff of the rendered files against production and
     notes a checksum of the six files day step 1 replaces and copies; day step 1 refuses to run
@@ -1723,26 +1738,31 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     the new server runs then, and a new attempt starts with "Going back".
 3.  `bash deployment/own-auth/on-turing.sh day3-import` → `LOGIN EMAILS IMPORTED`. The login
     emails, from a fresh dump of Interossea (it still runs, but nobody can reach the app),
-    imported twice: the second run must write nothing. The import applies migration 2 first
-    (the new tables and columns); the server of step 4 finds it applied. Without day step 1's
+    imported twice: the second run must write nothing. The import first applies every migration
+    of the release that the database lacks (migration 2 with the new tables and columns, and
+    those after it); the server of step 4 finds them applied. Without day step 1's
     way back, or on another tag than the one it noted, it stops with nothing changed (the
     import belongs between day steps 2 and 4). Anything else but its success line → "Going
     back". When it stops before the import wrote (a count that does not match, an unreadable
-    dump, a failed `mongodump`), migration 2 was never applied: "Going back" steps 1 and 2
-    still apply as written (day step 2 stopped the API, and step 1 finds nothing to park and
-    starts the old server), step 3 does not (no new server ran).
+    dump, a failed `mongodump`), the import applied no migration: "Going back" steps 1 and 2
+    still apply as written (day step 2 stopped the API, and step 1 parks what
+    `_sqlx_migrations` has, on a first attempt nothing, and starts the old server), step 3
+    does not (no new server ran).
 4.  `bash deployment/own-auth/on-turing.sh day4-server` → `NEW SERVER LISTENING <image ID>`.
     The new server, the build O1 pulled: `QA_SERVER_IMAGE_TAG` set to the release's short sha
-    (not without day step 1's way back: a STOP with nothing changed), pulled, and started only
+    (not without a release checked out, O1's record of its images or day step 1's way back,
+    nor with a checkout whose migrations are not an unbroken `0001`, `0002`, …: a STOP with
+    nothing changed), pulled, and started only
     while the tag still names the image ID O1 noted. Then the checks
     of "After a server update", made by the step: `qa-server` runs that image and logs
     `Listening on` within 60 s; its start line about the trusted proxies is exactly
     `auth: trusted proxies: 192.168.160.27/32 (X-Forwarded-For is read from these peers only)`,
     it logs exactly `auth: Interossea legacy routes ON (auth.interosseaLegacyRoutes), until the
     cleanup release` (without the routes, a cached bundle from before the own login gets a 404
-    and renews without pause, forever, from every open tab) and nothing mentions a dev login; `_sqlx_migrations` lists version 2 with `success = t`;
-    `pg-owner-check.sql` passes. A STOP after the start leaves the new server running: "Going
-    back" (another trusted proxy: fix the line in turing's `config.yml` first).
+    and renews without pause, forever, from every open tab) and nothing mentions a dev login;
+    `_sqlx_migrations` can be read and lists exactly the release's migrations, each with
+    `success = t`; `pg-owner-check.sql` passes. A STOP after the start leaves the new server
+    running: "Going back" (another trusted proxy: fix the line in turing's `config.yml` first).
 5.  `bash deployment/own-auth/on-turing.sh day5-stop-interossea` → `INTEROSSEA STOPPED`.
     Interossea stops; its database keeps running (no writer is left, its weekly dump job stays
     green, and it is the state to go back to). Both have `restart: always`, with which Docker
@@ -1827,10 +1847,11 @@ step 2, there is no web update, since every web build of `main` has the new logi
 
 ### Going back
 
-Inside the 30 days. No step touches `users` rows; the tables and columns of migration 2 stay,
-and the old server does not read them. The old server refuses a database with a migration it
-does not know (sqlx `VersionMissing`), so migration 2's row of `_sqlx_migrations` is parked
-first.
+Inside the 30 days. No step touches `users` rows; what the migrations after `0001` made stays
+(the tables and columns of migration 2, and what a later one added), and the old server does
+not read it. The old server refuses a database with a migration it does not know (sqlx
+`VersionMissing`), and it knows `0001` alone, so the row of every later migration in
+`_sqlx_migrations` is parked first.
 
 Nor does the old server ever delete anything of the own login: only the new server's
 housekeeping does, and it is stopped. So step 1 deletes, while no server runs, what the privacy
@@ -1849,11 +1870,21 @@ otherwise. If the own login is abandoned, they go with its tables.
 1.  `bash deployment/own-auth/on-turing.sh back1-old-server` → `OLD SERVER LISTENING`. The old
     build must be at hand first: the tag day step 1 noted must name the image ID it noted
     (pulled if absent; otherwise nothing is changed and the STOP says how to tag it again).
-    Then `qa-server` stops; migration 2's row is parked in `$W/sqlx-0002.row` (through a new
-    file, checked first, so a second run never overwrites the one copy "Forward again" needs);
-    the deletion above; Interossea starts again with its restart policy, and only when it
-    answers does the old server start (it reads Interossea's public key at its start and exits
-    without it); it must run the noted image ID and log `Listening on`.
+    Then, while `qa-server` still runs, the row of every migration after `0001` that
+    `_sqlx_migrations` has is copied into a new file and checked as a row: one line of six
+    fields, its version, `success` `t`, a checksum of 96 hex digits. A parked file is never
+    written over: a row whose file is there already ("Forward again" put the row back and left
+    the file) must be the row in that file. A copy that is no such row, a file that holds
+    another row (the STOP names the two to compare), a row that cannot be copied and a `qa-pg`
+    that does not answer with the versions stop the step with nothing changed. Only then
+    `qa-server` stops; each copy becomes the parked row of its migration, in a file of its
+    own, `$W/sqlx-<version, four digits>.row` (`sqlx-0002.row` for migration 2), a file that
+    is there stays as it is, and the rows are deleted in one statement. A file without its row
+    is parked already, so a second run changes nothing. Then the deletion above (with
+    `qa-server` left stopped when the own login's tables cannot be looked for); Interossea
+    starts again with its restart policy, and only when it answers does the old server start
+    (it reads Interossea's public key at its start and exits without it); it must run the
+    noted image ID and log `Listening on`.
 2.  `bash deployment/own-auth/on-turing.sh back2-old-web` → `OLD WEB RUNNING <digest>`. The old
     web, pinned again to O0's digest until day step 6 of the next attempt, so that neither a
     pull nor an `up` brings the new bundle back; `qa-web` must run the image ID O0 noted. The
@@ -1864,18 +1895,34 @@ otherwise. If the own login is abandoned, they go with its tables.
 
 **Forward again**, with the same release commit (with a fixed one, "Forward with a new
 release commit" below comes first): `bash deployment/own-auth/on-turing.sh forward-again` →
-`FORWARD READY: day step 2 next`. The server stops and exactly the parked row goes back if
-there is one (its checksum is that of the unchanged `0002_own_auth.sql`, which must never
-change after its first production run; without one, the import of day step 3 applies
-migration 2 itself), and account notices not mailed whose change is older than a day go. No
+`FORWARD READY: day step 2 next`. Every parked file is first held against the release checked
+out in `$W/src`: it must hold the row of the version in its name (one line of six fields,
+`success` `t`, a checksum of 96 hex digits), and the checksum must be that of the release's
+file of that version, since a migration file, whichever it is, must never change after its
+first production run. Then the server stops and exactly the parked rows of the versions that
+release has go back, in ascending order; a migration of the release that is neither in
+`_sqlx_migrations` nor parked is applied by the import of day step 3. A parked row of a
+version the release does not have stays parked, and the step says so, also in its success
+line (`FORWARD READY: day step 2 next (STILL PARKED: MIGRATION <version>)`): a newer release
+applied that migration, and it is not the one checked out. Once that release is checked out
+("Forward with a new release commit"), "Forward again" puts those rows back beside the ones
+that are in the table. Account notices not mailed whose change is older than a day go. No
 session of the own login is left to end: "Going back" step 1 deleted them all, and the old
 server makes none. Then day step 2 again (a new checked dump: members wrote in between), day
 step 3 (only users without an address get one, the others count as `unchanged`), day steps 4
 to 7 and day step 9. The web keeps O0's digest until day step 6 replaces it with the release's
-tag. It refuses, with nothing changed and `qa-server` left running, once the own login was
-abandoned, before day step 1 (no way back kept) and while `QA_SERVER_IMAGE_TAG` is not the tag
+tag. It refuses, with nothing changed and `qa-server` left running: once the own login was
+abandoned; before day step 1 (no way back kept); while `QA_SERVER_IMAGE_TAG` is not the tag
 day step 1 noted (the new server runs: there is nothing to go forward to again before "Going
-back").
+back"); when no release is checked out, or the checkout's migrations cannot be listed or are
+not an unbroken `0001`, `0002`, … (a gap, fewer than these two, or a file that is no
+`<four digits>_<name>.sql`); on a parked file that is not the row of its version, on a file
+of the release that cannot be read, and on a parked row whose checksum is not that of the
+release's file; when `qa-pg` does not answer with the versions; and when `_sqlx_migrations`
+has a migration the release does not have (its server would refuse the database): "Going
+back" step 1 parks that row, then "Forward again" once more. With `qa-server` stopped it
+stops only when `qa-pg` does not answer then, with the versions or about the own login's
+tables.
 
 **Forward with a new release commit**: the usual reason for going back is a bug, and the next
 attempt is then another commit. O1 refuses while a release is checked out, day step 1 while
@@ -1888,8 +1935,9 @@ attempt is then another commit. O1 refuses while a release is checked out, day s
     its checkout and import image are removed. `pre-own-auth` stays: it is the state from
     before the own login, the way back of every attempt. Refuses before day step 1 (no
     `pre-own-auth`) and while `qa-server` does not run the tag from before the own login.
-2.  O1 with the new commit's short sha. It stops when the commit changes `0002_own_auth.sql`
-    while a row is parked.
+2.  O1 with the new commit's short sha. It stops when the commit changes the file of a
+    migration whose row is parked. A migration the commit adds needs nothing here: the import
+    of day step 3 applies it.
 3.  O2 again, and O3 for a new dry run if the import tool changed. The live files are now the
     old release's, so O2 shows only what the new commit changes.
 4.  `bash deployment/own-auth/on-turing.sh new-release-files` → `NEW RELEASE FILES IN PLACE,
@@ -1902,10 +1950,15 @@ attempt is then another commit. O1 refuses while a release is checked out, day s
 When the own login is not to come back, after "Going back" steps 1 and 2 (Interossea is the
 login again, `qa-server` runs the tag from before):
 `bash deployment/own-auth/on-turing.sh abandon --drop` → `OWN LOGIN DROPPED`. Drops, in one
-transaction and without `CASCADE`, everything migration 2 made: its tables (sessions, links,
-passkeys, account notices, ceremonies, the server's keys), its types, functions and index, and
-its columns of `users` (login email, verification, creation, last login, passkey handle);
-anything else that depends on them fails the whole transaction. It counts what it drops and
+transaction and without `CASCADE`, everything the own login's migrations made. Migration 2: its
+tables (sessions, links, passkeys, account notices, ceremonies, the server's keys), its types,
+functions and index, and its columns of `users` (login email, verification, creation, last
+login, passkey handle). The migration of the second factor, only when it was applied, which
+`abandon` tells by its table `totp_secrets` (its row cannot tell: like migration 2's it is
+parked by then, by the same "Going back" step 1 or by an earlier one): its function, that
+table with the keys of the Authenticator-Apps, and its type; its columns go with migration 2's
+tables. Anything else that depends on them fails the whole transaction.
+Afterwards the schema is the one of `0001` alone. It counts what it drops and
 notes `$W/abandoned` (after which "Forward again" and the cleanup of "After the window"
 refuse). Then it removes `/backup/own-auth` from the backup volume and says so: the dump of
 Interossea that O3 and day step 3 wrote for the rollout holds every Interossea login email,
@@ -1916,20 +1969,23 @@ still holds the own login's tables: each dump of day step 2 and the weekly
 (`docker run --rm -v qa-backup:/backup postgres:18.6-alpine rm /backup/<name>.pgdump`); the
 S3 archives uploaded since day step 2 (with `/backup/own-auth`: since O3) go only with the
 bucket's lifecycle rule, and what the operator's backup array and turing's mirror copied in
-that time with their own retention ("Backups off-host"). It refuses without `--drop`, while
-`qa-server` runs another tag than the one from before, and while migration 2's row is in
-`_sqlx_migrations`. Then the release that removes the own login's code and migration goes
-through as a release of its own; until it is deployed, no server image from the own login on
-may start (it would apply migration 2 again).
+that time with their own retention ("Backups off-host"). It refuses, with nothing dropped,
+without `--drop`, before day step 1, while `qa-server` runs another tag than the one from
+before, while the row of a migration after `0001` is in `_sqlx_migrations`, and when `qa-pg`
+does not answer (with the versions, or about the own login's or the second factor's tables).
+Then the release that removes the own login's code and migrations goes through as a release of
+its own; until it is deployed, no server image from the own login on may start (it would apply
+them again).
 
 What stays on turing after it, in `/root/qa-own-auth`: `abandoned` (the two refusals above
 read it) and `pre-own-auth/` (the tag, the image ID and the three files from before), the
-reports (`check.txt`, `import.txt`, `import-again.txt`: counts, no address), the parked row
-`sqlx-0002.row`, O0's records `web-image` and `docker-compose.before-web-pin.yml`, the lists
-`dumps` and `dumps-uploaded`, the release's records (`sha`, `release-images`,
-`o2-compared.sha256`), the rendered files (`staged`, any `release-<sha>/`) and the release's
-worktree `src`; outside it the import image `qa-migrate:<short sha>`. No step removes them (the
-cleanup refuses). Once the release that removes the own login is deployed they go by hand:
+reports (`check.txt`, `import.txt`, `import-again.txt`: counts, no address), the parked rows
+(`sqlx-<version>.row`, which nothing puts back any more), O0's records `web-image` and
+`docker-compose.before-web-pin.yml`, the lists `dumps` and `dumps-uploaded`, the release's
+records (`sha`, `release-images`, `o2-compared.sha256`), the rendered files (`staged`, any
+`release-<sha>/`) and the release's worktree `src`; outside it the import image
+`qa-migrate:<short sha>`. No step removes them (the cleanup refuses). Once the release that
+removes the own login is deployed they go by hand:
 `git -C /mnt/alpha/manifest/server/public/queer-augsburg worktree remove /root/qa-own-auth/src`,
 `docker image rm qa-migrate:<short sha>` (the sha is in `/root/qa-own-auth/sha`), then
 `rm -rf /root/qa-own-auth`.
@@ -2018,9 +2074,9 @@ blocks of `config.yml` and `qa-server.yml` and the old `dev` keys; the Interosse
 `qa-web-ui.yml` and `web/public/config.json`; the Interossea host in `CSP_CONNECT_SRC`;
 `templates/email-templates/login`, the Interossea lines of `render.sh` and
 `templates/config/interossea-*`. And what the cutover's "After the window" left to this
-release (see there): the `migration_hashes` table, by a migration after `0002` (the own login's
-"Going back" is over by then), and the `mongo-source` feature with `import-login-emails`,
-`server/Dockerfile.migrate` and the feature's CI steps.
+release (see there): the `migration_hashes` table, by a migration after every migration of the
+own login (the own login's "Going back" is over by then), and the `mongo-source` feature with
+`import-login-emails`, `server/Dockerfile.migrate` and the feature's CI steps.
 `change-login-email` stays: it is in the server image.
 
 Compose never removes a named volume, nor a container whose service left the file (without
@@ -2031,7 +2087,7 @@ the Interossea dumps of the backup volume (`/backup/own-auth` holds every Intero
 email, `/backup/interossea` the weekly ones), the dumps of day step 2, the volumes
 `qa-interossea-db` and `qa-interossea-keys` (Interossea's accounts and keys), the import image,
 the release's worktree (registered in turing's own checkout) and `$W` with the reports and the
-parked row (O0's digest is no tag, nothing to untag). From then on turing's volumes hold none
+parked rows (O0's digest is no tag, nothing to untag). From then on turing's volumes hold none
 of them. The S3 archive does, until the lifecycle rule deletes it, and it is the copy to
 restore from; the operator's backup array and turing's mirror keep what they copied before
 (the volumes and `/root/qa-own-auth`) as long as "Backups off-host" says. So it removes nothing
@@ -2061,30 +2117,44 @@ before:
     accident, reads compose's images whole and matches the web's image line at any
     indentation; each step stops at its first failure, refuses to run alone, documents and ends
     with its success line; this index names every step and no other; `server/migrations-sql/`
-    holds `0001` and `0002` alone; the lifecycle rule above is valid JSON once its placeholder
-    is filled.
+    holds an unbroken `0001`, `0002`, … as O1 takes it, and no step asks `_sqlx_migrations` for
+    a migration after `0001` by its number (a step that did would leave the next migration's
+    row in the table on the way back); the lifecycle rule above is valid JSON once its
+    placeholder is filled.
 -   `deployment/tests/own-auth-drill.sh`: every step against stand-ins for docker, git, curl,
     date and sleep (docker's reads stdin on `exec -i` as docker does, and keeps image IDs per
     tag, registry and container), fed to `bash -s` as `on-turing.sh` sends it: what it does,
     each STOP with nothing changed, twice in a row where that matters, on compose files with
     four-space and two-space indentation and, with mows-cli (`MPM`), on the one `render.sh`
-    renders from a production-like config.
--   `deployment/tests/own-auth-sql.sh`: the steps' SQL on Postgres 18.6 with migrations 1 and 2
-    (CI runs it in the image of `qa-pg`): what "Going back" step 1 deletes and keeps, "Forward
-    again", `abandon` (afterwards the schema is the one of `0001` alone, object for object),
-    and login support on rows of every kind, values that would break SQL included; also
-    `delete-passkey` while a login with the passkey holds its row, and `delete-account` on a
-    member record of every status, while a membership of the account is being saved, and while
-    a passkey login or a link login of the account holds its row.
+    renders from a production-like config. O1's rule for the migrations, the parking and the
+    restore run on releases with `0001` and `0002` alone, with the migrations of
+    `server/migrations-sql/` and with one more: every later row in its own file, a second
+    way back, a row parked before the others, a copy that is no row and a parked file that is
+    not the table's row (refused while `qa-server` runs), a parked file that is not the row of
+    its version, a release older than a parked row and then the newer one, a changed file of a
+    parked version, a restore that loses the database halfway.
+-   `deployment/tests/own-auth-sql.sh`: the steps' SQL on Postgres 18.6 with every migration of
+    `server/migrations-sql/` (CI runs it in the image of `qa-pg`): what "Going back" step 1
+    deletes, keeps and parks (also after "Forward again", when each row is in the table and in
+    its file), "Forward again" (also with a release whose migration file changed, and with a
+    release checked out that has `0001` and `0002` alone, then with the one that has them
+    all), day step 4's question to `_sqlx_migrations`, `abandon` (afterwards the schema is the
+    one of `0001` alone, object for object: with every migration applied, with the later rows
+    parked before migration 2's, and with migration 2 alone), and login support on rows of
+    every kind, values that would break SQL included; also `delete-passkey` while a login with
+    the passkey holds its row, and `delete-account` on a member record of every status, while
+    a membership of the account is being saved, and while a passkey login or a link login of
+    the account holds its row.
 -   `deployment/tests/templates.sh`: the templates of this section; its rendered part needs
     mows-cli and is a merge precondition (`--render`). It also renders the tree production's
     files come from (`1f60178`) and stops on any difference O2's list above does not have.
 -   `deployment/tests/update-deployment.sh`: turing's edits of `config.yml` survive an update.
 -   `server/tests/auth_store.rs` runs the deletion of "Going back" step 1, read from
     `back1-old-server.sh`, on rows the server wrote; `server/tests/auth_schema.rs` the parking
-    of migration 2's row (the server from before refuses the database with the row and starts
-    without it, and with the row back the migrator has nothing to do; the row's checksum is the
-    SHA-384 of the file, which O1 compares).
+    of the rows, once for every older server there is (one that knows the first migrations
+    only refuses the database with the rows of the later ones and starts without them, and with
+    the rows back the migrator has nothing to do; each row's checksum is the SHA-384 of its
+    file, which O1 and "Forward again" compare).
 
 ## Rolling back the server
 

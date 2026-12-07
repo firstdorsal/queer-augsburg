@@ -3,7 +3,7 @@
 # runs (README "The own login", "After the window"). Removes from the backup volume the
 # Interossea dumps (/backup/own-auth holds every Interossea login email, /backup/interossea the
 # weekly ones) and the dumps of day step 2; the volumes qa-interossea-db and qa-interossea-keys;
-# the import image; the release's worktree; $W with the reports and the parked row.
+# the import image; the release's worktree; $W with the reports and the parked rows.
 #
 # The argument is the S3 key of an archive of the backup volume that holds every one of these
 # dumps, as day step 9 or the weekly job uploads it: `[<time>]_QA-Backup.7z`, <time> being when

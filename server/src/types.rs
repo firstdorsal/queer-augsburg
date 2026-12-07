@@ -1448,6 +1448,19 @@ pub enum SessionMethod {
     Dev,
 }
 
+/// What an account proves after the mailed link, if it has one. Labels are the Postgres enum
+/// `session_second_factor`'s.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Hash, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "session_second_factor")]
+pub enum SecondFactorKind {
+    /// One of the account's passkeys.
+    Passkey,
+    /// A code of the account's Authenticator-App (RFC 6238).
+    Totp,
+}
+
 #[derive(TS, ToSchema)]
 #[ts(export, export_to = "../web/src/apiTypes/")]
 #[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
