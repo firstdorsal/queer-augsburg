@@ -155,7 +155,7 @@ const NOTICE_OF_ADDED_COLUMN: Record<string, string> = {
     "sessions.public_id": "eine Sitzung mit einer zufälligen Kennung",
     "sessions.device_browser": "mit welchem Browser",
     "sessions.device_os": "welchem Betriebssystem",
-    "sessions.device_kind": "welcher Art von Gerät (Computer, Telefon oder Tablet)",
+    "sessions.device_kind": "welcher Art von Gerät (Computer, Smartphone oder Tablet)",
     "magic_link_tokens.second_factor_failures":
         "wie oft der zweite Schritt der Anmeldung damit nicht geklappt hat",
     "magic_link_tokens.voided_at": "und wann er deshalb ungültig wurde",
@@ -374,7 +374,7 @@ DO $$ BEGIN EXECUTE format('ALTER TABLE sessions DROP CONSTRAINT %I', 'c'); END 
     // The sentence of .plans/session-devices/PLAN.md T5, ending the sessions' item of the list.
     it("says where the device of a login comes from and that it goes with the session", () => {
         expect(notice).toContain(
-            "Zu jeder Anmeldung speichern wir außerdem, mit welchem Browser, welchem Betriebssystem und welcher Art von Gerät (Computer, Telefon oder Tablet) sie gemacht wurde. Das leiten wir bei der Anmeldung aus der Kennung ab, die dein Browser mitschickt; die Kennung selbst und deine IP-Adresse speichern wir dabei nicht. Du siehst diese Angaben unter „Ich“ bei deinen Anmeldungen, damit du sie wiedererkennen und einzeln beenden kannst. Sie werden mit der Sitzung gelöscht;"
+            "Zu jeder Anmeldung speichern wir außerdem, mit welchem Browser, welchem Betriebssystem und welcher Art von Gerät (Computer, Smartphone oder Tablet) sie gemacht wurde. Das leiten wir bei der Anmeldung aus der Kennung ab, die dein Browser mitschickt; die Kennung selbst und deine IP-Adresse speichern wir dabei nicht. Du siehst diese Angaben unter „Ich“ bei deinen Anmeldungen, damit du sie wiedererkennen und einzeln beenden kannst. Sie werden mit der Sitzung gelöscht;"
         );
     });
 
@@ -415,6 +415,18 @@ DO $$ BEGIN EXECUTE format('ALTER TABLE sessions DROP CONSTRAINT %I', 'c'); END 
         );
     });
 
+    it("names the legal basis of the account and of the entries above it", () => {
+        expect(notice).toContain(
+            "Rechtsgrundlage dafür und für die Einträge oben, soweit im Folgenden nichts anderes steht, ist die Nutzung unserer Webseite, um die du mit dem Anmeldelink bittest (Artikel 6 Absatz 1 b) DSGVO)."
+        );
+    });
+
+    it("says that a session also ends when it is ended in the list of logins", () => {
+        expect(notice).toContain(
+            "wenn du dich unter „Ich“ abmeldest („Abmelden“, „Überall abmelden“) oder sie dort bei deinen Anmeldungen beendest, wenn der Passkey"
+        );
+    });
+
     it("can keep its promise to delete an account with every entry of it", () => {
         const personal = Object.entries(NOTICE_OF_TABLE)
             .filter(([, phrase]) => phrase !== null)
@@ -436,6 +448,12 @@ DO $$ BEGIN EXECUTE format('ALTER TABLE sessions DROP CONSTRAINT %I', 'c'); END 
     it("names the legal basis of the abuse protection", () => {
         expect(notice).toMatch(
             /Diese Begrenzungen und die Einträge zu Anmeldelinks dienen der Abwehr von Missbrauch.*Rechtsgrundlage dafür ist unser berechtigtes Interesse an einem sicheren Betrieb der Anmeldung und des Mitgliederbereichs \(Artikel 6 Absatz 1 Satz 1 f\) DSGVO\)/
+        );
+    });
+
+    it("names the legal basis of the device of a login, the notice mails and the block of the codes", () => {
+        expect(notice).toContain(
+            "Die Angaben zum Gerät einer Anmeldung, die Sperre der Codes deiner Authenticator-App und die Hinweis-E-Mails über Änderungen an deiner Anmeldung und über eine solche Sperre samt den Einträgen dafür dienen der Sicherheit deines Kontos, damit du eine Anmeldung, die nicht von dir ist, erkennen und beenden kannst, deine Codes nicht durch Ausprobieren erraten werden können und du von Änderungen und einer Sperre erfährst, die du nicht selbst verursacht hast. Rechtsgrundlage dafür ist ebenfalls unser berechtigtes Interesse an einem sicheren Betrieb der Anmeldung und des Mitgliederbereichs (Artikel 6 Absatz 1 Satz 1 f) DSGVO)."
         );
     });
 

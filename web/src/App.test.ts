@@ -9,6 +9,7 @@ import type { SubmittedMember } from "./apiTypes/SubmittedMember";
 import type { User } from "./apiTypes/User";
 import App from "./App";
 import { button, click, flush, mount, unmountAll } from "./testDom";
+import { currentSession } from "./testFixtures";
 
 // react-icons is loaded by Node, outside Vite's react → preact/compat alias, so its elements
 // are React's own, which Preact cannot render. MyData's one icon is drawn as nothing here.
@@ -109,6 +110,7 @@ beforeEach(() => {
         "/api/auth/session/": async () => json(session),
         "/api/auth/passkeys/": async () => json({ passkeys: [] }),
         "/api/auth/totp/": async () => json({ confirmed_at: null }),
+        "/api/auth/sessions/": async () => json({ sessions: [currentSession()] }),
         "/api/update_own_member_data/": async () => new Response("Ok")
     };
 });
@@ -124,6 +126,9 @@ describe("/ich", () => {
         await openIch();
         expect(requests("/api/get_own_user/")).toBe(1);
         expect(requests("/api/auth/session/")).toBe(1);
+        expect(requests("/api/auth/sessions/")).toBe(1);
+        expect(root.querySelector('[role="alert"]')).toBeNull();
+        expect(root.textContent).toContain("Deine Anmeldungen");
         expect(firstName()?.value).toBe("Alex");
     });
 

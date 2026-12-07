@@ -5,7 +5,7 @@ import type { PasskeyInfo } from "./apiTypes/PasskeyInfo";
 import type { SessionResponseBody } from "./apiTypes/SessionResponseBody";
 import type { User } from "./apiTypes/User";
 import { NETWORK_MESSAGE, OUTDATED_MESSAGE } from "./auth";
-import { creationOptions, requestOptions } from "./testFixtures";
+import { creationOptions, currentSession, requestOptions } from "./testFixtures";
 
 const API = "https://api.example.org";
 
@@ -47,6 +47,7 @@ const session: SessionResponseBody = {
     expires_at: 2,
     recent_login_left_ms: 0
 };
+const ownSession = currentSession();
 
 // Every method: what it sends and what a success gives.
 describe.each([
@@ -243,6 +244,24 @@ describe.each([
         method: "POST",
         path: "logout_all",
         body: {},
+        answer: new Response(null, { status: 204 }),
+        result: { ok: true }
+    },
+    {
+        name: "sessions",
+        call: (c: QaClient) => c.sessions(),
+        method: "GET",
+        path: "sessions",
+        body: undefined,
+        answer: json(200, { sessions: [ownSession] }),
+        result: { ok: true, sessions: [ownSession] }
+    },
+    {
+        name: "session_revoke",
+        call: (c: QaClient) => c.session_revoke(ownSession.id),
+        method: "POST",
+        path: "session_revoke",
+        body: { id: ownSession.id },
         answer: new Response(null, { status: 204 }),
         result: { ok: true }
     }
@@ -539,23 +558,29 @@ describe("second factor answers", () => {
         expect(console.error).toHaveBeenCalledOnce();
     });
 
-    it("reads the way-back server's answer to the unknown route as a server too old for it", async () => {
-        // 3fff8c39 answers a path of the login it does not have exactly so.
-        fetchMock.mockResolvedValue(
-            json(400, {
-                code: "invalid_request",
-                message:
-                    "Die Anfrage passt nicht zu dieser Version der Seite. Bitte lade die Seite neu und versuche es noch einmal."
-            })
-        );
-        expect(await client().totp()).toEqual({
-            ok: false,
-            code: "outdated",
-            status: 400,
-            message: OUTDATED_MESSAGE,
-            retryAfter: null
-        });
-    });
+    it.each([
+        ["totp", (c: QaClient) => c.totp()],
+        ["sessions", (c: QaClient) => c.sessions()]
+    ])(
+        "reads the way-back server's answer to the unknown route %s as a server too old for it",
+        async (_name, call) => {
+            // 3fff8c39 answers a path of the login it does not have exactly so.
+            fetchMock.mockResolvedValue(
+                json(400, {
+                    code: "invalid_request",
+                    message:
+                        "Die Anfrage passt nicht zu dieser Version der Seite. Bitte lade die Seite neu und versuche es noch einmal."
+                })
+            );
+            expect(await call(client())).toEqual({
+                ok: false,
+                code: "outdated",
+                status: 400,
+                message: OUTDATED_MESSAGE,
+                retryAfter: null
+            });
+        }
+    );
 
     it("logs which field an answer lacks, never the answer, which may hold the key", async () => {
         const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";

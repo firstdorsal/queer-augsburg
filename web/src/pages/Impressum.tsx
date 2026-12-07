@@ -218,17 +218,17 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                         erhält dafür das Cookie <code>__Host-qa_session</code>, von dem wir nur
                         einen Hashwert speichern. Eine Sitzung endet 30 Tage nach ihrer letzten
                         Benutzung, spätestens 90 Tage nach der Anmeldung, wenn du dich unter „Ich“
-                        abmeldest („Abmelden“, „Überall abmelden“), wenn der Passkey oder die
-                        Authenticator-App entfernt wird, mit dem bzw. der sie den zweiten Schritt
-                        gemacht hat, und eine Sitzung ohne zweiten Schritt, sobald dein Konto einen
-                        bekommt. 7 Tage nach ihrem Ende wird sie gelöscht. Zu jeder Anmeldung
-                        speichern wir außerdem, mit welchem Browser, welchem Betriebssystem und
-                        welcher Art von Gerät (Computer, Telefon oder Tablet) sie gemacht wurde. Das
-                        leiten wir bei der Anmeldung aus der Kennung ab, die dein Browser
-                        mitschickt; die Kennung selbst und deine IP-Adresse speichern wir dabei
-                        nicht. Du siehst diese Angaben unter „Ich“ bei deinen Anmeldungen, damit du
-                        sie wiedererkennen und einzeln beenden kannst. Sie werden mit der Sitzung
-                        gelöscht;
+                        abmeldest („Abmelden“, „Überall abmelden“) oder sie dort bei deinen
+                        Anmeldungen beendest, wenn der Passkey oder die Authenticator-App entfernt
+                        wird, mit dem bzw. der sie den zweiten Schritt gemacht hat, und eine Sitzung
+                        ohne zweiten Schritt, sobald dein Konto einen bekommt. 7 Tage nach ihrem
+                        Ende wird sie gelöscht. Zu jeder Anmeldung speichern wir außerdem, mit
+                        welchem Browser, welchem Betriebssystem und welcher Art von Gerät (Computer,
+                        Smartphone oder Tablet) sie gemacht wurde. Das leiten wir bei der Anmeldung
+                        aus der Kennung ab, die dein Browser mitschickt; die Kennung selbst und
+                        deine IP-Adresse speichern wir dabei nicht. Du siehst diese Angaben unter
+                        „Ich“ bei deinen Anmeldungen, damit du sie wiedererkennen und einzeln
+                        beenden kannst. Sie werden mit der Sitzung gelöscht;
                     </li>
                     <li>
                         zu jedem Passkey seinen öffentlichen Schlüssel mit den technischen Angaben,
@@ -285,8 +285,9 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                 <p>
                     Ein Konto legt der Server an, sobald jemand zum ersten Mal einen Anmeldelink für
                     eine E-Mail-Adresse benutzt, für die es noch keines gibt, auch ohne
-                    Mitgliedschaft. Rechtsgrundlage dafür ist die Nutzung unserer Webseite, um die
-                    du mit dem Anmeldelink bittest (Artikel 6 Absatz 1 b) DSGVO). Ein Konto ohne
+                    Mitgliedschaft. Rechtsgrundlage dafür und für die Einträge oben, soweit im
+                    Folgenden nichts anderes steht, ist die Nutzung unserer Webseite, um die du mit
+                    dem Anmeldelink bittest (Artikel 6 Absatz 1 b) DSGVO). Ein Konto ohne
                     Mitgliedschaft löschen wir auf Anfrage an{" "}
                     <a href="mailto:mail@queer-augsburg.de">mail@queer-augsburg.de</a>, mit allen
                     oben genannten Einträgen zu diesem Konto und zu seiner Anmelde-E-Mail-Adresse.
@@ -301,6 +302,17 @@ export default class Impressum extends Component<ImpressumProps, ImpressumState>
                     stehen. Diese Begrenzungen und die Einträge zu Anmeldelinks dienen der Abwehr
                     von Missbrauch, etwa dem massenhaften Versand von Anmeldelinks an fremde
                     Adressen. Rechtsgrundlage dafür ist unser berechtigtes Interesse an einem
+                    sicheren Betrieb der Anmeldung und des Mitgliederbereichs (Artikel 6 Absatz 1
+                    Satz 1 f) DSGVO).
+                </p>
+                <p>
+                    Die Angaben zum Gerät einer Anmeldung, die Sperre der Codes deiner
+                    Authenticator-App und die Hinweis-E-Mails über Änderungen an deiner Anmeldung
+                    und über eine solche Sperre samt den Einträgen dafür dienen der Sicherheit
+                    deines Kontos, damit du eine Anmeldung, die nicht von dir ist, erkennen und
+                    beenden kannst, deine Codes nicht durch Ausprobieren erraten werden können und
+                    du von Änderungen und einer Sperre erfährst, die du nicht selbst verursacht
+                    hast. Rechtsgrundlage dafür ist ebenfalls unser berechtigtes Interesse an einem
                     sicheren Betrieb der Anmeldung und des Mitgliederbereichs (Artikel 6 Absatz 1
                     Satz 1 f) DSGVO).
                 </p>

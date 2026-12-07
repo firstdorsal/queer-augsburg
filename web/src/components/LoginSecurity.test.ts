@@ -8,7 +8,7 @@ import type { SecondFactorKind } from "../apiTypes/SecondFactorKind";
 import { AUTH_POLICY, INVALID_NAME_MESSAGE, RETRY_FAILED } from "../auth";
 import { PASSKEY_NOT_CREATED, type PasskeyCeremonies } from "../passkeys";
 import { button, buttons, click, dropFocus, flush, mount, testG, unmountAll } from "../testDom";
-import { creationOptions } from "../testFixtures";
+import { creationOptions, currentSession } from "../testFixtures";
 import { RELOGIN_BUTTON, RELOGIN_REASON } from "./LoginRelogin";
 import LoginSecurity, { DELETE_ENDS_THIS_LOGIN, PASSKEYS_INTRO } from "./LoginSecurity";
 import { LAST_FACTOR_REMOVED } from "./LoginTotp";
@@ -77,6 +77,7 @@ beforeEach(() => {
     }));
     vi.spyOn(client, "passkeys").mockResolvedValue({ ok: true, passkeys: [iphone, key] });
     vi.spyOn(client, "totp").mockResolvedValue({ ok: true, confirmed_at: null });
+    vi.spyOn(client, "sessions").mockResolvedValue({ ok: true, sessions: [currentSession()] });
     vi.spyOn(client, "logout").mockResolvedValue({ ok: true });
     vi.spyOn(client, "logout_all").mockResolvedValue({ ok: true });
     vi.spyOn(client, "passkey_delete").mockResolvedValue({ ok: true });

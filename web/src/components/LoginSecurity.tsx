@@ -21,6 +21,7 @@ import { RememberedFocus } from "../focus";
 import { PASSKEY_NOT_CREATED, passkeysSupported } from "../passkeys";
 import { G } from "../types";
 import { LoginRelogin } from "./LoginRelogin";
+import LoginSessions from "./LoginSessions";
 import LoginTotp, { firstFactorWarning, LAST_FACTOR_REMOVED, type TotpAction } from "./LoginTotp";
 import { Button, Input, Loader, Message } from "./ui";
 
@@ -410,8 +411,17 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     private totpFound = (confirmedAt: number) => this.setState({ totpConfirmedAt: confirmedAt });
 
     private totpRemoved = async () => {
-        this.setState({ totpConfirmedAt: null, notice: TOTP_REMOVED });
-        await this.endedWith("Totp");
+        // Busy and the app still shown, as `delete()`: a changed factor loads the logins' list
+        // again, which would find this session ended and leave without the way back to the login.
+        // A request of the passkeys that runs meanwhile keeps its own busy and focus.
+        const mine = !this.state.busy;
+        if (mine) this.startBusy();
+        if (await this.endedWith("Totp")) return;
+        this.setState({
+            totpConfirmedAt: null,
+            notice: TOTP_REMOVED,
+            ...(mine ? { busy: false } : {})
+        });
     };
 
     /**
@@ -752,7 +762,15 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                         lastFactor={(this.state.passkeys ?? []).length === 0}
                     />
                 )}
-                <h2>Abmelden</h2>
+                {/* Right above "Abmelden", which ends this page's own login. */}
+                <LoginSessions
+                    g={this.props.g}
+                    onSessionLost={this.props.onSessionLost}
+                    factors={`${passkeys.map((passkey) => passkey.id).join(" ")} ${this.state.totpConfirmedAt}`}
+                />
+                {/* Focusable: it takes the focus of "Erneut versuchen" when the logins' list goes
+                    away (LoginSessions). */}
+                <h2 tabIndex={-1}>Abmelden</h2>
                 {confirmLogoutAll ? (
                     <>
                         <p id="logout-all-question">

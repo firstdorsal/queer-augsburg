@@ -44,6 +44,8 @@ import type { SearchDocumentsResponseBody } from "./apiTypes/SearchDocumentsResp
 import type { SecondFactorBody } from "./apiTypes/SecondFactorBody";
 import { SendEmailPreviewResponseBody } from "./apiTypes/SendEmailPreviewResponseBody";
 import type { SessionResponseBody } from "./apiTypes/SessionResponseBody";
+import type { SessionRevokeRequestBody } from "./apiTypes/SessionRevokeRequestBody";
+import type { SessionsResponseBody } from "./apiTypes/SessionsResponseBody";
 import type { SetDocumentGroupsRequestBody } from "./apiTypes/SetDocumentGroupsRequestBody";
 import { SubmittedMember } from "./apiTypes/SubmittedMember";
 import type { TotpRegisterFinishRequestBody } from "./apiTypes/TotpRegisterFinishRequestBody";
@@ -141,6 +143,15 @@ const authFailure = (
 
 const unexpectedMessage = (status: number) =>
     `Unerwartete Antwort vom Server (Fehler ${status}). Bitte versuche es später noch einmal.`;
+
+/**
+ * The failure of a GET without a body: 400 `invalid_request` is `outdated`, the answer of the way
+ * back's server to a route of the login it does not know (a plain 404 is `outdated` already).
+ */
+const wayBackRoute = (failure: AuthFailure): AuthFailure =>
+    failure.code === "invalid_request" && failure.status === 400
+        ? authFailure("outdated", failure.status, OUTDATED_MESSAGE)
+        : failure;
 
 /**
  * A success whose body is not what the route answers. Logged by what is wrong, never with the
@@ -1142,16 +1153,11 @@ export class QaClient {
 
     /**
      * When a code confirmed the own Authenticator-App; null without one. A server that does not
-     * know the route is `outdated`: the one of the way back answers an unknown route of the
-     * login with 400 `invalid_request` (a plain 404 is `outdated` already), and this request
-     * has no body that could be what it refuses.
+     * know the route is `outdated` (`wayBackRoute`).
      */
     totp = async (): Promise<AuthResult<TotpResponseBody>> => {
         const result = await this.authRequest<Partial<TotpResponseBody> | null>("GET", "totp");
-        if (!result.ok && result.code === "invalid_request" && result.status === 400) {
-            return authFailure("outdated", result.status, OUTDATED_MESSAGE);
-        }
-        if (!result.ok) return result;
+        if (!result.ok) return wayBackRoute(result);
         const confirmed_at = result.body?.confirmed_at;
         return { ok: true, confirmed_at: typeof confirmed_at === "number" ? confirmed_at : null };
     };
@@ -1193,6 +1199,24 @@ export class QaClient {
     /** Removes the Authenticator-App; ends this session too if it proved the app. */
     totp_delete = async (): Promise<AuthResult<{}>> => {
         const result = await this.authRequest<unknown>("POST", "totp_delete", {});
+        return result.ok ? { ok: true } : result;
+    };
+
+    // The own logins: the list on /ich, and ending one of them.
+
+    /**
+     * The account's logins, most recent activity first, with the one of this request marked
+     * `current`. A server that does not know the route is `outdated` (`wayBackRoute`).
+     */
+    sessions = async (): Promise<AuthResult<SessionsResponseBody>> => {
+        const result = await this.authRequest<SessionsResponseBody>("GET", "sessions");
+        return result.ok ? { ok: true, sessions: result.body.sessions } : wayBackRoute(result);
+    };
+
+    /** Ends one of the account's logins by its `id`; `session_not_found` when it has ended. */
+    session_revoke = async (id: string): Promise<AuthResult<{}>> => {
+        const body: SessionRevokeRequestBody = { id };
+        const result = await this.authRequest<unknown>("POST", "session_revoke", body);
         return result.ok ? { ok: true } : result;
     };
 }

@@ -61,7 +61,8 @@ interface LoginTotpProps {
     readonly onConfirmed: (confirmedAt: number) => void;
     /** An app confirmed meanwhile elsewhere, found when the setup was refused. */
     readonly onFound: (confirmedAt: number) => void;
-    readonly onRemoved: () => void;
+    /** Resolves once "Anmeldung" took the app off the page, or left it because the login ended. */
+    readonly onRemoved: () => Promise<void>;
 }
 interface LoginTotpState {
     /** The key of a setup that waits for its code. */
@@ -186,18 +187,15 @@ export default class LoginTotp extends Component<LoginTotpProps, LoginTotpState>
         this.startBusy();
         const result = await client.totp_delete();
         if (this.unmounted) return;
-        if (result.ok) {
-            this.setStateAndFocus({ busy: false, removing: false }, "totp");
-            this.props.onRemoved();
-            return;
-        }
-        if (result.code === "not_found") {
-            // Removed meanwhile, e.g. on another device.
+        if (result.ok || result.code === "not_found") {
+            // The removal waits, still busy, until "Anmeldung" knows whether it ended this login.
+            await this.props.onRemoved();
+            if (this.unmounted) return;
             this.setStateAndFocus(
-                { busy: false, removing: false, problem: result.message },
+                // Not found: removed meanwhile, e.g. on another device.
+                { busy: false, removing: false, problem: result.ok ? null : result.message },
                 "totp"
             );
-            this.props.onRemoved();
             return;
         }
         this.failed(result, "totp-delete");

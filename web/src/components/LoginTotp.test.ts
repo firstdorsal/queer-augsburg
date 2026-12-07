@@ -15,6 +15,7 @@ import {
 } from "../auth";
 import type { PasskeyCeremonies } from "../passkeys";
 import { button, buttons, click, dropFocus, flush, mount, testG, unmountAll } from "../testDom";
+import { currentSession } from "../testFixtures";
 import { RELOGIN_BUTTON, RELOGIN_REASON } from "./LoginRelogin";
 import LoginSecurity from "./LoginSecurity";
 import {
@@ -112,6 +113,7 @@ beforeEach(() => {
     }));
     vi.spyOn(client, "passkeys").mockResolvedValue({ ok: true, passkeys: [phone, key] });
     vi.spyOn(client, "totp").mockResolvedValue({ ok: true, confirmed_at: null });
+    vi.spyOn(client, "sessions").mockResolvedValue({ ok: true, sessions: [currentSession()] });
     vi.spyOn(client, "totp_register_start").mockResolvedValue({
         ok: true,
         secret: SECRET,
@@ -288,6 +290,16 @@ describe("setting up the Authenticator-App", () => {
         await click(button("Entfernen"));
         expect(text()).toContain(REMOVAL_ENDS_THIS_LOGIN);
     });
+
+    it("loads the logins' list again once the app is confirmed", async () => {
+        await mountSection();
+        expect(client.sessions).toHaveBeenCalledOnce();
+        await click(button(SETUP));
+        await typeCode("012345");
+        await click(button("Bestätigen"));
+        expect(client.totp_register_finish).toHaveBeenCalledOnce();
+        expect(client.sessions).toHaveBeenCalledTimes(2);
+    });
 });
 
 describe("removing the Authenticator-App", () => {
@@ -323,6 +335,118 @@ describe("removing the Authenticator-App", () => {
         expect(client.totp_delete).toHaveBeenCalledOnce();
         expect(router.route).toHaveBeenCalledExactlyOnceWith("/login");
         expect(onLoggedOut).toHaveBeenCalledOnce();
+    });
+
+    it("goes to the login with its way back before the logins' list notices the ended session", async () => {
+        secondFactor = "Totp";
+        await mountSection();
+        await click(button("Entfernen"));
+        // Once the session has ended, every request of the page answers so.
+        vi.mocked(client.sessions).mockResolvedValue(failure("no_session", 401));
+        vi.mocked(client.auth_session).mockResolvedValue(failure("no_session", 401));
+        await click(button("Entfernen"));
+        expect(onSessionLost).not.toHaveBeenCalled();
+        expect(router.route).toHaveBeenCalledExactlyOnceWith("/login");
+        expect(onLoggedOut).toHaveBeenCalledOnce();
+    });
+
+    it("stays busy, with the app shown, while it asks whether this login ended", async () => {
+        secondFactor = "Totp";
+        await mountSection();
+        await click(button("Entfernen"));
+        let answer: (session: Awaited<ReturnType<QaClient["auth_session"]>>) => void = () => {};
+        vi.mocked(client.auth_session).mockReturnValue(
+            new Promise((resolve) => {
+                answer = resolve;
+            })
+        );
+        await click(button("Entfernen"));
+        expect(client.totp_delete).toHaveBeenCalledOnce();
+        // Nothing offers to remove the app again, and the rest of the page waits.
+        expect(
+            buttons("Entfernen").every(
+                (remove) => remove.getAttribute("aria-busy") === "true" || remove.disabled
+            )
+        ).toBe(true);
+        expect(buttons(SETUP)).toHaveLength(0);
+        expect(button("Löschen", { index: 0 }).disabled).toBe(true);
+        expect(button("Abmelden").disabled).toBe(true);
+        // This login proved a passkey after all (set meanwhile): it stays.
+        await act(() =>
+            answer({
+                ok: true,
+                session: {
+                    user_id: "u1",
+                    email: "a@example.org",
+                    method: "MagicLink",
+                    second_factor: "Passkey",
+                    created_at: Date.now(),
+                    expires_at: Date.now() + AUTH_POLICY.session_idle_ms,
+                    recent_login_left_ms: recentLeft
+                }
+            })
+        );
+        await flush();
+        expect(buttons("Entfernen")).toHaveLength(0);
+        expect(buttons(SETUP)).toHaveLength(1);
+        expect(button("Löschen", { index: 0 }).disabled).toBe(false);
+        expect(router.route).not.toHaveBeenCalled();
+    });
+
+    it("leaves the page busy for a passkey's deletion that runs meanwhile", async () => {
+        let deleted: (result: { ok: true }) => void = () => {};
+        vi.mocked(client.passkey_delete).mockReturnValue(
+            new Promise((resolve) => {
+                deleted = resolve;
+            })
+        );
+        await mountSection();
+        await click(button("Löschen", { index: 0 }));
+        await click(button("Löschen", { index: 0 }));
+        expect(button("Löschen", { index: 0 }).getAttribute("aria-busy")).toBe("true");
+        await click(button("Entfernen"));
+        await click(button("Entfernen"));
+        expect(client.totp_delete).toHaveBeenCalledOnce();
+        expect(buttons(SETUP)).toHaveLength(1);
+        // The deletion still runs: its button and the page wait.
+        expect(button("Löschen", { index: 0 }).getAttribute("aria-busy")).toBe("true");
+        expect(button("Abmelden").disabled).toBe(true);
+        await act(() => deleted({ ok: true }));
+        await flush();
+        expect(client.passkey_delete).toHaveBeenCalledOnce();
+        expect(button("Abmelden").disabled).toBe(false);
+    });
+
+    it("gives a failed passkey deletion its focus back, also after the app went meanwhile", async () => {
+        let deleted: (result: ReturnType<typeof failure>) => void = () => {};
+        vi.mocked(client.passkey_delete).mockReturnValue(
+            new Promise((resolve) => {
+                deleted = resolve;
+            })
+        );
+        await mountSection();
+        await click(button("Löschen", { index: 0 }));
+        const confirm = button("Löschen", { index: 0 });
+        confirm.focus();
+        await click(confirm);
+        const remove = button("Entfernen");
+        remove.focus();
+        await click(remove);
+        await click(button("Entfernen"));
+        expect(buttons(SETUP)).toHaveLength(1);
+        dropFocus();
+        await act(() => deleted(failure("internal", 500)));
+        await flush();
+        expect(alertText()).toContain("vom Server");
+        expect(document.activeElement).toBe(button("Löschen", { index: 0 }));
+    });
+
+    it("loads the logins' list again once the app is gone", async () => {
+        await mountSection();
+        expect(client.sessions).toHaveBeenCalledOnce();
+        await click(button("Entfernen"));
+        await click(button("Entfernen"));
+        expect(client.sessions).toHaveBeenCalledTimes(2);
     });
 
     it("stays when this session proved a passkey", async () => {

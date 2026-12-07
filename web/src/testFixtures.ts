@@ -4,6 +4,7 @@ import type { Meeting } from "./apiTypes/Meeting";
 import type { PasskeyCreationOptions } from "./apiTypes/PasskeyCreationOptions";
 import type { PasskeyRequestOptions } from "./apiTypes/PasskeyRequestOptions";
 import type { Place } from "./apiTypes/Place";
+import type { SessionInfo } from "./apiTypes/SessionInfo";
 import { defaultMeetingContent } from "./meetingDefaults";
 
 export const testPlaces: Place[] = [
@@ -67,4 +68,16 @@ export const creationOptions = (): PasskeyCreationOptions => ({
         credentialProtectionPolicy: "userVerificationOptionalWithCredentialIDList",
         credProps: true
     }
+});
+
+/** The session of the page as `GET /api/auth/sessions/` lists it: Firefox on Windows. */
+export const currentSession = (overrides: Partial<SessionInfo> = {}): SessionInfo => ({
+    id: "0b6f1c1e-3c55-4e0a-9d4b-6a4f1f0c2a11",
+    current: true,
+    created_at: Date.UTC(2026, 11, 1, 9, 0),
+    last_seen_at: Date.UTC(2026, 11, 5, 9, 0),
+    method: "MagicLink",
+    second_factor: null,
+    device: { browser: "Firefox", os: "Windows", kind: "Desktop" },
+    ...overrides
 });
