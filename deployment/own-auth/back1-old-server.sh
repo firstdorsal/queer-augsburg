@@ -15,12 +15,16 @@
 #   - while no server runs, what only the new server's housekeeping would delete (the old one
 #     never deletes anything of the own login): every session, link and ceremony, the account
 #     notices that were mailed, and those not mailed whose change is older than a day (the
-#     privacy notice's day); counts printed. Only when migration 2 made its tables;
+#     privacy notice's day); and every notice of the four kinds the second factor's migration
+#     added, which no own login from before it can read (a "Forward again" with such a release
+#     would leave its mails failing every minute for the account); counts printed, with the
+#     number of those never mailed, for the owner. Only when migration 2 made its tables;
 #   - Interossea starts again with its restart policy, and only when it answers does the old
 #     server start (it reads Interossea's public key at its start and exits without it); it
 #     must run the noted image ID and log `Listening on`.
 #
-# Stops, with nothing changed: no day step 1 record; the old tag names another build; qa-pg
+# Stops, with nothing changed: no day step 1 record; a migration beyond the release checked out is
+# applied (the release of "After the window" ran); the old tag names another build; qa-pg
 # does not answer or answers something else than the versions of _sqlx_migrations; a row cannot
 # be copied; the copy of a row is not that row (not one line, not six fields, another version,
 # success not t, no checksum of 96 hex digits); a parked file is not the row the table has of
@@ -43,20 +47,22 @@ cd "$RESULTS"
     stop "$W/pre-own-auth has no server-tag and server-image: day step 1 did not run; nothing was changed"
 OLD=$(cat "$W/pre-own-auth/server-tag")
 OLD_ID=$(cat "$W/pre-own-auth/server-image")
-if [ -z "$(image_id "$SERVER:$OLD")" ]; then
-    docker pull "$SERVER:$OLD"
+# After the release of "After the window" (a migration beyond the release checked out) there is
+# no way back: what it dropped is what the server from before the own login needs.
+MIGRATIONS=$(checked_out_migrations "nothing was changed")
+APPLIED=$(applied_later_versions "nothing was changed")
+if [ -n "$APPLIED" ] && [ "$(tail -n 1 <<<"$APPLIED")" -gt "$(tail -n 1 <<<"$MIGRATIONS" | cut -d' ' -f1)" ]; then
+    stop "_sqlx_migrations has migration $(tail -n 1 <<<"$APPLIED"), beyond the release checked out: the release of \"After the window\" ran, and there is no way back from it; nothing was changed"
 fi
-HAVE=$(image_id "$SERVER:$OLD")
-if [ "$HAVE" != "$OLD_ID" ]; then
-    stop "$SERVER:$OLD is image '$HAVE', not '$OLD_ID' that ran before the own login. If 'docker image inspect $OLD_ID' still finds it: docker tag $OLD_ID $SERVER:$OLD, then run this again; nothing was changed"
-fi
+old_build_at_hand "$OLD" "$OLD_ID" "ran before the own login"
 TO_PARK=$(later_rows_to_park "nothing was changed")
 docker compose -p results stop qa-server
 park_later_rows "$TO_PARK"
 TABLES=$(own_login_tables "qa-server stays stopped")
 case "$TABLES" in
     t)
-        DELETED=$(owner_sql "WITH s AS (DELETE FROM sessions RETURNING 1), l AS (DELETE FROM magic_link_tokens RETURNING 1), c AS (DELETE FROM webauthn_ceremonies RETURNING 1), n AS (DELETE FROM account_notices WHERE mailed_at IS NOT NULL OR changed_at < (extract(epoch FROM now()) * 1000)::bigint - 86400000 RETURNING 1) SELECT format('%s sessions, %s links, %s ceremonies, %s account notices (mailed, or older than a day)', (SELECT count(*) FROM s), (SELECT count(*) FROM l), (SELECT count(*) FROM c), (SELECT count(*) FROM n))")
+        # Its time is written out, not $NOW_MS: server/tests/auth_store.rs runs this line as SQL.
+        DELETED=$(owner_sql "WITH s AS (DELETE FROM sessions RETURNING 1), l AS (DELETE FROM magic_link_tokens RETURNING 1), c AS (DELETE FROM webauthn_ceremonies RETURNING 1), n AS (DELETE FROM account_notices WHERE mailed_at IS NOT NULL OR changed_at < (extract(epoch FROM now()) * 1000)::bigint - 86400000 OR kind::text IN ('TotpAdded', 'TotpRemoved', 'SecondFactorsRemoved', 'TotpBlocked') RETURNING mailed_at IS NULL AND kind::text IN ('TotpAdded', 'TotpRemoved', 'SecondFactorsRemoved', 'TotpBlocked') AS unsent) SELECT format('%s sessions, %s links, %s ceremonies, %s account notices (mailed, older than a day, or of the second factor; tell the owner: %s security notices were not mailed)', (SELECT count(*) FROM s), (SELECT count(*) FROM l), (SELECT count(*) FROM c), (SELECT count(*) FROM n), (SELECT count(*) FROM n WHERE unsent))")
         echo "own login deleted: $DELETED"
         ;;
     f) echo "no tables of the own login: nothing to delete" ;;
@@ -77,14 +83,5 @@ done
 docker compose -p results up -d --no-deps qa-server
 RUNS=$(container_image qa-server)
 [ "$RUNS" = "$OLD_ID" ] || stop "qa-server runs image '$RUNS', not '$OLD_ID' from before the own login"
-for i in $(seq 30); do
-    LOG=$(docker logs qa-server 2>&1)
-    if grep -q 'Listening on' <<<"$LOG"; then
-        break
-    fi
-    if [ "$i" = 30 ]; then
-        stop "the old server does not listen (docker logs qa-server)"
-    fi
-    sleep 2
-done
+wait_until_listening "the old server"
 echo "OLD SERVER LISTENING"

@@ -7,10 +7,14 @@
 # name goes to $W/dumps only after pg-restore-check.sh passed; day step 9 uploads it. Every
 # attempt takes one ("Forward again" starts here too).
 #
-# Stops, with the API left running: no release checked out; no way back kept by day step 1;
-# QA_SERVER_IMAGE_TAG not the tag day step 1 noted (the new server runs: "Going back" comes
-# first). With the API down: a dump of that name exists; a failing dump or restore check
-# (nothing listed then).
+# The import of day step 3 brings every migration of the release, the second factor's too, so
+# qa-pg must log failing statements tersely first (lib.sh, log_errors_tersely).
+#
+# Stops, with the API left running: the own login was abandoned; no release checked out; no way
+# back kept by day step 1; QA_SERVER_IMAGE_TAG not the tag day step 1 noted (the new server runs:
+# "Going back" comes first); log_error_verbosity not terse, for the server or a role or the
+# database. With the API down: a dump of that name exists; a failing dump or restore check (the
+# dump removed again, nothing listed).
 #
 #     bash deployment/own-auth/on-turing.sh day2-dump
 #
@@ -25,10 +29,8 @@ declare -F own_auth_lib >/dev/null || {
 cd "$RESULTS"
 [ -d "$W/src/deployment" ] || stop "no release is checked out in $W: O1 first"
 on_old_server
-D=pre-own-auth-$(date -u +%Y%m%d-%H%M%S-%N)
-dump_name_ok "$D" || stop "the dump name '$D' is not pre-own-auth-<date>-<time>-<nanoseconds> (GNU date needed)"
+log_errors_tersely
+D=$(new_dump_name own-auth)
 docker compose -p results stop qa-server
-docker exec qa-pg sh -c "if [ -e /backup/$D.pgdump ] || [ -e /backup/$D.pgdump.part ]; then echo 'STOP: /backup/$D.pgdump exists; run day step 2 again' >&2; exit 1; fi; pg_dump -Fc -U qa_owner -d queer-augsburg -f /backup/$D.pgdump.part && mv /backup/$D.pgdump.part /backup/$D.pgdump"
-docker exec -i qa-pg sh -s -- "/backup/$D.pgdump" <"$W/src/deployment/pg-restore-check.sh"
-echo "$D" >>"$W/dumps"
+dump_and_check "$D" "$W/src"
 echo "API DOWN, DUMP $D CHECKED"

@@ -620,22 +620,40 @@ mod tests {
         assert!(auth.origin_allowed("http://localhost:20431"));
     }
 
-    /// Day step 4 of the rollout stops unless the new server logs these lines word for word.
+    /// Day step 4 of the rollout and `server-update` stop unless the new server logs these lines
+    /// word for word (`check_started_server` of the steps' `lib.sh`).
     #[test]
     fn day_step_4_expects_the_start_lines_as_the_server_logs_them() {
-        let script = include_str!("../../../deployment/own-auth/day4-server.sh");
+        let script = include_str!("../../../deployment/own-auth/lib.sh");
         let wanted = |name: &str| -> &str {
             let prefix = format!("{name}='");
             script
                 .lines()
                 .find_map(|line| line.strip_prefix(prefix.as_str())?.strip_suffix('\''))
-                .unwrap_or_else(|| panic!("day4-server.sh sets no {name}='…'"))
+                .unwrap_or_else(|| panic!("lib.sh sets no {name}='…'"))
         };
         assert_eq!(
             wanted("PROXIES_WANT"),
             trusted_proxies_log_line(&["192.168.160.27/32".parse().unwrap()])
         );
         assert_eq!(wanted("LEGACY_WANT"), LEGACY_ROUTES_LOG_LINE);
+    }
+
+    /// `login-support account` tells a waiting setup and a blocked Authenticator-App by the
+    /// server's figures.
+    #[test]
+    fn login_support_reads_the_block_of_the_codes_by_the_servers_figures() {
+        let script = include_str!("../../../deployment/own-auth/login-support.sh");
+        for rule in [
+            format!(
+                "t.failures >= {TOTP_FAILURES_PER_WINDOW} AND t.failures_since + \
+                 {TOTP_FAILURE_WINDOW_MS} > "
+            ),
+            format!("(t.failures_since + {TOTP_FAILURE_WINDOW_MS})"),
+            format!("t.confirmed_at IS NULL AND t.created_at + {TOTP_PENDING_MS} > "),
+        ] {
+            assert_eq!(script.matches(&rule).count(), 1, "{rule}");
+        }
     }
 
     #[test]

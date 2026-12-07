@@ -5,15 +5,15 @@
 # files rendered with production's config.yml into $W/staged, and the image with the import
 # tool (qa-migrate:<sha>). Records the short sha in $W/sha.
 #
-# Stops, with nothing checked out: no O0 record; a release checked out already, or the remains of
-# an O1 cut off before it could clean up (the STOP names the commands); turing's
-# config.yml without traefik's address as the trusted proxy; a release whose privacy notice
-# still has a placeholder of the owner's; a release image CI never pushed; migrations that
-# are not an unbroken 0001, 0002, … (at least those two); a migration file that is not the
-# one whose row is parked (a parked row of a version the release does not have stays parked,
-# and O1 says so). After the checkout: the render, a staged compose file without exactly one
-# plain web image line, or the build of the import image fails; the checkout and $W/staged are
-# then removed again, so O1 can simply run again.
+# Stops, with nothing checked out: the own login was abandoned; no O0 record; a release checked out
+# already, or the remains of an O1 cut off before it could clean up (the STOP names the commands);
+# turing's config.yml without traefik's address as the trusted proxy; a release whose privacy notice
+# still has a placeholder of the owner's; a release image CI never pushed; migrations that are not
+# an unbroken 0001, 0002, … (at least those two); a migration file that is not the one whose row is
+# parked (a parked row of a version the release does not have stays parked, and O1 says so). After
+# the checkout: the render, a staged compose file without exactly one plain web image line, or the
+# build of the import image fails; the checkout and $W/staged are then removed again, so O1 can
+# simply run again.
 #
 #     bash deployment/own-auth/on-turing.sh o1-checkout <short sha>
 #
@@ -27,6 +27,7 @@ declare -F own_auth_lib >/dev/null || {
 
 SHA=${1:-}
 short_sha "$SHA" "the release"
+not_abandoned
 [ -s "$W/web-image" ] || stop "$W/web-image is missing: O0 first; nothing was changed"
 if [ -e "$W/sha" ]; then
     stop "a release is checked out in $W already; for another one see \"Forward with a new release commit\"; nothing was changed"
@@ -47,15 +48,9 @@ for PLACEHOLDER in '<MAIL_OPERATOR>' '<RETENTION_MONTHS>'; do
         stop "the release's privacy notice (web/src/pages/Impressum.tsx) still has the owner's placeholder $PLACEHOLDER: fill it on main and take that commit; nothing was changed"
     fi
 done
-docker pull "$SERVER:$SHA"
-docker pull "$WEB:$SHA"
-SERVER_ID=$(image_id "$SERVER:$SHA")
-WEB_ID=$(image_id "$WEB:$SHA")
-[ -n "$SERVER_ID" ] && [ -n "$WEB_ID" ] || stop "the pulled release images have no image ID; nothing was changed"
-LISTED=$(git -C "$REPO" ls-tree --name-only "$SHA" server/migrations-sql/)
-MIGRATIONS=$(release_migrations "nothing was changed" "$LISTED")
-release_file() { git -C "$REPO" cat-file blob "$SHA:server/migrations-sql/$1"; }
-parked_rows_fit_release "$MIGRATIONS" "nothing was changed" release_file
+IMAGES=$(pull_release_images "$SHA")
+MIGRATIONS=$(release_migrations_of "$SHA" "nothing was changed")
+parked_rows_fit_release "$MIGRATIONS" "nothing was changed" release_file_of "$SHA"
 # A failure from the checkout on removes what this run made: a half-done O1 left in place
 # would refuse the next O1 as "checked out already".
 undo_checkout() {
@@ -75,14 +70,9 @@ undo_checkout() {
     fi
 }
 trap undo_checkout EXIT
-git -C "$REPO" worktree add --detach "$W/src" "$SHA"
-[ "$(git -C "$W/src" rev-parse --short=8 HEAD)" = "$SHA" ] || stop "$W/src is not at $SHA"
-bash "$W/src/deployment/render.sh" "$W/staged" "$REPO/deployment/config.yml"
-LINES=$(web_lines "$W/staged/docker-compose.yml" '')
-if [ "$LINES" != 1 ]; then
-    stop "the staged compose file has $LINES image lines '$WEB', not 1"
-fi
-(cd "$W/src/server" && docker build -f Dockerfile.migrate -t "qa-migrate:$SHA" .)
-printf 'server %s\nweb %s\n' "$SERVER_ID" "$WEB_ID" >"$W/release-images"
+check_out_release "$SHA" "$W/src"
+render_release "$W/src" "$W/staged"
+build_import_image "$W/src" "$SHA"
+printf '%s\n' "$IMAGES" >"$W/release-images"
 echo "$SHA" >"$W/sha"
 echo "RELEASE $SHA PULLED, CHECKED OUT, RENDERED AND BUILT"

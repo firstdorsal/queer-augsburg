@@ -18,7 +18,8 @@
 # parked file that is not the row of its version (not one line, not six fields, another
 # version, success not t, no checksum of 96 hex digits), or whose checksum is not that of the
 # release's file of its version; qa-pg does not answer; _sqlx_migrations has a migration the
-# release does not have. With qa-server stopped: qa-pg does not answer, or the own login's
+# release does not have; a parked row to put back that was parked from another database (a restore
+# into a fresh one). With qa-server stopped: qa-pg does not answer, or the own login's
 # tables cannot be looked for.
 #
 #     bash deployment/own-auth/on-turing.sh forward-again
@@ -32,19 +33,16 @@ declare -F own_auth_lib >/dev/null || {
 }
 
 cd "$RESULTS"
-if [ -e "$W/abandoned" ]; then
-    stop "the own login was abandoned ($W/abandoned): there is no way forward from here; nothing was changed"
-fi
 on_old_server
 MIGRATIONS=$(checked_out_migrations "nothing was changed")
-checked_out_file() { cat "$W/src/server/migrations-sql/$1"; }
 parked_rows_fit_release "$MIGRATIONS" "nothing was changed" checked_out_file
 applied_rows_fit_release "$MIGRATIONS" "nothing was changed"
+parked_rows_of_this_database "$MIGRATIONS" "nothing was changed"
 docker compose -p results stop qa-server
 restore_parked_rows "$MIGRATIONS" "qa-server stays stopped"
 TABLES=$(own_login_tables "qa-server stays stopped")
 if [ "$TABLES" = t ]; then
-    STALE=$(owner_sql "WITH n AS (DELETE FROM account_notices WHERE mailed_at IS NULL AND changed_at < (extract(epoch FROM now()) * 1000)::bigint - 86400000 RETURNING 1) SELECT count(*) FROM n")
+    STALE=$(owner_sql "WITH n AS (DELETE FROM account_notices WHERE mailed_at IS NULL AND changed_at < $NOW_MS - 86400000 RETURNING 1) SELECT count(*) FROM n")
     echo "account notices older than a day, not mailed, deleted: $STALE"
 fi
 owner_sql "SELECT version, success FROM _sqlx_migrations ORDER BY version"

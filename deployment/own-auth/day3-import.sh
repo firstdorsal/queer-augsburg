@@ -6,9 +6,10 @@
 # Reports in $W/import.txt and $W/import-again.txt. Anything but its success line → "Going
 # back".
 #
-# Stops: no release checked out; no way back kept by day step 1, or QA_SERVER_IMAGE_TAG not the
-# tag it noted (nothing was changed: the import belongs between day steps 2 and 4); a count that
-# is not a number; a failing dump or import; a second run that writes something.
+# Stops: no release checked out; the own login was abandoned, no way back kept by day step 1, or
+# QA_SERVER_IMAGE_TAG not the tag it noted (nothing was changed: the import belongs between day
+# steps 2 and 4); a count that is not a number; a failing dump or import; a second run that
+# writes something.
 #
 #     bash deployment/own-auth/on-turing.sh day3-import
 #

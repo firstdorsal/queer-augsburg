@@ -58,9 +58,11 @@ test-server:
             - web/src/apiTypes/**/*
             # tests/auth_store.rs runs the deletion of "Going back" step 1 from this script.
             - deployment/own-auth/back1-old-server.sh
-            # Day step 4 requires the server's start lines word for word, as the server's tests
-            # read them from this script.
-            - deployment/own-auth/day4-server.sh
+            # Day step 4 and server-update require the server's start lines word for word, as
+            # the server's tests read them from this script.
+            - deployment/own-auth/lib.sh
+            # Its account command reads the block of an Authenticator-App by the server's figures.
+            - deployment/own-auth/login-support.sh
             - .gitlab-ci.yml
     script:
         - export PATH="$CARGO_HOME/bin:$PATH"
@@ -124,8 +126,9 @@ test-deployment:
             - .gitlab-ci.yml
     script:
         # coreutils: the own login's steps use GNU sha384sum, `sha256sum --quiet` and
-        # `date +%N`, as turing has them (busybox has none of them); git: update-deployment.sh.
-        - apk add --no-cache jq coreutils git
+        # `date +%N`, as turing has them (busybox has none of them); diffutils: server-update's
+        # `diff -x`, as turing has it; git: update-deployment.sh.
+        - apk add --no-cache jq coreutils diffutils git
         - bash deployment/tests/postgres.sh
         - bash deployment/tests/own-auth-sql.sh
         - bash deployment/tests/env-scripts.sh

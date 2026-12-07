@@ -4,21 +4,44 @@
 #
 # stand_in_git <bin dir>: a git for turing's checkout ($REPO) and the release's worktree. The
 # release tree is $STUB_RELEASE, its short sha $STUB_SHA (default 9c8d7e6f); every call is
-# logged to $STUB_LOG.
+# logged to $STUB_LOG. `status --porcelain` answers $STUB_GIT_STATUS; with
+# STUB_WORKTREE_REMOVE_FAILS a `worktree remove` without --force refuses, as git does for a
+# worktree with changes, with STUB_FORCED_REMOVE_FAILS every one does, and with
+# STUB_WORKTREE_MOVE_FAILS a `worktree move` refuses; `merge-base --is-ancestor` holds unless
+# STUB_NOT_ANCESTOR; a commit with a tree of its own in $STUB_GIT_TREES/<sha> reads from there. A remove logs whether $OWN_AUTH_W has a
+# record of server-update then.
 stand_in_git() {
     cat >"$1/git" <<'STUB'
 #!/usr/bin/env bash
 echo "git $*" >>"$STUB_LOG"
 [ "$1" = -C ] || { echo "unexpected git $*" >&2; exit 99; }
 shift 2
+# The tree of a commit: $STUB_GIT_TREES/<sha> where there is one, $STUB_RELEASE otherwise.
+tree_of() {
+    if [ -n "${STUB_GIT_TREES:-}" ] && [ -e "$STUB_GIT_TREES/$1" ]; then echo "$STUB_GIT_TREES/$1"; else echo "$STUB_RELEASE"; fi
+}
 case "$1 $2" in
     "fetch origin") ;;
-    "ls-tree --name-only") (cd "$STUB_RELEASE" && ls -1d server/migrations-sql/*) ;;
-    "cat-file blob") cat "$STUB_RELEASE/${3#*:}" ;;
+    "ls-tree --name-only") (cd "$(tree_of "$3")" && ls -1d server/migrations-sql/*) ;;
+    "cat-file blob") cat "$(tree_of "${3%%:*}")/${3#*:}" ;;
     "worktree add") ln -s "$STUB_RELEASE" "$4" ;;
-    "worktree remove") rm "${@: -1}" ;;
+    "worktree remove")
+        echo "git: server-update's record $([ -s "${OWN_AUTH_W:-/nonexistent}/pre-second-factor/migrations" ] && echo is there || echo is missing)" >>"$STUB_LOG"
+        if { [ -n "${STUB_WORKTREE_REMOVE_FAILS:-}" ] && [ "$3" != --force ]; } || [ -n "${STUB_FORCED_REMOVE_FAILS:-}" ]; then
+            echo "fatal: '${*: -1}' contains modified or untracked files, use --force to delete it" >&2
+            exit 128
+        fi
+        rm "${@: -1}"
+        ;;
+    "worktree move")
+        [ -z "${STUB_WORKTREE_MOVE_FAILS:-}" ] || { echo "fatal: failed to move '$3' to '$4': Device or resource busy" >&2; exit 128; }
+        mv "$3" "$4"
+        ;;
+    "status --porcelain") printf '%s' "${STUB_GIT_STATUS:-}" ;;
     "worktree prune") ;;
     "rev-parse --short=8") echo "${STUB_SHA:-9c8d7e6f}" ;;
+    # STUB_NOT_ANCESTOR: the first commit is not an ancestor of the second.
+    "merge-base --is-ancestor") [ -z "${STUB_NOT_ANCESTOR:-}" ] ;;
     *) echo "unexpected git $*" >&2; exit 99 ;;
 esac
 STUB

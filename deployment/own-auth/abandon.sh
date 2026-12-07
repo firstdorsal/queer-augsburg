@@ -11,13 +11,13 @@
 # $W/abandoned, after which "Forward again" and the cleanup of "After the window" refuse. The
 # parked rows stay in $W.
 #
-# It then removes /backup/own-auth from the backup volume, the dump of Interossea that O3 and
-# day step 3 wrote for the rollout (every Interossea login email), and names every dump that
-# still holds the own login's data: each dump of day step 2 and the weekly
+# It then removes /backup/own-auth from the backup volume, the dump of Interossea that O3 and day
+# step 3 wrote for the rollout (every Interossea login email), and names every dump that still holds
+# the own login's data: each dump of day step 2 or server-update and the weekly
 # queer-augsburg.pgdump in the backup volume whose table of contents has the own login's tables
-# (pg_restore -l), and the S3 archives uploaded since; those go only with the bucket's
-# lifecycle rule, and the operator's copies of turing's disks with their own retention (README
-# "Backups off-host").
+# (pg_restore -l), and the S3 archives uploaded since; those go only with the bucket's lifecycle
+# rule, and the operator's copies of turing's disks with their own retention (README "Backups
+# off-host").
 #
 # Stops, with nothing dropped: no --drop; no day step 1 record; qa-server does not run the tag
 # from before the own login; a migration after 0001 still in _sqlx_migrations (not parked by

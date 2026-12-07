@@ -79,13 +79,15 @@ docker compose -p results up -d --no-deps qa-server
 EOF
 ```
 
-`set-server-image.sh` prints the tag it replaced; going back is the same with that tag, as long
-as that tag knows every migration the database has (a tag from before a migration does not
-start on a database that has it; back behind the own login's release commit is "The own
-login" → "Going back"). `S` is
-the deployment directory of a checkout of the Postgres cutover commit or a later one: turing's
-own checkout is older and carries local edits (`update-deployment.sh` would reset them), so the
-cutover makes one in `/root/qa-cutover/src`. A server older than the cutover reads MongoDB, so
+`set-server-image.sh` prints the tag it replaced; going back is the same with that tag, as long as
+that tag knows every migration the database has (a tag from before a migration does not start on a
+database that has it; back behind the own login's release commit is "The own login" → "Going back").
+**Until the own login's "After the window" a server update is not this block**: `$W/sha` names the
+release that runs, and the release of the second factor brings a migration, so it goes by "The own
+login" → "Server updates until After the window" (`server-update`, with `server-back` as its way
+back). `S` is the deployment directory of a checkout of the Postgres cutover commit or a later one:
+turing's own checkout is older and carries local edits (`update-deployment.sh` would reset them), so
+the cutover makes one in `/root/qa-cutover/src`. A server older than the cutover reads MongoDB, so
 after the cutover only tags from the cutover commit on run ("Rolling back the server").
 
 ## After a web update
@@ -262,9 +264,15 @@ through `docker exec qa-db mongosh` as in the git history of this file.)
     `docker exec qa-pg sh -c 'pg_dump -Fc -U qa_owner -d queer-augsburg -f /backup/queer-augsburg.pgdump.part && mv -f /backup/queer-augsburg.pgdump.part /backup/queer-augsburg.pgdump'`.
 -   Restore into the running database: `docker compose -p results stop qa-server`, then
     `docker exec qa-pg pg_restore --clean --if-exists -U qa_owner -d queer-augsburg /backup/queer-augsburg.pgdump`,
-    then start the server again. `--clean` drops and recreates every table, so this replaces
-    everything, including the documents' live state. The dump carries the owners, so `qa_app`
-    owns everything afterwards as before.
+    then start it with `docker compose -p results up -d --no-deps qa-server`. `--clean` drops and
+    recreates every table, so this replaces everything, including the documents' live state. The
+    dump carries the owners, so `qa_app` owns everything afterwards as before. **Inside the own
+    login's window** (until `after-window-cleanup` leaves `/root/qa-own-auth.window-closed`) a
+    restore goes another way: into a fresh database, followed by `after-restore`, also without
+    parked rows ("The own login" → "A restore inside the window"). `--clean` keeps the objects of
+    a migration the dump does not have, and the next server would apply it again over them. After
+    `abandon` this plain restore applies again, for dumps taken after it (`after-restore` refuses
+    after an abandon).
 
 ## After a server update
 
@@ -1499,8 +1507,9 @@ that names a link's requester, the logouts pushed to open editors and the per-ac
 member-data mails live in its memory and nowhere else: a second instance (scaled, or a
 `docker run` of the server image against `qa-pg` to debug) gives every client and every account
 a second allowance and a second mail budget, does not see the other's per-client link limits,
-and leaves editors open after a logout the other answered, until their next session check. One-off containers run only
-`change-login-email` (server image) and `import-login-emails` (`qa-migrate`), never the server.
+and leaves editors open after a logout the other answered, until their next session check.
+One-off containers run only `change-login-email` (server image) and `import-login-emails`
+(`qa-migrate`), never the server.
 
 **Rate limits** count the client behind traefik, read from `X-Forwarded-For` only when the
 peer is in `auth.trustedProxies`, rendered from `reverseProxy.trustedProxies` of turing's own
@@ -1512,10 +1521,9 @@ prefix broader than /24 (IPv4) or /64 (IPv6) unless `auth.allowBroadTrustedProxi
 which the template renders only for `routing: local` (the local stack's proxy has an address
 from Docker's pools, `deployment/local-config.sh`). A wrong list counts every request as
 traefik's: the whole site would share one allowance. Beyond the clients, the whole server
-has a budget of 30 link mails a minute and 200 an hour. Every link takes from the mail
-budget while it lasts; past it a link to an address
-**without an account** still gets its 202 but no mail, and the log says `auth: mail budget
-used up` (at most once a minute): somebody floods the login with made-up addresses, look at
+has a budget of 30 link mails a minute and 200 an hour. Every link takes from the mail budget
+while it lasts; past it a link to an address **without an account** still gets its 202 but no
+mail, and the log says `auth: mail budget used up` (at most once a minute): somebody floods the login with made-up addresses, look at
 the traefik access log. A link whose mail it held back is kept like a mailed one (it expires
 unused), so the next request for the address meets the same cooldown either way and its
 timing does not tell whether the address has an account. A link to an account's login address
@@ -1532,6 +1540,7 @@ accounts, so their number bounds nothing; what is left is the per-client limits,
 mails an hour from one IPv4 client into mailboxes it made accounts for. A budget of their own for
 account mails would stop that, but a stranger who knows members' addresses could use it up and lock
 them out; the owner keeps this trade-off.
+
 Saving member data ("Meine Daten") sends a confirmation to the account's **login email**, never
 to the contact address in the form, at most `auth.limits.memberMailsPerHour` (default 6) an
 hour per account and per client; past that the data is saved without a mail, so a member who
@@ -1551,7 +1560,8 @@ the operator's NixOS configuration has them on 2026-11-17: `modules/backup-array
 
 -   **The volume `qa-backup`** on turing: the weekly `backup-qa-pg` dump
     (`queer-augsburg.pgdump`) and Interossea's weekly dump, each rewritten every week, and the
-    rollout's own dumps (`/backup/own-auth` from O3 on, the dumps of day step 2), which stay
+    rollout's own dumps (`/backup/own-auth` from O3 on, the dumps of day step 2,
+    `pre-own-auth-…`, and of `server-update`, `pre-second-factor-…`), which stay
     until "After the window"; `abandon` removes `/backup/own-auth` earlier.
 -   **The S3 archives**: `backup_script.py` uploads the whole volume as one encrypted archive
     per run (`[<time>]_QA-Backup.7z`, storage class `GLACIER_IR`) to the S3 bucket
@@ -1571,6 +1581,25 @@ So a row the server deleted, an account deleted on request and a dump the cleanu
 still in every archive uploaded before, in up to 12 snapshots of the array, and in the mirror
 at least until its next run.
 
+The keys of the Authenticator-Apps (`totp_secrets.secret`, 20 bytes each) are stored as they
+are, not encrypted with a key of their own. A copy holds them once it was made after a key
+existed, that is after the second factor's release ran and a member set an app up:
+
+| Copy | Holds the keys | Encrypted |
+| ---- | -------------- | --------- |
+| The live database (volume `qa-pg`) | yes | no (turing's LUKS disk `/mnt/alpha`, unlocked while turing runs) |
+| `queer-augsburg.pgdump` in `qa-backup` (weekly) | yes, from its first run after `server-update` | no (the same disk) |
+| The dump of `server-update` in `qa-backup` | the first one no (taken before the migration); one after `server-back`, or of a fix release, yes | no (the same disk) |
+| The dump of a day step 2 after "Going back" from the second factor's release | yes (the table stays after "Going back") | no (the same disk) |
+| The S3 archives | yes, each uploaded after `server-update` | yes (`backup_script.py` encrypts the archive) |
+| The operator's backup array | yes, in every snapshot of `/mnt/alpha` taken after `server-update` | yes (encrypted drives) |
+| turing's mirror `/mnt/gamma` | yes, from its first run after `server-update` | yes (LUKS) |
+
+None of the steps prints a key, and qa-pg logs neither a failing row nor the parameters of a
+statement (`server-update` and day step 2 refuse until `log_error_verbosity` is `terse`). A dump
+that holds them is restored outside production only after `DELETE FROM totp_secrets` in the
+copy. A failed dump of the steps is removed again, so no unlisted dump stays in `qa-backup`.
+
 **The retention period is the owner's decision and is not set yet** (owner, 2026-11-28: the
 backups are settled after the rollout, as a topic of their own). Until it is set, the archives
 are kept for good, and the privacy notice promises no deletion of backups: it says that the
@@ -1581,8 +1610,8 @@ rule that enforces it: the array's bound is a number of runs, and nothing in thi
 bounds the mirror. So the period is at least the longest time any of the four keeps a copy, or
 the array's and the mirror's retention are changed to fit first. The rule for the archives,
 with an account that may change the bucket's lifecycle (not qa-backup's), from your own
-machine. S3 counts days from
-the upload and rounds the expiry up to the next midnight UTC, so `<RETENTION_DAYS>` is
+machine. S3 counts days from the upload and rounds the expiry up to the next midnight UTC, so
+`<RETENTION_DAYS>` is
 30 × <RETENTION_MONTHS> − 3, which ends within <RETENTION_MONTHS> calendar months whichever
 month the upload falls in; the removal itself runs asynchronously after that. The rule covers
 every key that starts with `[`, which is how the archives are named, and nothing else in the
@@ -1616,17 +1645,18 @@ your own machine:
 bash deployment/own-auth/on-turing.sh <step> [argument…]
 ```
 
-`on-turing.sh` sends `ssh root@turing 'bash -s'` the arguments (quoted for bash, so fish never
-reads them), `deployment/own-auth/lib.sh` and the step on standard input; root's login shell is
-fish, and nothing is copied to turing. With `--print` before the step it writes that stream to
-stdout instead (the tests feed it to `bash -s` against stand-ins). A step run as a file of its
-own refuses. Each step stops at its first failing command and **ends with its success line in
-capitals** (`WEB PINNED …`, `OLD SERVER LISTENING`, …): output that does not end with it did
-not finish, whatever the exit code says. A `STOP: …` line says why it stopped and whether
-anything changed. On turing everything happens in `/root/qa-own-auth` (mode 700, `$W` in the
-scripts): the checkout of the release commit (`src`, its short sha in `sha`), the files
-rendered from it (`staged`), the image IDs (`web-image`, `release-images`), the state to go back
-to (`pre-own-auth`), the dumps of day step 2 (`dumps`, `dumps-uploaded`) and the reports.
+`on-turing.sh` sends `ssh root@turing 'bash -s'` the arguments (quoted for bash, so fish never reads
+them), `deployment/own-auth/lib.sh` and the step on standard input; root's login shell is fish, and
+nothing is copied to turing. With `--print` before the step it writes that stream to stdout instead
+(the tests feed it to `bash -s` against stand-ins). A step run as a file of its own refuses. Each
+step stops at its first failing command and **ends with its success line in capitals** (`WEB PINNED
+…`, `OLD SERVER LISTENING`, …): output that does not end with it did not finish, whatever the exit
+code says. A `STOP: …` line says why it stopped and whether anything changed. On turing everything
+happens in `/root/qa-own-auth` (mode 700, `$W` in the scripts): the checkout of the release commit
+(`src`, its short sha in `sha`), the files rendered from it (`staged`), the image IDs (`web-image`,
+`release-images`), the state to go back to (`pre-own-auth`, and `pre-second-factor` once
+`server-update` ran), the releases set aside (`release-<sha>-<UTC time>`), the dumps of day step 2
+and `server-update` (`dumps`, `dumps-uploaded`) and the reports.
 
 ### Before the day
 
@@ -1655,11 +1685,13 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
         owner, and a notice that names one waits for the lifecycle rule, the array and the
         mirror to keep to it).
     -   The rehearsal on the dev domain has passed, on a build of the tree that is merged (not
-        of an earlier state of the branch): real mail, passkeys on a phone and on a security key
-        in Safari, Firefox and Chrome, an installed PWA across the change of image, "Going back" against the
-        migrated database, and the import on an anonymized dump. The owner notes the result
-        with the commit it ran on; until then this stays open, whatever ran before (a desktop
-        browser with a virtual authenticator proves none of the devices).
+        of an earlier state of the branch): real mail; the link and then the passkey button,
+        with a phone and with a security key, in Safari, Firefox and Chrome; the items "Server
+        updates until After the window" lists for the second factor (a code, five wrong codes,
+        no factor, no key dialog, the old bundle); an installed PWA across the change of image,
+        "Going back" against the migrated database, and the import on an anonymized dump. The owner
+        notes the result with the commit it ran on; until then this stays open, whatever ran before
+        (a desktop browser with a virtual authenticator proves none of the devices).
 
     Then merge the release commit to `main` and wait until its image jobs are green. The release
     commit (`<short sha>` below) is a commit on `main` whose `docker-build-server` **and**
@@ -1738,9 +1770,12 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     weekly `backup-qa-pg` job (it rewrites `queer-augsburg.pgdump`) never touches, is never
     written over (a taken name stops the step), is listed in `$W/dumps` once its check passed,
     and goes to S3 in day step 9. Every attempt takes one ("Forward again" starts here too),
-    since members wrote in between. Stops with the API left running when day step 1 kept no
-    way back (`pre-own-auth`), and when `QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted:
-    the new server runs then, and a new attempt starts with "Going back".
+    since members wrote in between. A dump that fails or fails its check is removed again.
+    Stops with the API left running after an abandon, when day step 1 kept no way back
+    (`pre-own-auth`), when `QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted (the new
+    server runs then, and a new attempt starts with "Going back"), and while qa-pg does not
+    log tersely (the import of step 3 brings every migration of the release; "Server updates
+    until After the window" says how it is set).
 3.  `bash deployment/own-auth/on-turing.sh day3-import` → `LOGIN EMAILS IMPORTED`. The login
     emails, from a fresh dump of Interossea (it still runs, but nobody can reach the app),
     imported twice: the second run must write nothing. The import first applies every migration
@@ -1756,10 +1791,11 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
 4.  `bash deployment/own-auth/on-turing.sh day4-server` → `NEW SERVER LISTENING <image ID>`.
     The new server, the build O1 pulled: `QA_SERVER_IMAGE_TAG` set to the release's short sha
     (not without a release checked out, O1's record of its images or day step 1's way back,
-    nor with a checkout whose migrations are not an unbroken `0001`, `0002`, …: a STOP with
-    nothing changed), pulled, and started only
-    while the tag still names the image ID O1 noted. Then the checks
-    of "After a server update", made by the step: `qa-server` runs that image and logs
+    not after an abandon, not while `QA_SERVER_IMAGE_TAG` is another tag than day step 1 noted,
+    after `server-back` for one, whose way forward is `server-update`, nor with a checkout whose
+    migrations are not an unbroken `0001`, `0002`, …: a STOP with nothing changed), pulled, and
+    started only while the tag still names the image ID O1 noted. Then the checks of "After a
+    server update", made by the step: `qa-server` runs that image and logs
     `Listening on` within 60 s; its start line about the trusted proxies is exactly
     `auth: trusted proxies: 192.168.160.27/32 (X-Forwarded-For is read from these peers only)`,
     it logs exactly `auth: Interossea legacy routes ON (auth.interosseaLegacyRoutes), until the
@@ -1796,7 +1832,9 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     -   Log in by mail as a capability holder: the mail comes from `no-reply@queer-augsburg.de`,
         the page asks "Als … anmelden", `/ich` shows the old member data, "Admin" is in the
         navigation.
-    -   Add a passkey on a phone, then one on a desktop. The first gives a mail "Neuer Passkey
+    -   Add a passkey on a phone, then one on a desktop. Log out and log in by link: the page
+        asks for the passkey ("Passkey verwenden"); add the Authenticator-App under "Ich" and
+        log in by link with a code from it. The first passkey gives a mail "Neuer Passkey
         für dein Konto …" at once; an account gets at most one notice mail every 10 minutes,
         so further changes within them come together up to about 11 minutes later (the
         server's minute timer), one change as "Neuer Passkey …" or "Passkey … entfernt",
@@ -1830,12 +1868,12 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
     Joining two accounts is the board's decision, done by hand (member row, capabilities), never
     by a tool.
 9.  `bash deployment/own-auth/on-turing.sh day9-upload` → `DUMPS UPLOADED: <names>`. After
-    the downtime: the dumps of day step 2 to S3 now, not with the next weekly upload. Uploads
-    the whole backup volume as the weekly job does (`send_backup` of
-    `backup/src/backup_script.py`) and leaves its schedule alone. Every dump `$W/dumps` lists
-    must be in the volume first, and only an upload that exited 0 records them in
-    `$W/dumps-uploaded`. Exit 0 is an upload; check in the bucket that the archive holds the
-    newest `pre-own-auth-….pgdump`.
+    the downtime: the dumps of day step 2 (and of `server-update`, which names it as its next
+    step) to S3 now, not with the next weekly upload. Uploads the whole backup volume as the
+    weekly job does (`send_backup` of `backup/src/backup_script.py`) and leaves its schedule
+    alone. Every dump `$W/dumps` lists must be in the volume first, and only an upload that
+    exited 0 records them in `$W/dumps-uploaded`. Exit 0 is an upload; check in the bucket that
+    the archive holds the newest `pre-own-auth-….pgdump` or `pre-second-factor-….pgdump`.
 
 ### Web updates until After the window
 
@@ -1849,6 +1887,274 @@ no web tag for stops with nothing changed, and it checks that `qa-web` runs the 
 The tag in `BEFORE:` is the way back: the same step with that sha. It refuses while `qa-web` is
 not on a short-sha tag: between the merge of the release and day step 6, and after "Going back"
 step 2, there is no web update, since every web build of `main` has the new login.
+
+### Server updates until After the window
+
+From day step 4 until "After the window", `$W/sha` names the release that runs, and a release
+with a migration cannot go back by its tag ("Server image"): the server from before it refuses
+the database. The release of the second factor is such a release and goes out by
+`server-update`, and so does every fix release after it; `server-back` is the way back to the
+build from before the second factor.
+
+**Before the release**, as before every merge of the own login: on your own machine, on the
+tree that is merged, `MPM=mows bash deployment/tests/templates.sh --render`, `MPM=mows bash
+deployment/tests/own-auth-drill.sh` and `MPM=mows bash deployment/tests/cutover-after-window.sh`
+pass (CI runs the rest). The rehearsal on the dev domain has passed on a build of that tree, and
+the owner notes the result with the commit it ran on: the link and then "Passkey verwenden",
+with a phone and with a security key, in Safari, Firefox and Chrome; the link and then a code of
+an Authenticator-App; five wrong codes on one link (the link is void, "Neuen Link anfordern");
+an account without a second factor (the link alone logs in); a browser that shows no dialog for
+the key (the hint after 15 s and the way out); a tab on the web bundle from before the release
+(below). The release commit has both images: its `docker-build-server` and `docker-build-web`
+jobs ran green, so it changes `server/` and `web/` in one push (a fix release too:
+`server-update` pulls both tags of one sha, and a commit that changes only one of them has no
+tag for the other).
+
+Which steps belong where, by what `qa-server` runs:
+
+| State | `qa-server` runs | The steps that belong |
+| ----- | ---------------- | --------------------- |
+| After "Going back" (Interossea is the login) | the tag of `pre-own-auth/server-tag` (`1f601785`) | "Forward again", "Forward with a new release commit" (`new-release-set-aside`, O1, O2, `new-release-files`), day steps 2 to 9, `abandon`, login support but removing second factors |
+| The own login (since 2026-11-30) | the release `$W/sha` names (`3fff8c39`) | "Going back", `web-update`, `day9-upload`, login support but removing second factors, `server-update` |
+| The second factor, or a fix after it | the release `server-update` set; `pre-second-factor/` records `3fff8c39` | `server-update` (a fix release, straight on), `server-back`, "Going back", `web-update`, `day9-upload`, all of login support |
+| Between the swap and the start of a release (a STOP of `server-update`: the second factor's or a fix) | the build that ran before the swap: the release set aside, which `$W/previous` names, or, at the first `server-update` and after `server-back`, the build `pre-second-factor/` records (`$W/previous` then names the release set aside, not what runs); `$W/sha` names the new one | `server-update` of the new one, `server-back` |
+| After `server-back` | `3fff8c39`, with the second factor's release still checked out | `server-update` (the same release again, or a fixed one), `server-back` again, "Going back", `web-update`, `day9-upload`, login support but removing second factors |
+| The release of "After the window" runs (a migration beyond the release checked out) | that release | all of login support, `after-window-cleanup`, `web-update`, `day9-upload`; no way back any more (`back1-old-server` refuses) |
+| After `after-window-cleanup` (`/root/qa-own-auth.window-closed`) | any later release | all of login support |
+
+`server-update`, `server-back`, day steps 2 to 4, "Forward again", O1, `new-release-set-aside`,
+`abandon`, `web-update` (off a short-sha tag), login support and `after-window-cleanup` refuse,
+with nothing changed, where they do not belong; `back1-old-server` refuses only after the release
+of "After the window". "Going back" step 2, day steps 5 and 6 and `day9-upload` do not ask: place
+them by this table. `after-restore` follows every restore in every state until the cleanup ("A
+restore inside the window").
+
+The record in `pre-second-factor/` is the way back to the build from before the second factor,
+written by the first `server-update` and never written over. A fix release goes straight from
+the second factor's release (no member gets the passkey-alone login back for a fix): the record
+stays (its tag and image must differ from the running ones, and the migrations applied must be
+more than the record's; otherwise it is the record of another attempt, which the STOP says to
+move away), and `server-back` from any later release parks every migration the recorded build
+does not have.
+
+**The owner tells all members** before the release (the count of accounts with passkeys below
+is how many it concerns at once): "At the release you are logged out once. Log in again with
+the link from the mail. If you have set up a passkey, the page then asks for it." Whoever logs
+in with a security key sets the Authenticator-App up at that first login as a second way: some
+browsers, Brave on Android among them, show no dialog for a key, and only the board can remove a
+factor. The count, before the release and right after it (the release removes no passkey, so
+both are the same):
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+docker exec qa-pg psql -X -U qa_owner -d queer-augsburg -At -c "SELECT count(DISTINCT user_id) FROM webauthn_credentials"
+EOF
+```
+
+After a `server-back` to the build without the second factor, one sentence to all members:
+"Until further notice the passkey works without the link again, and the Authenticator-App is not
+asked for."
+
+Once, before the first step that can bring the second factor's migration (`server-update`, or
+day step 2 of an attempt), `qa-pg` must log failing statements tersely: `docker exec qa-pg psql
+-X -U qa_owner -d queer-augsburg -c 'ALTER SYSTEM SET log_error_verbosity = terse' -c 'SELECT
+pg_reload_conf()'` (it stays in the volume's `postgresql.auto.conf`). At the default a CHECK or
+NOT NULL violation on `totp_secrets` logs `Failing row contains (…)` with the 20-byte key whole,
+and a logged statement its parameters. Both steps refuse until `SHOW log_error_verbosity` is
+`terse` for `qa_app` (the role the server connects as), while any role or the database has a
+setting of that name of its own (`pg_db_role_setting`, even a terse one; the STOP names role and
+database), and while the configuration files hold another value than `terse` that a reload has
+not applied yet.
+
+**The release**: `server-update`, at once `web-update`, then `day9-upload`.
+
+-   `bash deployment/own-auth/on-turing.sh server-update <short sha>` → `SERVER UPDATED TO <sha>
+    (<image ID>): web-update <sha> AND day9-upload NEXT`. With nothing changed it refuses after an
+    abandon; while `qa-server` runs none of: the release `$W/sha` names, the build
+    `pre-second-factor` records, the release `$W/previous` names (with the release asked for checked
+    out); on a record that does not fit what runs (after `server-back`, a version whose row a
+    stopped run put back from its parked file counts as the record's); while qa-pg does not log
+    tersely (the STOP says how it is set); on an image that cannot be pulled; on the checkout or
+    rendered files of a cut-off run; on migrations that do not fit (as O1, and every applied
+    migration must be the release's file byte for byte, as the server checks it at its start); on a
+    parked row of another database; and on changes of its own in the old release's worktree (git
+    would refuse to remove it). It checks the release out next to the one that runs (`$W/src.new`),
+    renders it with production's `config.yml` (`$W/staged.new`) and compares it with `results/` as
+    O2 does: the compose file (the web's image line apart), `config/`, `email-templates/` and
+    `data/` (the backup job's own state apart) must be the same, since this step changes no rendered
+    file; one that does goes "Going back" and "Forward with a new release commit". It builds the
+    import image and takes a dump, `pre-second-factor-<UTC date>-<time>-<ns>.pgdump`, checked by
+    that release's `pg-restore-check.sh --live-may-differ` while the old server runs on, listed in
+    `$W/dumps` only after its check passed and removed again from `/backup` when `pg_dump` or the
+    check fails. A failure up to here removes the checkout and the rendered files again (or names
+    the commands for what it could not remove) and says that the import image stays. Then the
+    record's missing files (`server-tag`, `server-image`, `migrations`: tag, image ID and the
+    versions with `success = t` of the build that runs, each through `.new`; a failure names the
+    dump that is listed and the record files there are; so does a failed write of `previous.new`,
+    `release-images.new` or `sha.new`), `$W/previous` (the sha and image ID of the release it sets
+    aside, and the directory it sets it aside into: a line `aside <directory>`), the old release's
+    records into `$W/release-<old sha>-<UTC time>` (its import image stays until "After the window")
+    and the new one in its place; a STOP in between names the commands still needed, the moves into
+    the directory set aside too. Then the image is pulled again and must still be the one recorded,
+    and only then the parked row of every version of the release that `_sqlx_migrations` lacks goes
+    back (after `server-back`, its checksum and its database compared first); the tag is set and
+    `qa-server` starts. The new server applies the rest of its migrations at its start; then the
+    checks of day step 4 (`Listening on`, the start lines, exactly the release's migrations with
+    `success = t`, `pg-owner-check.sql`), and `$W/previous` goes. It prints how many accounts have a
+    second factor and how many of their live sessions proved none (from now on no login), which web
+    runs, and the dump `day9-upload` uploads; counts that cannot be read end with a STOP that says
+    the update is done. **The way out of each STOP**: up to the dump nothing was changed (a failed
+    dump is removed again); in the swap, run the commands the STOP names, then `server-update <sha>`
+    again; while the image is pulled again or a row goes back (the old server runs on: the release
+    `$W/previous` names, or the recorded build), `server-update <sha>` again, which takes the
+    checkout it has, or `server-back`; once the tag is set, `server-back`. The same release once
+    more (after `server-back`) takes its dump before it puts a row back.
+-   `bash deployment/own-auth/on-turing.sh server-back` → `OLD SERVER <tag> LISTENING: NO SECOND
+    FACTOR IS ASKED FOR, TELL THE MEMBERS` (or `OLD SERVER <tag> LISTENING` alone, when the
+    recorded build has the second factor's migration, or that migration never ran here: a stop
+    of the first `server-update` before its start). Back to the build `server-update`
+    recorded, from the second factor's release, any fix after it, or a stop of `server-update`
+    between its swap and the start. With nothing changed it refuses without that record, after
+    an abandon, while `qa-server` runs none of the release `$W/sha` names, the recorded tag and
+    the release `$W/previous` names (after "Going back" the way forward is "Forward again"),
+    when docker cannot say which image runs, while no release is checked out in `$W/src` (a
+    stop in the swap of `server-update`: run its commands first), when the recorded tag names
+    another image ID than recorded (the STOP says how to tag it again), when a row cannot be
+    copied and checked, and when the database's OID cannot be read. While the new server still
+    runs it copies and checks the row of every migration the recorded build lacks, as "Going
+    back" step 1 does, and reads the database's OID; then `qa-server` stops, and in one
+    transaction those rows are parked (`$W/sqlx-<version>.row`, with the database's OID in
+    `sqlx-<version>.database`, also over an older one) and, when the recorded build lacks the
+    migration that adds the four new kinds of notices and that migration ran here (its row is
+    parked now or was before), every such notice that was not mailed, a claimed one too, is
+    deleted: that build cannot read them, and its mails would fail every minute for that
+    account. It prints `security notice not mailed, deleted: user <user id>, <kind>` for each
+    (no address), `security notices not mailed, deleted: <kind> <n>, …` and `tell the owner:
+    <n> security notices were not mailed`; the owner can tell each member what they did not
+    hear. Nothing else goes: sessions, passkeys and Authenticator-Apps stay, and when the second
+    factor's release runs again it judges every session again (a session that proved none on an
+    account with a factor is no login). Then the recorded tag, and `qa-server` must run the
+    recorded image and log `Listening on`; `$W/previous` goes. A second run parks nothing more.
+    **The way out of each STOP** after `qa-server` stopped: the transaction failed (nothing
+    parked or deleted): `server-back` again, or start the release again with `docker compose -p
+    results up -d --no-deps qa-server`; another image: `docker tag <recorded image ID>
+    firstdorsal/queer-augsburg-server:<tag>`, then `server-back` again; no `Listening on`:
+    `docker logs qa-server`, then `server-update <the release's sha>` brings the release back
+    and puts its parked rows back. Each STOP that names its way out is the last line. **While
+    the recorded build runs, no second factor is asked for and a passkey logs in by itself
+    again: the owner tells the members.** The web stays (the new web reads the old server's
+    answers and shows no Authenticator-App); `web-update <old sha>` brings the old page. Day
+    step 4 refuses then (`QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted): the way forward
+    is `server-update`.
+-   Drilled on 2026-12-05 against the images built from `git archive 3fff8c39` and from the
+    working tree of 2026-12-05 over `d37a605` (the second factor's release before its merge),
+    on Postgres 18.6 set up as `qa-pg` (`pg-init.sql`, the servers as `qa_app`): `3fff8c39`
+    made 0001 and 0002; `server-update` checked the dump, and the new server applied 0003 and
+    passed the checks of day step 4; `server-back` parked row 3, deleted the unmailed notice and
+    started `3fff8c39`, which mailed an account's waiting passkey notice and took the new
+    release's sessions as logins; `server-update` of the same release put row 3 back and the new
+    server started on it. `3fff8c39` refuses the database with row 3 (`migration 3 was
+    previously applied but is missing in the resolved migrations`), and a notice of a new kind
+    left unmailed makes its mails for that account fail every minute (`invalid value
+    "TotpAdded" for enum NoticeKind`). Since that run `server/` changed only in a test of
+    `server/src/auth/mod.rs` (`#[cfg(test)]`, in no image).
+-   After the release, smoke test at a browser: log in by link with a passkey ("Passkey
+    verwenden"), and with a code of an Authenticator-App; five wrong codes on one link void it
+    ("Neuen Link anfordern"); an account without a second factor logs in by the link alone; a
+    browser that shows no dialog for the key shows the hint after 15 s and the way out; a tab
+    still on the old bundle (below).
+
+**A web bundle from before the release** against the new server (until `web-update`, and in
+tabs that stay open): a fresh page load makes one `passkey_login_start`, gets 400
+`invalid_request` and stops silently; one more such call follows each failed link request, each
+"Andere Adresse verwenden" and each failed passkey click. No loop; the form and the link login
+work, except for an account with a second factor: its link page shows the server's text of
+`second_factor_required` ("… lade die Seite neu und öffne den Link aus der E-Mail noch
+einmal") with "Erneut versuchen", which is refused again, until the new page is loaded. Only a
+tab that was open across the release, with an autofill request waiting, retries, every 60 s
+while the tab is visible. "Mit Passkey anmelden" there shows the server's text "Die Anfrage
+passt nicht zu dieser Version der Seite. Bitte lade die Seite neu …", and the button is usable
+again. The old bundle checks for a new service worker only on a plain 404, so the reload that
+text asks for brings the new page only once the browser's own update of the service worker is
+in. Its banner still tells members in the iPhone home-screen app to log in with a passkey.
+
+### A restore inside the window
+
+Until `after-window-cleanup` leaves `/root/qa-own-auth.window-closed`, a dump goes back into a
+fresh database, and `after-restore` makes `_sqlx_migrations` and the parked rows fit the build
+`QA_SERVER_IMAGE_TAG` names (a restore of the dump alone would let a server apply a migration
+again over what it made, or refuse a row it does not know). The fresh database, with the grants
+of `pg-init.sql`; set `DUMP` to the dump's name in `/backup` first (the first command reads it,
+before anything is dropped):
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+set -euo pipefail
+DUMP='<name>.pgdump'
+cd /mnt/alpha/manifest/server/public/queer-augsburg/deployment/results
+docker exec qa-pg pg_restore -l "/backup/$DUMP" >/dev/null
+docker compose -p results stop qa-server
+docker exec qa-pg dropdb -U qa_owner --maintenance-db=postgres --force queer-augsburg
+docker exec qa-pg createdb -U qa_owner --maintenance-db=postgres queer-augsburg
+docker exec qa-pg psql -X -v ON_ERROR_STOP=1 -U qa_owner -d queer-augsburg -c 'REVOKE ALL ON DATABASE "queer-augsburg" FROM PUBLIC' -c 'GRANT CONNECT, TEMPORARY ON DATABASE "queer-augsburg" TO qa_app' -c 'GRANT USAGE, CREATE ON SCHEMA public TO qa_app'
+docker exec qa-pg pg_restore -U qa_owner -d queer-augsburg "/backup/$DUMP"
+EOF
+```
+
+Then `bash deployment/own-auth/on-turing.sh after-restore` → `RESTORE FITS <tag>: docker
+compose -p results up -d --no-deps qa-server NEXT`, and that command starts the server. The
+build's migrations: the release `$W/sha` names has those of `$W/src`, the build
+`pre-second-factor/` records those it recorded, the build from before the own login `0001`, the
+release `$W/previous` names (a stop of `server-update` between its swap and the start) those of
+its commit in turing's checkout; any other tag is taken as the release of "After the window"
+when its commit descends from the release `$W/sha` names and its migrations extend those of
+`$W/src`. Each refusal changes nothing:
+
+-   after an abandon (then the plain restore of "Database" applies), and once the window is
+    closed;
+-   when docker does not answer, and while `qa-server` runs (the STOP says to stop it and run
+    `after-restore` again, never to restore again; no `qa-server` container counts as stopped);
+-   while a `server-update` stopped in its swap (the STOP lists the commands still needed, then
+    `server-update` again), and without a release checked out;
+-   without `QA_SERVER_IMAGE_TAG` in `results/.env`, on a tag of a commit turing's checkout does
+    not have (`git fetch` first), and on any other tag than those above;
+-   on a parked file that does not fit the release checked out or the tagged release (as
+    "Forward again"), on a restored row whose checksum is not the build's file of its version,
+    and on a row with `success = f`;
+-   when qa-pg does not answer (the versions, the tables, the OID);
+-   on a dump without the own login's tables under another build than the one from before it:
+    "Going back" (`back1-old-server`, which starts that build), then `docker compose -p results
+    stop qa-server` and `after-restore` again.
+
+Then for each version after `0001` that `$W/src`, the tagged release, the restored rows or the
+parked rows name, all decided before anything changes; what a migration makes is the tables its
+file creates and the columns it adds, but for what a later migration of the same release drops or
+renames:
+
+-   Its row is restored: the build must have it. Under the recorded build the STOP names
+    `server-back` (under the build from before the own login `back1-old-server`), which parks the
+    row and starts that build; then `docker compose -p results stop qa-server` and
+    `after-restore` again. Under a release it is a dump taken while a later one ran (the release
+    of "After the window"), which goes back only under that release's tag. A parked file must
+    be the restored row (otherwise refused); it then names this database
+    (`sqlx-<number>.database`).
+-   Its row is not restored: the file of its migration comes from `$W/src`, the tagged release or
+    a release set aside (`$W/release-<sha>-…`, through turing's checkout). A parked row whose
+    migration none of them has is refused, as is one that is not its release's file, a file that
+    cannot be read, and a parked row of a migration that makes nothing to look for.
+-   Its row is not restored, and what it makes is there (a dump `server-update` took after
+    `server-back`): its parked row goes back when the build has the migration, and names this
+    database either way. Without a parked row it is refused: the STOP names one an earlier run
+    moved away, or says to restore a dump that has the row or to put a copy of the parked row
+    back.
+-   Its row is not restored, and nothing it makes is there (a dump from before the migration):
+    its parked row moves to `/root/qa-own-auth/not-restored-<UTC time to the nanosecond>[-<n>]/`
+    (a name taken already gets the next `-<n>`), and a build with the migration applies it at its
+    start.
+
+Some but not all of what a migration makes is refused: that is no restore into a fresh database
+(a `--clean` restore keeps what the dump lacks). A failure while it writes ends with a STOP to run
+it again: it decides from what is there then.
 
 ### Going back
 
@@ -1867,10 +2173,15 @@ again after the next rollout anyway), every link (they expire after 10 minutes; 
 caps they count do not matter after the way back), every ceremony, the account notices that
 were mailed (kept only to count the 10 minutes to the next mail) and those not mailed whose
 change is older than a day (the privacy notice keeps an unsent notice a day; the new server
-would mail it however old). It prints the counts. What stays: passkeys, the `users` columns,
-`auth_keys` and the account notices of the last day not mailed yet, which go out at the new
-server's next minute if it comes back within the day, and are deleted by "Forward again"
-otherwise. If the own login is abandoned, they go with its tables.
+would mail it however old), and every notice of the four kinds the second factor's migration
+added (`TotpAdded`, `TotpRemoved`, `SecondFactorsRemoved`, `TotpBlocked`), mailed or not, of
+any age: a "Forward again" may bring a release from before that migration, which cannot read
+them, and its mails would fail every minute for the account. It prints the counts, with how
+many of those security notices were never mailed: tell the owner. What stays: passkeys, the
+Authenticator-Apps (`totp_secrets`, with their keys), the `users` columns, `auth_keys` and the
+other account notices of the last day not mailed yet, which go out at the new server's next
+minute if it comes back within the day, and are deleted by "Forward again" otherwise. If the
+own login is abandoned, they go with its tables.
 
 1.  `bash deployment/own-auth/on-turing.sh back1-old-server` → `OLD SERVER LISTENING`. The old
     build must be at hand first: the tag day step 1 noted must name the image ID it noted
@@ -1895,8 +2206,12 @@ otherwise. If the own login is abandoned, they go with its tables.
     pull nor an `up` brings the new bundle back; `qa-web` must run the image ID O0 noted. The
     other new files stay: the old server ignores `auth:`, the old web is not affected by the
     permissions.
-3.  Tell the members: passkeys made in between work again after the next rollout, and everyone
-    logs in again then (step 1 deleted every session of the own login).
+3.  Tell the members: passkeys and Authenticator-Apps made in between work again after the next
+    rollout, and everyone logs in again then (step 1 deleted every session of the own login).
+
+"Going back" also runs from the release of the second factor, or after `server-back`: step 1
+parks the row of every migration after `0001`, a row `server-back` parked already stays in its
+file, and "Forward again" with that release checked out puts all of them back.
 
 **Forward again**, with the same release commit (with a fixed one, "Forward with a new
 release commit" below comes first): `bash deployment/own-auth/on-turing.sh forward-again` →
@@ -1934,12 +2249,13 @@ attempt is then another commit. O1 refuses while a release is checked out, day s
 `pre-own-auth` exists, and O2's checksums are those of the old release's files. So, after
 "Going back" steps 1 and 2:
 
-1.  `bash deployment/own-auth/on-turing.sh new-release-set-aside` → `RELEASE <old sha> SET
-    ASIDE: O1 AND O2 FOR THE NEW COMMIT NEXT`. The old release goes aside into
-    `$W/release-<old sha>` (its rendered files, sha, image IDs, O2's checksums and the reports);
-    its checkout and import image are removed. `pre-own-auth` stays: it is the state from
-    before the own login, the way back of every attempt. Refuses before day step 1 (no
-    `pre-own-auth`) and while `qa-server` does not run the tag from before the own login.
+1.  `bash deployment/own-auth/on-turing.sh new-release-set-aside` → `RELEASE <old sha> SET ASIDE IN
+    <directory>: O1 AND O2 FOR THE NEW COMMIT NEXT`. The old release goes aside into
+    `$W/release-<old sha>-<UTC time>` (its rendered files, sha, image IDs, O2's checksums and the
+    reports; a release can go aside more than once); its checkout and import image are removed.
+    `pre-own-auth` stays: it is the state from before the own login, the way back of every attempt.
+    Refuses before day step 1 (no `pre-own-auth`) and while `qa-server` does not run the tag from
+    before the own login.
 2.  O1 with the new commit's short sha. It stops when the commit changes the file of a
     migration whose row is parked. A migration the commit adds needs nothing here: the import
     of day step 3 applies it.
@@ -1971,7 +2287,7 @@ refuse). Then it removes `/backup/own-auth` from the backup volume and says so: 
 Interossea that O3 and day step 3 wrote for the rollout holds every Interossea login email,
 nothing refreshes it, and the cleanup, the one other step that removes it, refuses from here
 on; Interossea's weekly dump in `/backup/interossea` goes on. Last it names every dump that
-still holds the own login's tables: each dump of day step 2 and the weekly
+still holds the own login's tables: each dump of day step 2 or `server-update` and the weekly
 `queer-augsburg.pgdump` whose table of contents has them. Those in the volume go by hand
 (`docker run --rm -v qa-backup:/backup postgres:18.6-alpine rm /backup/<name>.pgdump`); the
 S3 archives uploaded since day step 2 (with `/backup/own-auth`: since O3) go only with the
@@ -1985,17 +2301,20 @@ its own; until it is deployed, no server image from the own login on may start (
 them again).
 
 What stays on turing after it, in `/root/qa-own-auth`: `abandoned` (the two refusals above
-read it) and `pre-own-auth/` (the tag, the image ID and the three files from before), the
-reports (`check.txt`, `import.txt`, `import-again.txt`: counts, no address), the parked rows
-(`sqlx-<version>.row`, which nothing puts back any more), O0's records `web-image` and
+read it), `pre-own-auth/` (the tag, the image ID and the three files from before) and
+`pre-second-factor/` (the record of `server-update`, if it ran), the reports (`check.txt`,
+`import.txt`, `import-again.txt`: counts, no address), the parked rows (`sqlx-<version>.row`
+with their `sqlx-<version>.database`, which nothing puts back any more, and any
+`not-restored-<UTC time to the nanosecond>[-<n>]/` of `after-restore`), O0's records `web-image` and
 `docker-compose.before-web-pin.yml`, the lists `dumps` and `dumps-uploaded`, the release's
-records (`sha`, `release-images`, `o2-compared.sha256`), the rendered files (`staged`, any
-`release-<sha>/`) and the release's worktree `src`; outside it the import image
-`qa-migrate:<short sha>`. No step removes them (the cleanup refuses). Once the release that
-removes the own login is deployed they go by hand:
+records (`sha`, `release-images`, `o2-compared.sha256`, a `previous` of a stopped
+`server-update`), the rendered files (`staged`, any `release-<sha>-<UTC time>/`) and the
+release's worktree `src`; outside it the import image `qa-migrate:<short sha>` and those of the
+releases `server-update` set aside. No step removes them (the cleanup refuses). Once the release
+that removes the own login is deployed they go by hand:
 `git -C /mnt/alpha/manifest/server/public/queer-augsburg worktree remove /root/qa-own-auth/src`,
-`docker image rm qa-migrate:<short sha>` (the sha is in `/root/qa-own-auth/sha`), then
-`rm -rf /root/qa-own-auth`.
+`docker image rm qa-migrate:<short sha>` for the sha in `/root/qa-own-auth/sha` and for each
+`release-<sha>-…` directory, then `rm -rf /root/qa-own-auth`.
 
 ### Login support
 
@@ -2003,19 +2322,23 @@ From day step 4 on, for the owner, on turing's database; every value goes to psq
 variable or to the tool as an argument, never into SQL text, and only `without-login-email`
 prints addresses (contact addresses, to your terminal):
 
--   `bash deployment/own-auth/on-turing.sh login-support account <address>`: the account of a
-    login address, or the member whose contact address it is (`account_needs_board`): user id,
-    verified or not, created, last login, its sessions, passkeys (id, name, created, last
-    used), the links of the last day (created, used, expired, open) and the account notices not
-    mailed yet. The sessions are counted as the server reads them: `<n> logins`. Of an account
-    that has a second factor, a session that proved none is no login although it has not
-    ended; each such session is named with its id, how it was made and when. The command
-    asks the database's `session_is_login()`, not the server that runs. A database that
-    never had the second factor's migration has no function and no such sessions: every
-    live one is a login. During a way back, the older server runs on a database that keeps
-    the function (only the migration's row is parked): it takes every live session for a
-    login, while this count is what the newer server reads after going forward. And
-    `delete-passkey` ends such sessions already then, which is the safe side.
+-   `bash deployment/own-auth/on-turing.sh login-support account <address>`: the account of a login
+    address, or the member whose contact address it is (`account_needs_board`): user id, verified or
+    not, created, last login, its sessions, passkeys (id, name, created, last used), its
+    Authenticator-App (a line `Authenticator-App: none`, `unconfirmed (set up …, waiting for its
+    first code)` within the 15 minutes a setup waits, `unconfirmed (set up …, no longer waiting: the
+    next hourly purge removes it)` after them, `confirmed <when>` or `blocked until <when> (too many
+    wrong codes)`: 10 wrong codes in the 24 hours since the first, as the server counts them; never
+    the key; only on a database with the second factor's migration), the links of the last day
+    (created, used, expired, open) and the account notices not mailed yet. The sessions are counted
+    as the server reads them: `<n> logins`. Of an account that has a second factor, a session that
+    proved none is no login although it has not ended; each such session is named with its id, how
+    it was made and when. The command asks the database's `session_is_login()`, not the server that
+    runs. A database that never had the second factor's migration has no function and no such
+    sessions: every live one is a login. During a way back, the older server runs on a database that
+    keeps the function (only the migration's row is parked): it takes every live session for a
+    login, while this count is what the newer server reads after going forward. And `delete-passkey`
+    ends such sessions already then, which is the safe side.
 -   `bash deployment/own-auth/on-turing.sh login-support without-login-email`: users who matter
     (capabilities, approved members) without a login email (day step 8).
 -   `bash deployment/own-auth/on-turing.sh login-support revoke-sessions <user id>`: ends every
@@ -2030,15 +2353,57 @@ prints addresses (contact addresses, to your terminal):
     again once the account's last second factor is gone; it prints how many of each and
     queues the "Passkey … entfernt" mail. On a database without the second factor's migration
     it ends the sessions that name the passkey only.
+-   `bash deployment/own-auth/on-turing.sh login-support remove-second-factors <user id>`: for a
+    member who lost every second factor (no recovery codes exist: the board is the one way
+    back), once the board has checked who is asking (below). In one transaction, with the
+    locks of a login in its order (the passkeys, the Authenticator-App, then the account, so a
+    login that runs at that moment finishes first and its session ends too): it ends the
+    sessions that proved a second factor or name a passkey and those that proved none, deletes
+    every passkey and the Authenticator-App (also one waiting for its code) and queues the
+    mail "Zweiter Schritt der Anmeldung bei Queer Augsburg vom Vorstand entfernt" to the login
+    email when a passkey or a confirmed app went. It prints `second factors removed: <n>
+    passkeys, Authenticator-App <removed|removed (unconfirmed)|none>, <the mail goes out with
+    the server's next minute|no mail: the account had no second factor>; sessions that proved a
+    second factor ended: <n>, sessions that proved none ended: <n>`. From then on the member
+    logs in by the link alone and can set a factor up again under "Ich". A second run removes
+    nothing and mails nothing.
+-   It, and `change-login-email --remove-second-factors` below, write a notice of a kind that
+    the server from before the second factor cannot read (its mails would fail every minute for
+    the account), so both run only while a server runs that can read it, however that release
+    came: the migration that adds the notice's kind (found by what its file says) has its row
+    in `_sqlx_migrations` with `success = t`, and `qa-server` runs the release `$W/sha` names,
+    by its tag and its recorded image ID; or a migration beyond the last of the release checked
+    out is applied (the release of "After the window" runs); or `after-window-cleanup` has left
+    `/root/qa-own-auth.window-closed`, which names that migration (no `$W` then). Otherwise
+    both refuse with nothing changed: after `server-back` (the recorded build runs), while
+    `server-update` has not started the new server yet, while the migration's row is parked,
+    and when more than one migration adds the kind. `remove-second-factors` holds that row
+    `FOR KEY SHARE` in its transaction, so `server-back` cannot park it meanwhile; a row gone
+    since the check ends with a STOP that nothing was changed. `--remove-passkeys` removes the
+    passkeys alone on an image from before the second factor. A deadlock (a login that took its
+    locks out of their order) ends with a STOP that nothing was changed: run it again.
+-   **Who is asking**, before `remove-second-factors` or a `change-login-email` for someone who lost
+    their mailbox. A mail from the login address alone proves nothing: whoever holds that mailbox is
+    who the second factor stands against. Rule 1: the request comes from the member's contact
+    address (`members.email` on the admin page) and is answered there, and a board member calls the
+    member at the phone number of the member record on the admin page and hears the request in
+    person. Rule 2: when the contact address is the login address, the mail proves nothing and only
+    the call counts. Rule 3, for an account without a phone number or without a member record: the
+    person asks in person, and the board member or the owner (the club's IT officer) knows the
+    person and that the login address is theirs, or compares an official ID with the member record's
+    name; without a member record only the first counts.
 -   `bash deployment/own-auth/on-turing.sh login-support delete-account <user id>`: the deletion
     the privacy notice promises on request for an account without membership. In one
-    transaction: the `users` row with its sessions, passkeys, ceremonies and account notices,
-    and the links to its login email; it prints how many of each, no address. It takes its
-    locks in the order a login takes them (the passkeys, the links, then the account), so a
-    login of the account that runs at that moment finishes first and its session goes too. It
-    refuses, with nothing changed, an account with capabilities (remove them on the admin page
-    or by SQL first) and every account that has a member record, whatever its status: the record
-    would go with the account (the cascade). The STOP names the status. A running membership
+    transaction: the `users` row with its sessions, passkeys, Authenticator-App, ceremonies and
+    account notices, and the links to its login email; it prints how many of each, no address
+    (`deleted: <n> sessions, <n> passkeys, <n> Authenticator-Apps, <n> ceremonies, <n> account
+    notices, <n> links`; without the second factor's migration there is no app to count). It
+    takes its locks in the order a login takes them (the passkeys, the Authenticator-App, the
+    links, then the account; the app's confirmation and removal take the app's row before the
+    account's too), so a login or a change of the app that runs at that moment finishes first
+    and what it wrote goes too. It refuses, with nothing changed, an account with capabilities
+    (remove them on the admin page or by SQL first) and every account that has a member record,
+    whatever its status: the record would go with the account (the cascade). The STOP names the status. A running membership
     or an application (`Approved`, `Pending`, none) ends by the board's decision first. An
     ended one (`Left`, `Rejected`, `Expelled`) is refused as well: the privacy notice keeps
     member data for the time of the membership and longer where the law requires it, and
@@ -2104,19 +2469,34 @@ own login (the own login's "Going back" is over by then), and the `mongo-source`
 `import-login-emails`, `server/Dockerfile.migrate` and the feature's CI steps.
 `change-login-email` stays: it is in the server image.
 
+The same release drops what the release of the second factor keeps only for a server from
+before it: the table `auth_keys`, the ceremony kind `DiscoverableAuthentication` and the session
+method `Passkey` (by a migration after the second factor's). After it, `3fff8c39` does not start
+on the database, so it comes only once the way back of `server-back` is no longer wanted. That
+migration only drops: `deployment/tests/turing-blocks.sh` holds every migration after `0001` to
+the plain forms `after-restore` reads (a `CREATE TABLE <name> (` line, columns as
+`    ADD COLUMN <name> …` under an `ALTER TABLE <name>` line), and requires a `CREATE TABLE` line.
+That commit teaches both a migration that only drops: the rule takes `DROP TABLE <name>;` and
+`    DROP COLUMN <name>` as its forms, and `after-restore` decides such a migration by what it
+drops (already, what a later migration drops or renames does not count as made by the one
+before it).
+
 Compose never removes a named volume, nor a container whose service left the file (without
 `--remove-orphans`), so once that release runs, what the rollout left on turing goes by a step
 of its own: `bash deployment/own-auth/on-turing.sh after-window-cleanup '<archive key>'
 [--seen-in-bucket]` → `ROLLOUT LEFTOVERS REMOVED, ARCHIVED IN <archive key>`. It removes
 the Interossea dumps of the backup volume (`/backup/own-auth` holds every Interossea login
-email, `/backup/interossea` the weekly ones), the dumps of day step 2, the volumes
-`qa-interossea-db` and `qa-interossea-keys` (Interossea's accounts and keys), the import image,
-the release's worktree (registered in turing's own checkout) and `$W` with the reports and the
-parked rows (O0's digest is no tag, nothing to untag). From then on turing's volumes hold none
-of them. The S3 archive does, until the lifecycle rule deletes it, and it is the copy to
-restore from; the operator's backup array and turing's mirror keep what they copied before
-(the volumes and `/root/qa-own-auth`) as long as "Backups off-host" says. So it removes nothing
-before:
+email, `/backup/interossea` the weekly ones), the dumps of day step 2 and `server-update`, the
+volumes `qa-interossea-db` and `qa-interossea-keys` (Interossea's accounts and keys), the
+import images of the release and of every release set aside, each once and where it is there
+(`server-update` keeps the one of the release it sets aside), the release's worktree
+(registered in turing's own checkout) and `$W` with the reports, the parked rows and the way back of
+`server-back` (`pre-second-factor`; O0's digest is no tag, nothing to untag). It leaves
+`/root/qa-own-auth.window-closed`, by which login support knows that every server that can start has
+the second factor. From then on turing's volumes hold none of them. The S3 archive does, until the
+lifecycle rule deletes it, and it is the copy to restore from; the operator's backup array and
+turing's mirror keep what they copied before (the volumes and `/root/qa-own-auth`) as long as
+"Backups off-host" says. So it removes nothing before:
 
 -   no `qa-interossea-…` container is left (else
     `docker compose -p results rm -sf qa-interossea-web qa-interossea-server qa-interossea-db`);
@@ -2125,9 +2505,12 @@ before:
     `docker compose -p results up -d --no-deps --force-recreate qa-ofelia`): otherwise the
     weekly job brings every Interossea login email back within a week, and the next upload
     archives it again;
--   every dump of day step 2 is recorded as uploaded by day step 9 (one whose upload failed, or
-    one a later "Forward again" made, may be the only copy of the database from before a
-    release changed members' rows);
+-   every dump `$W/dumps` lists (those of day step 2 and of `server-update`) is recorded as
+    uploaded by day step 9 (one whose upload failed, or one a later "Forward again" made, may
+    be the only copy of the database from before a release changed members' rows);
+-   `_sqlx_migrations` has a migration beyond the last one of the release checked out: the
+    release of "After the window" adds one, and before it `server-back` and "Going back" still
+    lead to servers that need what the cleanup removes;
 -   the archive named, `[<time>]_QA-Backup.7z` as the backup job names it, began after every
     dump it removes was written (its name's time is when the upload started reading the
     volume: take the first weekly archive after the release), and the bucket confirms the key
@@ -2144,11 +2527,19 @@ before:
     with its success line; this index names every step and no other; `server/migrations-sql/`
     holds an unbroken `0001`, `0002`, … as O1 takes it, and no step asks `_sqlx_migrations` for
     a migration after `0001` by its number (a step that did would leave the next migration's
-    row in the table on the way back); the lifecycle rule above is valid JSON once its
-    placeholder is filled.
+    row in the table on the way back); every migration after `0001` creates its tables and adds
+    its columns only in the plain forms `after-restore` reads (`CREATE TABLE <name> (` on a line
+    of its own and at least one such line, no `UNLOGGED`/`TEMP` table, `    ADD COLUMN <name> …`
+    under an `ALTER TABLE <name>` line of its own, no `ADD <name>` without `COLUMN`; the
+    drop-only migration of "After the window" needs the rule and `after-restore` taught its drop
+    forms in that commit), and the rule catches each wrong form in a migration of its own; the
+    lifecycle rule above is valid JSON once its placeholder is filled; "Server updates until
+    After the window" names the rehearsal.
 -   `deployment/tests/own-auth-drill.sh`: every step against stand-ins for docker, git, curl,
     date and sleep (docker's reads stdin on `exec -i` as docker does, and keeps image IDs per
-    tag, registry and container), fed to `bash -s` as `on-turing.sh` sends it: what it does,
+    tag, registry and container; its server migrates at its start as sqlx does, refusing an
+    applied migration its release does not have or one whose checksum differs, which the drill
+    checks of the stand-in itself), fed to `bash -s` as `on-turing.sh` sends it: what it does,
     each STOP with nothing changed, twice in a row where that matters, on compose files with
     four-space and two-space indentation and, with mows-cli (`MPM`), on the one `render.sh`
     renders from a production-like config. O1's rule for the migrations, the parking and the
@@ -2157,28 +2548,68 @@ before:
     way back, a row parked before the others, a copy that is no row and a parked file that is
     not the table's row (refused while `qa-server` runs), a parked file that is not the row of
     its version, a release older than a parked row and then the newer one, a changed file of a
-    parked version, a restore that loses the database halfway.
+    parked version, a restore that loses the database halfway. `server-update`, on each compose
+    file: it pulls, checks out, builds, writes the record (after the build, before the old
+    release goes aside), sets the old release aside, dumps and only then starts, and the new
+    server applies its migration; its refusals with nothing changed (after an abandon, another
+    build, the same release, a record that does not fit, qa-pg not logging tersely by the server
+    or a role, a missing image, a cut-off checkout or rendered files, migrations that do not
+    fit); a rendered file that differs (compose file, `config/`, `email-templates/`, `data/`;
+    not the backup job's state), a failed build and changes in the old worktree, with checkout
+    and rendered files removed again; a stop in the swap, which names what is left; a failed dump
+    check (the dump removed from the volume, none listed, nothing started, and a second run on the
+    same release); a tag pushed again (not started) and a server without its start lines, each
+    with its way out. `server-back`: the rows the recorded build lacks parked and the notices
+    deleted in one statement, each named by user id and kind, twice; its refusals with nothing
+    changed; a failed transaction and an old server that does not listen, each with its way out
+    and `server-update` of the release after it. Then `server-back` and `server-update` of the
+    same release (its parked row back after the dump) and of a fixed one; a fix release straight
+    from the second factor's release with the record unchanged and `server-back` from it; and
+    `server-back`, "Going back", "Forward again", day step 4. Day step 4 after `server-back`,
+    day steps 2 to 4, O1 and the set aside after an abandon, and day step 2 while qa-pg does not
+    log tersely refuse with nothing changed. Login support's refusals for `remove-second-factors`
+    and `change-login-email --remove-second-factors` (the build from before running, the old
+    server under the new tag, the migration parked or failed, a release without it, a gap,
+    docker not answering, no release checked out), both passing after the cleanup and on a
+    release that came by the day steps, and a deadlock's STOP. A release set aside twice (A, B,
+    A, C) and the cleanup removing each import image once; the cleanup refusing before the
+    release of "After the window", and its marker.
 -   `deployment/tests/own-auth-sql.sh`: the steps' SQL on Postgres 18.6 with every migration of
-    `server/migrations-sql/` (CI runs it in the image of `qa-pg`): what "Going back" step 1
-    deletes, keeps and parks (also after "Forward again", when each row is in the table and in
-    its file), "Forward again" (also with a release whose migration file changed, and with a
-    release checked out that has `0001` and `0002` alone, then with the one that has them
-    all), day step 4's question to `_sqlx_migrations`, `abandon` (afterwards the schema is the
-    one of `0001` alone, object for object: with every migration applied, with the later rows
-    parked before migration 2's, and with migration 2 alone), and login support on rows of
-    every kind, values that would break SQL included (`account` and `delete-passkey` also with
-    migration 2 alone); also `revoke-sessions` while a registration of the account's first
-    passkey has marked its session and not yet ended the others, `delete-passkey` while a
-    login that proves the passkey holds its row, and `delete-account` on a member record of
-    every status, while a membership of the account is being saved, and while a login of the
-    account, with a passkey as second factor or by the link alone, holds its passkeys and its
-    link and has not taken the account's row yet.
+    `server/migrations-sql/` (CI runs it in the image of `qa-pg`): what "Going back" step 1 deletes,
+    keeps and parks (also after "Forward again", when each row is in the table and in its file),
+    "Forward again" (also with a release whose migration file changed, and with a release checked
+    out that has `0001` and `0002` alone, then with the one that has them all), day step 4's
+    question to `_sqlx_migrations`, `after-restore` on restores into a fresh database (the release
+    on `server-update`'s own dump, the recorded build on a dump with the later rows and the build
+    from before the own login on it, each with the step that parks the rows and starts that build in
+    between, a dump from before the second factor, a `--clean` restore, a dump without the own
+    login; each ends with the build's migrations accepted as sqlx takes them: no row with `success =
+    f`, every row the build's file with its checksum, every missing migration applied as `qa_app`),
+    `abandon` (afterwards the schema is the one of `0001` alone, object for object: with every
+    migration applied, with the later rows parked before migration 2's, and with migration 2 alone),
+    and login support on rows of every kind, values that would break SQL included (`account`,
+    `delete-passkey` and `delete-account` also with migration 2 alone), `account`'s line for each
+    state of an Authenticator-App, never its key; also `revoke-sessions` while a registration of the
+    account's first passkey has marked its session and not yet ended the others, `delete-passkey`
+    while a login that proves the passkey holds its row, and `delete-account` on a member record of
+    every status, while a membership of the account is being saved, while a login of the account,
+    with a passkey as second factor or by the link alone, holds its passkeys and its link and has
+    not taken the account's row yet, and while the confirmation of its Authenticator-App holds the
+    app's row. `remove-second-factors`: what it ends, removes and queues, twice, an app never
+    confirmed, a confirmed app alone, its refusals, and while a login that proves a passkey, the
+    registration of a first passkey or the confirmation of an app holds its locks. `server-back`
+    deletes exactly the unmailed notices of the second factor, names each, and nothing else; "Going
+    back" step 1 deletes every notice of those kinds; both name exactly the kinds Postgres has after
+    every migration less those after `0001` and `0002` alone (`pg_enum`). `log_errors_tersely`
+    refuses the default and a role's or the database's setting.
 -   `deployment/tests/templates.sh`: the templates of this section; its rendered part needs
     mows-cli and is a merge precondition (`--render`). It also renders the tree production's
     files come from (`1f60178`) and stops on any difference O2's list above does not have.
 -   `deployment/tests/update-deployment.sh`: turing's edits of `config.yml` survive an update.
 -   `server/tests/auth_store.rs` runs the deletion of "Going back" step 1, read from
-    `back1-old-server.sh`, on rows the server wrote; `server/tests/auth_schema.rs` the parking
+    `back1-old-server.sh`, on rows the server wrote; `server/src/auth/mod.rs` holds the start
+    lines `check_started_server` of `lib.sh` requires and the block `login-support account`
+    reads to the server's own; `server/tests/auth_schema.rs` the parking
     of the rows, once for every older server there is (one that knows the first migrations
     only refuses the database with the rows of the later ones and starts without them, and with
     the rows back the migrator has nothing to do; each row's checksum is the SHA-384 of its
@@ -2192,7 +2623,10 @@ works only for tags from the cutover commit on: an older server reads MongoDB, a
 that far is "Going back" of the cutover, inside its window. **Since the own login, only tags
 from its release commit on**: an older server refuses the database with migration 2
 (`VersionMissing`), and going back that far is "The own login" → "Going back", inside its
-window. The same holds for every later migration: a tag from before it does not start.
+window. The same holds for every later migration: a tag from before it does not start. Back
+from the release of the second factor to the own login's `3fff8c39` is `server-back` ("The own
+login" → "Server updates until After the window"): it parks the rows of the later migrations
+and deletes the notices `3fff8c39` cannot read.
 
 **Going back behind the documents** needs MongoDB: a server from before the documents is older
 than the Postgres cutover, so first "Going back" of the cutover (R1 or R2, inside its window),

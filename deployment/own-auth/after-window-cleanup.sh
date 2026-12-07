@@ -2,8 +2,11 @@
 # "After the window": what the rollout left on turing, once the release of "After the window"
 # runs (README "The own login", "After the window"). Removes from the backup volume the
 # Interossea dumps (/backup/own-auth holds every Interossea login email, /backup/interossea the
-# weekly ones) and the dumps of day step 2; the volumes qa-interossea-db and qa-interossea-keys;
-# the import image; the release's worktree; $W with the reports and the parked rows.
+# weekly ones) and the dumps of day step 2 (server-update's too); the volumes qa-interossea-db
+# and qa-interossea-keys; the import images of the release and of every release set aside; the
+# release's worktree; $W with the reports, the parked rows and the way back of server-back. It
+# leaves $WINDOW_CLOSED (lib.sh, outside $W): login support then knows that every server that
+# can start has the second factor.
 #
 # The argument is the S3 key of an archive of the backup volume that holds every one of these
 # dumps, as day step 9 or the weekly job uploads it: `[<time>]_QA-Backup.7z`, <time> being when
@@ -14,12 +17,14 @@
 # deletes it, and so do the copies of turing's disks that the server's operator keeps (README,
 # "Backups off-host").
 #
-# Stops, with nothing removed: the own login was abandoned (Interossea is the login then); an
-# Interossea container left; config/ofelia.conf still has the backup-interossea-db job, or
-# qa-ofelia started before that file was written (it would bring the dumps back within a week);
-# a name in $W/dumps that is no dump of day step 2, or one day step 9 did not record as
-# uploaded; no archive key, or one that is not the backup job's; a dump newer than the archive;
-# the bucket without the key.
+# Stops, with nothing removed: the own login was abandoned (Interossea is the login then);
+# _sqlx_migrations has no migration beyond those of the release checked out (the release of "After
+# the window" adds one: before it, server-back and "Going back" still lead to servers that need what
+# this removes); an Interossea container left; config/ofelia.conf still has the backup-interossea-db
+# job, or qa-ofelia started before that file was written (it would bring the dumps back within a
+# week); a name in $W/dumps that is no dump of day step 2 or server-update, or one day step 9 did
+# not record as uploaded; no archive key, or one that is not the backup job's; a dump newer than the
+# archive; the bucket without the key.
 #
 #     bash deployment/own-auth/on-turing.sh after-window-cleanup '<archive key>' [--seen-in-bucket]
 #
@@ -38,6 +43,14 @@ cd "$RESULTS"
 if [ -e "$W/abandoned" ]; then
     stop "the own login was abandoned ($W/abandoned): Interossea is the login, nothing of it goes; nothing was removed"
 fi
+MIGRATIONS=$(checked_out_migrations "nothing was removed")
+LAST_OF_RELEASE=$(tail -n 1 <<<"$MIGRATIONS" | cut -d' ' -f1)
+# The marker names the second factor's migration for login support, which then has no $W.
+SF_VERSION=$(second_factor_version "$MIGRATIONS" "$W/src/server/migrations-sql")
+APPLIED=$(applied_later_versions "nothing was removed")
+if [ -z "$APPLIED" ] || [ "$(tail -n 1 <<<"$APPLIED")" -le "$LAST_OF_RELEASE" ]; then
+    stop "_sqlx_migrations has no migration beyond $LAST_OF_RELEASE, the last of release $(cat "$W/sha") checked out: deploy the release of \"After the window\" first (server-back and \"Going back\" lead to servers that need what this removes); nothing was removed"
+fi
 NAMES=$(docker ps -a --format '{{.Names}}')
 if grep -E '^qa-interossea-' <<<"$NAMES"; then
     stop "Interossea's containers are still there: docker compose -p results rm -sf qa-interossea-web qa-interossea-server qa-interossea-db; nothing was removed"
@@ -52,7 +65,7 @@ fi
 DUMPS=()
 if [ -e "$W/dumps" ]; then
     while read -r D; do
-        dump_name_ok "$D" || stop "$W/dumps names '$D', no dump of day step 2; nothing was removed"
+        dump_name_ok "$D" || stop "$W/dumps names '$D', no dump of day step 2 or server-update; nothing was removed"
         if ! grep -qxF "$D" "$W/dumps-uploaded" 2>/dev/null; then
             stop "dump $D was never uploaded by day step 9: run day step 9 first; nothing was removed"
         fi
@@ -81,7 +94,21 @@ for VOLUME in qa-interossea-db qa-interossea-keys; do
         echo "volume $VOLUME: not there"
     fi
 done
-docker image rm "qa-migrate:$(cat "$W/sha")"
+# The import image of the release, and that of every release set aside, each once and only
+# where it is here (new-release-set-aside removed its own, server-update keeps it; a release can
+# have been set aside more than once): $W/release-<sha>-<UTC time>.
+declare -A SEEN_SHA=()
+IMPORT_IMAGES=()
+for RELEASE_SHA in "$(cat "$W/sha")" $(for DIR in "$W"/release-*/; do [ ! -d "$DIR" ] || basename "$DIR"; done | sed -E 's/^release-([0-9a-f]{8}).*/\1/'); do
+    [ -z "${SEEN_SHA[$RELEASE_SHA]:-}" ] || continue
+    SEEN_SHA[$RELEASE_SHA]=1
+    if [ -n "$(image_id "qa-migrate:$RELEASE_SHA")" ]; then IMPORT_IMAGES+=("qa-migrate:$RELEASE_SHA"); fi
+done
+if [ "${#IMPORT_IMAGES[@]}" -gt 0 ]; then docker image rm "${IMPORT_IMAGES[@]}"; fi
 git -C "$REPO" worktree remove "$W/src"
+{
+    echo "closed $(date -u +%FT%TZ)"
+    if [ -n "$SF_VERSION" ]; then echo "second-factor-migration $SF_VERSION"; fi
+} >"$WINDOW_CLOSED"
 rm -rf "$W"
 echo "ROLLOUT LEFTOVERS REMOVED, ARCHIVED IN $ARCHIVE"

@@ -1274,9 +1274,10 @@ async fn the_hourly_purge_runs_on_its_timer() {
 
 /// "Going back" step 1 (`deployment/own-auth/back1-old-server.sh`), its deletion read from the
 /// script: the old server never deletes anything of the own login, so the way back deletes
-/// what the privacy notice promises to delete within days, while no server runs. Passkeys, the
-/// `users` columns, the server's keys and the account notices not mailed yet of the last day
-/// stay; the counts it prints are of what went. The script reads the wall clock, so the
+/// what the privacy notice promises to delete within days, while no server runs, and every
+/// notice of the kinds no own login from before the second factor can read. Passkeys, the
+/// `users` columns, the server's keys and the other account notices not mailed yet of the last
+/// day stay; the counts it prints are of what went. The script reads the wall clock, so the
 /// notices here are dated by it.
 #[tokio::test]
 async fn going_back_deletes_what_only_the_new_server_would_purge() {
@@ -1315,6 +1316,17 @@ async fn going_back_deletes_what_only_the_new_server_would_purge() {
     .execute(&db.pool)
     .await
     .unwrap();
+    // Not mailed and fresh, but of a kind the second factor's migration added: no own login
+    // from before it can read it, so it goes too, and is counted for the owner.
+    sqlx::query(
+        "INSERT INTO account_notices (user_id, kind, changed_at) \
+         VALUES ($1, 'SecondFactorsRemoved', $2)",
+    )
+    .bind(&user)
+    .bind(now - MINUTE)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let t = &test;
     let count = |table: &'static str| async move {
         let n: i64 = t.scalar(&format!("SELECT count(*) FROM {table}")).await;
@@ -1332,7 +1344,8 @@ async fn going_back_deletes_what_only_the_new_server_would_purge() {
     let deleted: String = test.scalar(deletions[0]).await;
     assert_eq!(
         deleted,
-        "2 sessions, 3 links, 1 ceremonies, 2 account notices (mailed, or older than a day)"
+        "2 sessions, 3 links, 1 ceremonies, 3 account notices (mailed, older than a day, or of \
+         the second factor; tell the owner: 1 security notices were not mailed)"
     );
     for table in ["sessions", "magic_link_tokens", "webauthn_ceremonies"] {
         assert_eq!(count(table).await, 0, "{table}");
