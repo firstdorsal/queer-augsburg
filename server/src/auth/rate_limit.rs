@@ -56,6 +56,8 @@ pub const MEMBER_MAIL_PERIOD: Duration = HOUR;
 pub enum Limit {
     LinkRequest,
     LinkUse,
+    /// The second-factor steps of a session: setting up, renaming and deleting a passkey,
+    /// setting up and removing the Authenticator-App.
     PasskeyStep,
     /// The mail that confirms saved member data ([`RateLimits::take_member_mail`]).
     MemberMail,

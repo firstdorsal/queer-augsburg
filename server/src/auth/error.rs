@@ -27,6 +27,14 @@ pub enum AuthError {
     TotpBlocked {
         link_void: bool,
     },
+    /// The code that was to confirm the setup of an Authenticator-App is not the app's: the
+    /// status and code of `second_factor_rejected`, with a text of its own
+    /// ([`totp_setup_rejected_message`]), since that code's text speaks of a link.
+    TotpSetupRejected,
+    /// The account has no Authenticator-App that a code confirmed: the status and code of
+    /// `not_found`, with a text of its own ([`totp_not_found_message`]), since that
+    /// code's text speaks of a passkey.
+    TotpNotFound,
 }
 
 impl From<AuthErrorCode> for AuthError {
@@ -60,6 +68,7 @@ impl AuthErrorCode {
             AuthErrorCode::SecondFactorRejected => StatusCode::UNAUTHORIZED,
             AuthErrorCode::LinkVoid => StatusCode::GONE,
             AuthErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
+            AuthErrorCode::TotpExists => StatusCode::CONFLICT,
         }
     }
 
@@ -141,6 +150,10 @@ impl AuthErrorCode {
                 )
             }
             AuthErrorCode::SessionNotFound => "Diese Anmeldung gibt es nicht mehr.",
+            AuthErrorCode::TotpExists => {
+                "Für dein Konto ist schon eine Authenticator-App eingerichtet. Entferne sie, \
+                 bevor du eine neue einrichtest."
+            }
         };
         text.to_string()
     }
@@ -167,6 +180,18 @@ pub fn totp_blocked_message() -> String {
     )
 }
 
+/// What [`AuthError::TotpSetupRejected`] says instead of the text of its code.
+pub fn totp_setup_rejected_message() -> String {
+    "Der Code wurde nicht angenommen. Gib den Code ein, den die Authenticator-App gerade \
+     zeigt, und prüfe, ob die Uhr deines Telefons richtig geht."
+        .to_string()
+}
+
+/// What [`AuthError::TotpNotFound`] says instead of the text of its code.
+pub fn totp_not_found_message() -> String {
+    "Für dein Konto ist keine Authenticator-App eingerichtet.".to_string()
+}
+
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         match self {
@@ -187,6 +212,16 @@ impl IntoResponse for AuthError {
                     AuthErrorCode::SecondFactorRejected
                 };
                 let message = totp_blocked_message();
+                (code.status(), Json(AuthErrorBody { code, message })).into_response()
+            }
+            AuthError::TotpSetupRejected => {
+                let code = AuthErrorCode::SecondFactorRejected;
+                let message = totp_setup_rejected_message();
+                (code.status(), Json(AuthErrorBody { code, message })).into_response()
+            }
+            AuthError::TotpNotFound => {
+                let code = AuthErrorCode::NotFound;
+                let message = totp_not_found_message();
                 (code.status(), Json(AuthErrorBody { code, message })).into_response()
             }
         }
@@ -251,7 +286,7 @@ mod tests {
             | LinkExpired | LinkUsed | CeremonyInvalid | PasskeyRejected | PasskeyExists
             | TooManyPasskeys | InvalidName | NotFound | OriginRejected | Internal
             | ReauthRequired | AccountNeedsBoard | InvalidRequest | SecondFactorRequired
-            | SecondFactorRejected | LinkVoid | SessionNotFound => code,
+            | SecondFactorRejected | LinkVoid | SessionNotFound | TotpExists => code,
         };
         [
             (NoSession, 401, "no_session"),
@@ -276,6 +311,7 @@ mod tests {
             (SecondFactorRejected, 401, "second_factor_rejected"),
             (LinkVoid, 410, "link_void"),
             (SessionNotFound, 404, "session_not_found"),
+            (TotpExists, 409, "totp_exists"),
         ]
         .map(|(code, status, spelling)| (listed(code), status, spelling))
         .to_vec()
@@ -284,7 +320,7 @@ mod tests {
     #[test]
     fn every_code_has_the_status_and_spelling_of_the_plan() {
         let codes = codes();
-        assert_eq!(codes.len(), 22);
+        assert_eq!(codes.len(), 23);
         for (code, status, spelling) in codes {
             assert_eq!(code.status().as_u16(), status, "{code:?}");
             assert_eq!(serde_json::to_value(code).unwrap(), spelling);
@@ -395,13 +431,55 @@ mod tests {
         assert_eq!(with_the_link["message"], blocked["message"]);
     }
 
+    /// The texts of the Authenticator-App's own routes carry the code a page handles, and
+    /// say nothing of a link or a passkey: a wrong confirming code, a removal without an app,
+    /// a second setup.
+    #[tokio::test]
+    async fn the_authenticator_apps_refusals_have_texts_of_their_own() {
+        let (status, _, rejected) = parts(AuthError::TotpSetupRejected).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected["code"], "second_factor_rejected");
+        assert_eq!(
+            rejected["message"],
+            "Der Code wurde nicht angenommen. Gib den Code ein, den die Authenticator-App \
+             gerade zeigt, und prüfe, ob die Uhr deines Telefons richtig geht."
+        );
+        let (status, _, missing) = parts(AuthError::TotpNotFound).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["code"], "not_found");
+        assert_eq!(
+            missing["message"],
+            "Für dein Konto ist keine Authenticator-App eingerichtet."
+        );
+        assert_eq!(
+            AuthErrorCode::TotpExists.message(),
+            "Für dein Konto ist schon eine Authenticator-App eingerichtet. Entferne sie, bevor \
+             du eine neue einrichtest."
+        );
+        for text in [
+            rejected["message"].as_str().unwrap().to_string(),
+            missing["message"].as_str().unwrap().to_string(),
+            AuthErrorCode::TotpExists.message(),
+        ] {
+            let lower = text.to_lowercase();
+            assert!(
+                !lower.contains("link") && !lower.contains("passkey"),
+                "{text}"
+            );
+        }
+    }
+
     /// The member's word for it is "Authenticator-App": no text says "TOTP", whichever code
     /// it is the text of.
     #[test]
     fn no_text_says_totp() {
-        let mut texts = vec![totp_blocked_message()];
+        let mut texts = vec![
+            totp_blocked_message(),
+            totp_setup_rejected_message(),
+            totp_not_found_message(),
+        ];
         texts.extend(codes().into_iter().map(|(code, _, _)| code.message()));
-        assert_eq!(texts.len(), 23);
+        assert_eq!(texts.len(), 26);
         for text in texts {
             assert!(!text.to_lowercase().contains("totp"), "{text}");
             assert!(text.ends_with('.'), "{text}");

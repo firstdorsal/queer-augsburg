@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE sessions SET second_factor = 'Totp', second_factor_at = $2\n            WHERE id = $1 AND second_factor IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0ab89fcb42d47df744b22214f63b21035dbd968938ca023e2743e77f9f62aff3"
+}

@@ -41,6 +41,7 @@ pub mod methods {
     pub mod auth_magic_link;
     pub mod auth_passkeys;
     pub mod auth_session;
+    pub mod auth_totp;
     pub mod confirm_send_email;
     pub mod create_meetings;
     pub mod document_groups;

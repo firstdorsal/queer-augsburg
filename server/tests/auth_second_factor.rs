@@ -21,11 +21,11 @@ use auth_support::passkeys::{
     authenticator, create, next_peer, register, register_finish, register_start, with_claimed_id,
 };
 use auth_support::second_factor::{
-    account_with_passkey, authenticator_app, given_passkey, passkey_answer, passkey_answer_on,
-    passkey_step, second_factor_start, session_without_second_factor, totp_code, unconfirmed_app,
-    verify, verify_call, wrong_code, Factor, STEP_MS,
+    account_with_passkey, authenticator_app, given_passkey, inspect, passkey_answer,
+    passkey_answer_on, passkey_step, second_factor_start, secret_of, session_without_second_factor,
+    totp_code, totp_start, unconfirmed_app, verify, verify_call, wrong_code, Factor, STEP_MS,
 };
-use auth_support::{told, Answer, AuthTest, Call};
+use auth_support::{revoked, told, Answer, AuthTest, Call};
 
 const ANNA: &str = "anna@example.org";
 const MALLORY: &str = "mallory@example.org";
@@ -46,13 +46,6 @@ fn assert_refused(answer: &Answer, expected: (StatusCode, &str), what: &str) {
         answer.text()
     );
     assert!(answer.set_cookies().is_empty(), "{what}: sets a cookie");
-}
-
-async fn inspect(test: &AuthTest, token: &str) -> Answer {
-    test.call(
-        Call::post("/api/auth/magic_link_inspect/", json!({"token": token})).peer(&next_peer()),
-    )
-    .await
 }
 
 /// What the link's row says: the wrong second factors counted on it, when it was voided,
@@ -221,7 +214,7 @@ async fn an_account_with_a_second_factor_is_not_logged_in_by_the_link_alone() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
 
     // Each kind of second factor is named, a passkey before the Authenticator-App.
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let secret = authenticator_app(&test, &answer.session_cookie().unwrap()).await;
     let token = test.link_for(ANNA).await;
     assert_eq!(
         inspect(&test, &token).await.json()["second_factors"],
@@ -252,8 +245,8 @@ async fn a_second_factor_of_no_known_shape_is_refused_and_counts_against_nothing
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let (_, mut key, _) = account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, mut key, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     let token = test.link_for(ANNA).await;
     let ceremony = second_factor_start(&test, &token).await.json();
     let ceremony_id = ceremony["ceremony_id"].as_str().unwrap().to_string();
@@ -792,8 +785,8 @@ async fn a_login_records_the_second_factor_it_proved() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let (_, mut key, _) = account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, mut key, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     test.execute("UPDATE users SET last_login_at = 1").await;
 
     let token = test.link_for(ANNA).await;
@@ -881,8 +874,8 @@ async fn a_wrong_code_a_used_code_and_a_code_without_an_app_get_one_answer() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let (_, _key, _) = account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, _key, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     let app = || async {
         sqlx::query_as::<_, (Option<i64>, i32)>(
             "SELECT t.last_used_step, t.failures FROM totp_secrets t \
@@ -920,8 +913,8 @@ async fn a_wrong_code_a_used_code_and_a_code_without_an_app_get_one_answer() {
 
     // No confirmed app: Mallory has a passkey, and a secret no code ever confirmed. Its own
     // right code is no second factor.
-    account_with_passkey(&test, MALLORY).await;
-    let unconfirmed = unconfirmed_app(&test.db, MALLORY, now_ms()).await;
+    let (mallory, _, _) = account_with_passkey(&test, MALLORY).await;
+    let unconfirmed = secret_of(&totp_start(&test, &mallory).await.json());
     let token = test.link_for(MALLORY).await;
     assert_eq!(
         inspect(&test, &token).await.json()["second_factors"],
@@ -981,8 +974,8 @@ async fn the_fifth_wrong_second_factor_voids_the_link() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let (_, mut key, _) = account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, mut key, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     let mut token = String::new();
     // The fifth is a code, and then, with the next link, a passkey's answer that does not
     // verify; the other kind in between.
@@ -1067,9 +1060,9 @@ async fn a_wrong_code_that_voids_the_link_or_blocks_the_codes_is_told_so() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    test.login_by_link(ANNA).await;
+    let setup = test.login_by_link(ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     let now = now_ms();
-    let secret = authenticator_app(&test.db, ANNA, now).await;
     // A used code: the one of the step the app last took a code of.
     let used = totp_code(&secret, now);
     test.execute(&format!(
@@ -1078,8 +1071,8 @@ async fn a_wrong_code_that_voids_the_link_or_blocks_the_codes_is_told_so() {
     ))
     .await;
     // Mallory has a passkey, and a secret no code ever confirmed.
-    account_with_passkey(&test, MALLORY).await;
-    let unconfirmed = unconfirmed_app(&test.db, MALLORY, now_ms()).await;
+    let (mallory, _, _) = account_with_passkey(&test, MALLORY).await;
+    let unconfirmed = secret_of(&totp_start(&test, &mallory).await.json());
 
     // A link of `email` with `on_link` wrong second factors counted, while Anna's app has
     // counted `on_app` wrong codes in the last minute: the answer to `code` with it, and what
@@ -1166,8 +1159,8 @@ async fn a_dead_link_answers_as_ever_whatever_is_given_with_it() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, _, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     let code = || json!({"totp": totp_code(&secret, now_ms())});
     let before = written(&test).await;
 
@@ -1201,35 +1194,6 @@ async fn a_dead_link_answers_as_ever_whatever_is_given_with_it() {
     test.drop().await;
 }
 
-/// The code that confirmed the setup of an Authenticator-App is the code of a step that is
-/// used: it does not log in. The code of the step after it does.
-#[tokio::test]
-async fn the_code_that_confirmed_the_app_does_not_log_in_and_the_next_one_does() {
-    let Some(test) = AuthTest::new().await else {
-        return;
-    };
-    test.login_by_link(ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
-    let now = now_ms();
-    // Confirmed with the code of this step, as the setup stores it.
-    test.execute(&format!(
-        "UPDATE totp_secrets SET last_used_step = {}",
-        now / STEP_MS
-    ))
-    .await;
-    let token = test.link_for(ANNA).await;
-    let confirming = json!({"totp": totp_code(&secret, now)});
-    let answer = verify(&test, &token, Some(confirming)).await;
-    assert_refused(&answer, REJECTED, "the confirming code");
-    let earlier = json!({"totp": totp_code(&secret, now - STEP_MS)});
-    let answer = verify(&test, &token, Some(earlier)).await;
-    assert_refused(&answer, REJECTED, "the code of the step before");
-    let next = json!({"totp": totp_code(&secret, now + STEP_MS)});
-    let answer = verify(&test, &token, Some(next)).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
-    test.drop().await;
-}
-
 /// A code given while the account's Authenticator-App is blocked is not looked at: also the
 /// right one is refused, with the text that names the block, and neither the link nor the
 /// account counts it. A passkey of the account logs in all the same.
@@ -1238,8 +1202,8 @@ async fn a_code_given_while_the_app_is_blocked_is_refused_unchecked_and_a_passke
     let Some(test) = AuthTest::new().await else {
         return;
     };
-    let (_, mut key, _) = account_with_passkey(&test, ANNA).await;
-    let secret = authenticator_app(&test.db, ANNA, now_ms()).await;
+    let (setup, mut key, _) = account_with_passkey(&test, ANNA).await;
+    let secret = authenticator_app(&test, &setup).await;
     test.execute(&format!(
         "UPDATE totp_secrets SET failures = 10, failures_since = {}",
         now_ms() - 60_000
@@ -1498,8 +1462,8 @@ async fn the_passkey_step_of_a_dead_link_or_of_an_account_without_passkeys_start
     let (_, mut key, _) = account_with_passkey(&test, ANNA).await;
     member_without_login_email(&test, "paar-1", "Paar@Example.org").await;
     test.login_by_link("ohne@example.org").await;
-    test.login_by_link("app@example.org").await;
-    authenticator_app(&test.db, "app@example.org", now_ms()).await;
+    let app = test.login_by_link("app@example.org").await;
+    authenticator_app(&test, &app).await;
 
     let unknown = backend::auth::tokens::new_token().value;
     let used = test.link_for(ANNA).await;
@@ -1603,14 +1567,6 @@ async fn the_largest_passkey_step_stays_within_its_bound() {
         answer.body.len()
     );
     test.drop().await;
-}
-
-async fn revoked(test: &AuthTest, cookie: &str) -> bool {
-    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM sessions WHERE token_hash = $1")
-        .bind(&parse_token(cookie).unwrap()[..])
-        .fetch_one(&test.db.pool)
-        .await
-        .unwrap()
 }
 
 /// A session that proved no second factor is no login while its account has one, whatever
@@ -1833,7 +1789,12 @@ async fn the_first_passkey_is_proven_by_its_session_and_ends_the_accounts_other_
     ended.sort_by_key(by_id);
     assert_eq!(told, ended);
     let mail = test.mails_to(ANNA, PASSKEY_ADDED, 1).remove(0);
-    assert!(mail.text.contains("der Passkey „Handy“ hinzugefügt"));
+    assert!(
+        mail.text
+            .contains("der Passkey „Handy“ als zweiter Schritt bei der Anmeldung hinzugefügt"),
+        "{}",
+        mail.text
+    );
 
     // A second passkey: nobody is ended, and the session still names the first.
     let with_passkey = test
@@ -1848,8 +1809,8 @@ async fn the_first_passkey_is_proven_by_its_session_and_ends_the_accounts_other_
     );
 
     // A session whose login proved a code keeps saying so when it registers a passkey.
-    test.login_by_link("carla@example.org").await;
-    let secret = authenticator_app(&test.db, "carla@example.org", now_ms()).await;
+    let carla = test.login_by_link("carla@example.org").await;
+    let secret = authenticator_app(&test, &carla).await;
     let by_code = test
         .login_by_link_with("carla@example.org", Factor::Totp(&secret))
         .await;

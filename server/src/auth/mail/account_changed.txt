@@ -5,7 +5,9 @@ an deinem Konto bei Queer Augsburg wurde Folgendes geändert:
 {% for change in changes -%}
 - {% include "change.txt" %}
 {% endfor %}
-Warst du das nicht? Melde dich unter {{ ui_origin }}/login an, lösche unter {{ ui_origin }}/ich jeden Passkey, den du nicht kennst, und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.
+{% if blocked %}Wegen zu vieler falscher Codes wird bis zu {{ hours }} Stunden lang kein Code aus deiner Authenticator-App angenommen. Prüfe, ob die Uhr deines Telefons richtig geht. Hast du auch einen Passkey eingerichtet, verwende ihn bei der Anmeldung; sonst wende dich an den Vorstand.
+
+{% endif %}{% if first %}Damit ist für dein Konto ein zweiter Schritt bei der Anmeldung eingerichtet. Ab jetzt braucht jede Anmeldung diesen zweiten Schritt. Warst du das nicht, wende dich an den Vorstand: Nur er kann ihn wieder entfernen. Antworte dazu auf diese E-Mail.{% else %}Warst du das nicht? Melde dich unter {{ ui_origin }}/login an, lösche unter {{ ui_origin }}/ich jeden Passkey, den du nicht kennst, entferne dort eine Authenticator-App, die du nicht eingerichtet hast, und wähle „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.{% endif %}
 
 Mehrere Änderungen kurz nacheinander nennen wir dir in einer E-Mail.
 

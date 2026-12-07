@@ -762,8 +762,8 @@ async fn a_session_has_an_api_id_of_its_own_and_a_device_within_its_checks() {
 }
 
 /// The migration of the second factor beside the sessions: the key of an Authenticator-App,
-/// the failures and the voiding of a link, the link of a login ceremony, and the four new kinds
-/// of notices.
+/// the failures and the voiding of a link, the link of a login ceremony, the four new kinds
+/// of notices, and the notice of a first second factor.
 #[tokio::test]
 async fn authenticator_apps_link_failures_bound_ceremonies_and_their_notices_keep_their_shape() {
     let Some(schema) = TestSchema::new().await else {
@@ -925,6 +925,41 @@ async fn authenticator_apps_link_failures_bound_ceremonies_and_their_notices_kee
         );
         execute(pool, &sql.replace("'x'", "NULL")).await.unwrap();
     }
+    // A notice is of no first second factor unless it says so (what a server from before the
+    // migration writes), and only the addition of a passkey or of an app can be.
+    let first: Vec<bool> = sqlx::query_scalar("SELECT first_second_factor FROM account_notices")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(first, [false; 4]);
+    for (kind, detail, refused) in [
+        ("PasskeyAdded", "'Handy'", false),
+        ("TotpAdded", "NULL", false),
+        ("PasskeyRemoved", "'Handy'", true),
+        ("TotpRemoved", "NULL", true),
+        ("SecondFactorsRemoved", "NULL", true),
+        ("TotpBlocked", "NULL", true),
+    ] {
+        let sql = format!(
+            "INSERT INTO account_notices (user_id, kind, detail, changed_at, \
+             first_second_factor) VALUES ('u', '{kind}', {detail}, 0, true)"
+        );
+        if refused {
+            assert_eq!(
+                refused_by(pool, &sql).await,
+                "account_notices_first_second_factor_is_an_addition",
+                "{sql}"
+            );
+        } else {
+            execute(pool, &sql).await.unwrap();
+        }
+    }
+    let sql = "INSERT INTO account_notices (user_id, kind, to_email, changed_at, \
+               first_second_factor) VALUES ('u', 'LoginEmailChanged', 'a@example.org', 0, true)";
+    assert_eq!(
+        refused_by(pool, sql).await,
+        "account_notices_first_second_factor_is_an_addition"
+    );
 
     // A deleted user takes its Authenticator-App and its notices along.
     execute(pool, "DELETE FROM users WHERE _id = 'u'")

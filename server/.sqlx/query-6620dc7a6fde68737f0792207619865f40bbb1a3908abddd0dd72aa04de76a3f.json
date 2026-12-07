@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO totp_secrets (user_id, secret, created_at) VALUES ($1, $2, $3)\n            ON CONFLICT (user_id) DO UPDATE\n                SET secret = EXCLUDED.secret, created_at = EXCLUDED.created_at\n                WHERE totp_secrets.confirmed_at IS NULL\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "totp_secrets",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6620dc7a6fde68737f0792207619865f40bbb1a3908abddd0dd72aa04de76a3f"
+}

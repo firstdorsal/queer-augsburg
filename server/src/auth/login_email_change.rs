@@ -1,8 +1,10 @@
-//! `change-login-email --user <id> --email <address> [--revoke-sessions] [--remove-passkeys]`:
-//! the owner gives an account another login email ([`DB::change_login_email`]), in the database
-//! of `DATABASE_URL`. The old address is told by the server's next minute of housekeeping. Prints
-//! the outcome and counts, never an id or an address, and exits 0 only after a line that starts
-//! with `LOGIN EMAIL CHANGED` or `LOGIN EMAIL UNCHANGED`.
+//! `change-login-email --user <id> --email <address> [--revoke-sessions]
+//! [--remove-second-factors]`: the owner gives an account another login email
+//! ([`DB::change_login_email`]), in the database of `DATABASE_URL`. The old address is told of
+//! the change, and both addresses of removed second factors, by the server's next minute of
+//! housekeeping.
+//! Prints the outcome and counts, never an id, an address or a secret, and exits 0 only after a
+//! line that starts with `LOGIN EMAIL CHANGED` or `LOGIN EMAIL UNCHANGED`.
 
 use super::email::parse_login_email;
 use super::now_ms;
@@ -10,7 +12,7 @@ use super::store::{LoginEmailChange, LoginEmailChanged};
 use crate::db::DB;
 
 pub const USAGE: &str = "usage: change-login-email --user <id> --email <address> \
-                         [--revoke-sessions] [--remove-passkeys]   (DATABASE_URL set)";
+                         [--revoke-sessions] [--remove-second-factors]   (DATABASE_URL set)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -32,7 +34,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--user" if user_id.is_none() => user_id = Some(rest.next().ok_or(USAGE)?.clone()),
             "--email" if email.is_none() => email = Some(rest.next().ok_or(USAGE)?.clone()),
             "--revoke-sessions" if !change.revoke_sessions => change.revoke_sessions = true,
-            "--remove-passkeys" if !change.remove_passkeys => change.remove_passkeys = true,
+            "--remove-second-factors" if !change.remove_second_factors => {
+                change.remove_second_factors = true
+            }
             _ => return Err(USAGE.to_string()),
         }
     }
@@ -63,10 +67,17 @@ pub async fn run(options: &Options, db: &DB) -> Result<String, String> {
             old_email,
             sessions_revoked,
             passkeys_removed,
+            authenticator_app_removed,
             ..
         } => Ok(format!(
             "LOGIN EMAIL CHANGED sessions_revoked={sessions_revoked} \
-             passkeys_removed={passkeys_removed} old_address_told={}\n",
+             passkeys_removed={passkeys_removed} authenticator_app_removed={} \
+             old_address_told={}\n",
+            if authenticator_app_removed {
+                "yes"
+            } else {
+                "no"
+            },
             if old_email.is_some() {
                 "yes"
             } else {
@@ -102,7 +113,7 @@ mod tests {
             }
         );
         let both = parse_args(&args(&[
-            "--remove-passkeys",
+            "--remove-second-factors",
             "--email",
             "a@b.de",
             "--revoke-sessions",
@@ -114,7 +125,7 @@ mod tests {
             both.change,
             LoginEmailChange {
                 revoke_sessions: true,
-                remove_passkeys: true
+                remove_second_factors: true
             }
         );
         for bad in [
@@ -132,6 +143,16 @@ mod tests {
                 "--revoke-sessions",
             ]),
             args(&["--user", "u1", "--email", "a@b.de", "extra"]),
+            // What an image of an older release takes is no flag here.
+            args(&["--user", "u1", "--email", "a@b.de", "--remove-passkeys"]),
+            args(&[
+                "--user",
+                "u1",
+                "--email",
+                "a@b.de",
+                "--remove-second-factors",
+                "--remove-second-factors",
+            ]),
         ] {
             assert_eq!(parse_args(&bad), Err(USAGE.to_string()), "{bad:?}");
         }

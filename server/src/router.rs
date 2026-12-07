@@ -32,6 +32,7 @@ use crate::methods::auth_passkeys::{
     passkey_delete, passkey_register_finish, passkey_register_start, passkey_rename, passkeys,
 };
 use crate::methods::auth_session::{logout, logout_all, session, session_revoke, sessions};
+use crate::methods::auth_totp::{totp, totp_delete, totp_register_finish, totp_register_start};
 use crate::methods::confirm_send_email::confirm_send_email;
 use crate::methods::create_meetings::create_meetings;
 use crate::methods::document_groups::{
@@ -96,6 +97,10 @@ use crate::types::AuthErrorCode;
         crate::methods::auth_passkeys::passkey_register_finish,
         crate::methods::auth_passkeys::passkey_rename,
         crate::methods::auth_passkeys::passkey_delete,
+        crate::methods::auth_totp::totp,
+        crate::methods::auth_totp::totp_register_start,
+        crate::methods::auth_totp::totp_register_finish,
+        crate::methods::auth_totp::totp_delete,
         crate::methods::auth_session::session,
         crate::methods::auth_session::logout,
         crate::methods::auth_session::logout_all,
@@ -201,6 +206,9 @@ use crate::types::AuthErrorCode;
         crate::types::PasskeyResponseBody,
         crate::types::PasskeyRenameRequestBody,
         crate::types::PasskeyDeleteRequestBody,
+        crate::types::TotpResponseBody,
+        crate::types::TotpRegisterStartResponseBody,
+        crate::types::TotpRegisterFinishRequestBody,
         crate::types::DevLoginRequestBody,
         crate::types::AdminCreateMemberLoginEmail,
         crate::types::AdminCreateMemberResponseBody,
@@ -212,7 +220,7 @@ use crate::types::AuthErrorCode;
         (name = "members", description = "Member management endpoints"),
         (name = "email", description = "Email sending endpoints"),
         (name = "documents", description = "Internal documents for members"),
-        (name = "auth", description = "Login by mailed link and second factor, sessions, passkeys"),
+        (name = "auth", description = "Login by mailed link and second factor, sessions, passkeys, Authenticator-App"),
     )
 )]
 pub struct ApiDoc;
@@ -302,6 +310,19 @@ pub fn build(state: AppState) -> Router {
         .route(
             "/passkey_delete/",
             limited(post(passkey_delete), Limit::PasskeyStep),
+        )
+        .route("/totp/", get(totp))
+        .route(
+            "/totp_register_start/",
+            limited(post(totp_register_start), Limit::PasskeyStep),
+        )
+        .route(
+            "/totp_register_finish/",
+            limited(post(totp_register_finish), Limit::PasskeyStep),
+        )
+        .route(
+            "/totp_delete/",
+            limited(post(totp_delete), Limit::PasskeyStep),
         );
     if auth.dev_enabled() {
         auth_routes = auth_routes.route("/dev_login/", post(dev_login));
@@ -422,6 +443,10 @@ mod tests {
             "/api/auth/passkey_register_finish/",
             "/api/auth/passkey_rename/",
             "/api/auth/passkey_delete/",
+            "/api/auth/totp/",
+            "/api/auth/totp_register_start/",
+            "/api/auth/totp_register_finish/",
+            "/api/auth/totp_delete/",
             "/api/auth/dev_login/",
             "/api/get_assertion_validity_seconds/",
             "/api/get_session_cookie/",
@@ -450,6 +475,9 @@ mod tests {
             "PasskeyRequestOptions",
             "PasskeyCreationOptions",
             "PasskeyInfo",
+            "TotpResponseBody",
+            "TotpRegisterStartResponseBody",
+            "TotpRegisterFinishRequestBody",
         ] {
             assert!(schemas.contains_key(schema), "{schema}");
         }
@@ -486,6 +514,10 @@ mod tests {
                 "/api/auth/session/",
                 "/api/auth/session_revoke/",
                 "/api/auth/sessions/",
+                "/api/auth/totp/",
+                "/api/auth/totp_delete/",
+                "/api/auth/totp_register_finish/",
+                "/api/auth/totp_register_start/",
             ]
         );
     }

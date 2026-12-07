@@ -1,6 +1,6 @@
 //! The second step of a login, in the place of the browser with its passkey and of the member
 //! with an Authenticator-App: the ceremony of a link and a passkey's answer to it, the code
-//! of a secret, and a login by link with either.
+//! of a secret, a login by link with either, and the setup of the app at `/ich`.
 
 use super::passkeys::{authenticator, next_peer, origin, register};
 use super::{Answer, AuthTest, Call};
@@ -41,10 +41,107 @@ pub fn wrong_code(secret: &Secret, now: i64) -> String {
         .unwrap()
 }
 
+/// `POST /api/auth/totp_register_start/` with the cookie.
+pub async fn totp_start(test: &AuthTest, cookie: &str) -> Answer {
+    test.call(
+        Call::post("/api/auth/totp_register_start/", json!({}))
+            .cookie(cookie)
+            .peer(&next_peer()),
+    )
+    .await
+}
+
+/// `POST /api/auth/totp_register_finish/` with the cookie and the code.
+pub async fn totp_finish(test: &AuthTest, cookie: &str, code: &str) -> Answer {
+    test.call(
+        Call::post("/api/auth/totp_register_finish/", json!({"code": code}))
+            .cookie(cookie)
+            .peer(&next_peer()),
+    )
+    .await
+}
+
+/// `POST /api/auth/totp_delete/` with the cookie.
+pub async fn totp_delete(test: &AuthTest, cookie: &str) -> Answer {
+    test.call(
+        Call::post("/api/auth/totp_delete/", json!({}))
+            .cookie(cookie)
+            .peer(&next_peer()),
+    )
+    .await
+}
+
+/// The secret of a start's answer, as an app reads it from the QR code.
+pub fn secret_of(start: &Value) -> Secret {
+    let url = start["otpauth_url"].as_str().unwrap();
+    let read = totp_rs::Totp::from_url(url).unwrap();
+    Secret::from_stored(read.secret().as_bytes()).unwrap()
+}
+
+/// A moment whose code no neighbouring step has: the codes of the step before it, of its own,
+/// of the next and of the one after are four. So the code of each of them is matched as that
+/// step's (of two steps with one code the later is the match). Waits a step in the rare case.
+pub async fn a_step_of_its_own(secret: &Secret) -> i64 {
+    loop {
+        let now = backend::auth::now_ms();
+        let mut codes: Vec<String> = (-1..=2)
+            .map(|steps| totp_code(secret, now + steps * STEP_MS))
+            .collect();
+        codes.sort();
+        codes.dedup();
+        if codes.len() == 4 {
+            return now;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Sets the Authenticator-App of the cookie's account up through the routes, as the member does
+/// at `/ich`: the start, then a code the app shows. The cookie must be a full login of the
+/// last 15 minutes. The setup confirms with the code of the step before the server's, which is
+/// taken (a step either way), so the code of every step from the server's on is unused, as the
+/// app's codes are after a setup a while ago. Its secret.
+///
+/// What a confirmation does comes with it, as at `/ich`: the session has proven the app, the
+/// account's other sessions that proved no second factor end, and the notice is written (and
+/// mailed at once if the app is the account's first second factor). A test that needs a
+/// confirmed app without them takes [`authenticator_app_row`].
+///
+/// A refusal of the code is taken for the server's clock passing into the next step, two after
+/// the code, and tried again; after three the setup fails with the answer.
+pub async fn authenticator_app(test: &AuthTest, cookie: &str) -> Secret {
+    let start = totp_start(test, cookie).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = secret_of(&start.json());
+    for _ in 0..3 {
+        let now = a_step_of_its_own(&secret).await;
+        let finish = totp_finish(test, cookie, &totp_code(&secret, now - STEP_MS)).await;
+        match finish.status {
+            StatusCode::CREATED => return secret,
+            StatusCode::UNAUTHORIZED if finish.code() == "second_factor_rejected" => {}
+            other => panic!("{other}: {}", finish.text()),
+        }
+    }
+    panic!("the setup refused the app's code three times")
+}
+
+/// `POST /api/auth/magic_link_inspect/` for the link.
+pub async fn inspect(test: &AuthTest, token: &str) -> Answer {
+    test.call(
+        Call::post("/api/auth/magic_link_inspect/", json!({"token": token})).peer(&next_peer()),
+    )
+    .await
+}
+
 /// Gives the account of `email` an Authenticator-App whose setup a code confirmed two steps
-/// before `now`, so the codes of the steps around `now` are unused. No route sets one up: the
-/// row is written here. Its secret.
-pub async fn authenticator_app(db: &DB, email: &str, now: i64) -> Secret {
+/// before `now`, by writing its row. Its secret.
+///
+/// For what the routes ([`authenticator_app`]) cannot give: a time of the test's own, as the
+/// store's tests at `T0` need (a route takes the clock's); an account whose sessions that
+/// proved no second factor stay live, as an older server leaves them during a way back (the
+/// confirmation ends them); and a confirmed app with neither its notice nor a proven session,
+/// for the tests of the login that count the mails and rows a login writes.
+pub async fn authenticator_app_row(db: &DB, email: &str, now: i64) -> Secret {
     let secret = totp::new_secret();
     let stored = sqlx::query(
         "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) \
@@ -63,7 +160,9 @@ pub async fn authenticator_app(db: &DB, email: &str, now: i64) -> Secret {
 }
 
 /// Gives the account of `email` an Authenticator-App whose setup no code confirmed yet: a
-/// secret that is no second factor. Its secret.
+/// secret that is no second factor. Its secret. The start of a setup ([`totp_start`]) does
+/// the same with a session's cookie; this writes the row, for a test that has no full login
+/// of the account at hand and must not make one.
 pub async fn unconfirmed_app(db: &DB, email: &str, now: i64) -> Secret {
     let secret = totp::new_secret();
     let stored = sqlx::query(

@@ -34,14 +34,18 @@
 #         before and its session goes too. A member record of any status keeps the account (the
 #         record would go with it), and the STOP names the status: a running membership or
 #         application, or an ended one (Left, Rejected, Expelled).
-#     bash deployment/own-auth/on-turing.sh login-support change-login-email <user id> <address> [--revoke-sessions] [--remove-passkeys]
+#     bash deployment/own-auth/on-turing.sh login-support change-login-email <user id> <address> [--revoke-sessions] [--remove-second-factors | --remove-passkeys]
 #         Gives the account another login email (also a first one, day step 8), unverified until
 #         the first link to it; links not yet used to the old address expire, and the old address
 #         is told. Runs the server image's change-login-email, of the tag qa-server runs, as a
-#         one-off container on qa-pg's network as qa_app; it prints counts, never an address.
-#         --revoke-sessions ends every session; --remove-passkeys deletes every passkey, the
-#         sessions whose logins proved one and those that proved no second factor (for an
-#         address someone else may control).
+#         one-off container on qa-pg's network as qa_app; it prints counts, never an address or a
+#         secret. --revoke-sessions ends every session; --remove-second-factors deletes every
+#         passkey and the Authenticator-App, the sessions that proved one and those that proved
+#         no second factor, and tells the new and the old address that the board removed them
+#         (for an address someone else may control). Each flag is handed to the tool as typed,
+#         and the image decides: one with the Authenticator-App takes --remove-second-factors
+#         and refuses --remove-passkeys; one from before it (the way back to release 3fff8c39)
+#         takes --remove-passkeys, which removes the passkeys only, and refuses the other.
 #
 # Stops: an unknown command or option, a missing argument, no such account or passkey; for
 # delete-account also an account with a member record and one with capabilities (nothing
@@ -170,14 +174,14 @@ case "$COMMAND" in
         echo "deleted: ${RESULT[4]#1 accounts, }"
         ;;
     change-login-email)
-        USAGE="change-login-email <user id> <address> [--revoke-sessions] [--remove-passkeys]"
+        USAGE="change-login-email <user id> <address> [--revoke-sessions] [--remove-second-factors | --remove-passkeys]"
         USER_ID=${2:-} ADDRESS=${3:-}
         argument "$USER_ID" "$USAGE"
         argument "$ADDRESS" "$USAGE"
         shift 3
         for OPTION in "$@"; do
             case "$OPTION" in
-                --revoke-sessions | --remove-passkeys) ;;
+                --revoke-sessions | --remove-second-factors | --remove-passkeys) ;;
                 *) stop "unknown option '$OPTION'; usage: login-support $USAGE; nothing was changed" ;;
             esac
         done

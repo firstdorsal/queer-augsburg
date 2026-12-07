@@ -16,7 +16,8 @@ mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{authenticator, next_peer, register};
 use auth_support::second_factor::{
-    authenticator_app, passkey_step, session_without_second_factor, totp_code, verify_call, Factor,
+    authenticator_app, authenticator_app_row, passkey_step, session_without_second_factor,
+    totp_code, verify_call, Factor,
 };
 use auth_support::{revoke_call, told, Answer, AuthTest, Call};
 
@@ -253,7 +254,7 @@ async fn a_login_with_a_second_factor_keeps_the_device_of_its_request() {
         stored_device(&test, &registering).await,
         device("Firefox", "Linux", "Desktop")
     );
-    let secret = authenticator_app(&test.db, email, now_ms()).await;
+    let secret = authenticator_app(&test, &registering).await;
 
     let token = test.link_for(email).await;
     let proof = passkey_step(&test, &token, &mut key).await;
@@ -537,7 +538,7 @@ async fn sessions_that_ended_or_are_no_login_are_not_listed() {
 
     // The account gains a second factor: its sessions that proved none are no logins, and
     // the list of the one that proves it holds none of them.
-    let secret = authenticator_app(&test.db, email, now_ms()).await;
+    let secret = authenticator_app_row(&test.db, email, now_ms()).await;
     for unproven in [&here, &elsewhere] {
         let answer = test
             .call(Call::get("/api/auth/sessions/").cookie(unproven))
@@ -619,7 +620,7 @@ async fn a_login_shows_its_method_and_the_second_factor_it_proved() {
         shown(&listed(&test, &registering).await),
         [("MagicLink".to_string(), json!("Passkey"))]
     );
-    let secret = authenticator_app(&test.db, dora, now_ms()).await;
+    let secret = authenticator_app(&test, &registering).await;
     test.login_by_link_with(dora, Factor::Totp(&secret)).await;
     test.login_by_link_with(dora, Factor::Passkey(&mut key))
         .await;
@@ -878,7 +879,7 @@ async fn an_id_that_names_none_of_the_callers_logins_gets_one_answer_and_ends_no
     .await;
     // The account gets a second factor: `first` is live and no login from here on, and
     // `here` proves the factor.
-    let secret = authenticator_app(&test.db, email, now_ms()).await;
+    let secret = authenticator_app_row(&test.db, email, now_ms()).await;
     let here = test.login_by_link_with(email, Factor::Totp(&secret)).await;
     assert!(test.session(&first).await.is_none());
     let unknown = uuid::Uuid::new_v4().to_string();

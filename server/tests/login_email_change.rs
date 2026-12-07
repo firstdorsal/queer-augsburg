@@ -1,7 +1,7 @@
 //! The owner gives an account another login email (`DB::change_login_email`, the binary
 //! `change-login-email`): the account logs in with the new address only, the old address is
-//! told, and on request its sessions end and its passkeys go. Against a real Postgres, with the
-//! server's router for the logins.
+//! told, and on request its sessions end and its second factors go. Against a real Postgres,
+//! with the server's router for the logins.
 
 #![forbid(unsafe_code)]
 
@@ -16,12 +16,17 @@ mod auth_support;
 mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{authenticator, register};
-use auth_support::second_factor::{session_without_second_factor, Factor};
+use auth_support::second_factor::{
+    authenticator_app, session_without_second_factor, totp_start, Factor,
+};
 use auth_support::store::until_lock_waits;
 use auth_support::{AuthTest, Call};
 
 const CHANGED: &str = "Anmelde-E-Mail-Adresse deines Kontos bei Queer Augsburg geändert";
-const REMOVED: &str = "Passkey von deinem Konto bei Queer Augsburg entfernt";
+const REMOVED: &str = "Zweiter Schritt der Anmeldung bei Queer Augsburg vom Vorstand entfernt";
+/// What the old address is told beside the change when the second factors went with it.
+const FACTORS_WENT_TOO: &str = "Dabei hat der Vorstand auch den zweiten Schritt bei der \
+                                Anmeldung entfernt, den du für dieses Konto eingerichtet hattest.";
 
 async fn user_of(test: &AuthTest, email: &str) -> String {
     test.scalar(&format!("SELECT _id FROM users WHERE email = '{email}'"))
@@ -83,6 +88,7 @@ async fn a_changed_login_email_moves_the_login_and_tells_the_old_address() {
             new_email: "neu@example.org".to_string(),
             sessions_revoked: 0,
             passkeys_removed: 0,
+            authenticator_app_removed: false,
         }
     );
     let verified: Option<i64> = test
@@ -201,6 +207,7 @@ async fn a_change_waits_for_a_link_login_of_the_old_address() {
             new_email: new.clone(),
             sessions_revoked: 0,
             passkeys_removed: 0,
+            authenticator_app_removed: false,
         }
     );
     // The login came first: into the account, which has the new address now.
@@ -330,13 +337,14 @@ async fn a_change_to_the_same_or_a_taken_address_or_of_nobody_changes_nothing() 
     test.drop().await;
 }
 
-/// On request the passkeys go, and with them the sessions that name them (the one that
-/// registered the passkey, and the one of a login that proved it) and those that proved no
-/// second factor, which without the passkeys would be logins again; or every session ends.
-/// The removed passkeys are told to the new address, the change to the old one: two mails
-/// from one minute's housekeeping.
+/// On request the second factors go, the passkeys and the Authenticator-App, and with them
+/// the sessions that proved one (the one that registered the passkey, the one of a login that
+/// proved it, the one that confirmed the app, the one of a login by code) and those that proved
+/// none, which without the factors would be logins again; or every session ends. The board's
+/// removal is told to the new address in a mail of its own, and to the old one in the mail of
+/// the change: two mails from one minute's housekeeping.
 #[tokio::test]
-async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
+async fn a_change_can_remove_the_second_factors_and_end_the_sessions() {
     let Some(test) = AuthTest::new().await else {
         return;
     };
@@ -347,24 +355,19 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
     let by_passkey = test
         .login_by_link_with("alt@example.org", Factor::Passkey(&mut key))
         .await;
-    // A session an older server made with the link alone: no login while the passkey is there.
+    let confirming = test
+        .login_by_link_with("alt@example.org", Factor::Passkey(&mut key))
+        .await;
+    let secret = authenticator_app(&test, &confirming).await;
+    let by_code = test
+        .login_by_link_with("alt@example.org", Factor::Totp(&secret))
+        .await;
+    // A session an older server made with the link alone: no login while a factor is there.
     let unproven = session_without_second_factor(&test, "alt@example.org", "MagicLink", None).await;
     assert!(test.session(&unproven).await.is_none());
-    // The registration's own notice went out (the two link mails and it), and is marked
-    // mailed an interval ago, so the next notice to the login email is due at once.
-    test.mails(3);
+    // The notices so far are out of the way: the next one to the login email is due at once.
     test.notice_sends_ended().await;
-    assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM account_notices WHERE mailed_at IS NULL")
-            .await,
-        0,
-        "marked mailed"
-    );
-    test.execute(
-        "UPDATE account_notices SET claimed_at = claimed_at - 3600000, \
-         mailed_at = mailed_at - 3600000",
-    )
-    .await;
+    test.execute("DELETE FROM account_notices").await;
     let before = test.mailer.mails().len();
 
     let changed = test
@@ -373,7 +376,7 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
             &user,
             "neu@example.org",
             LoginEmailChange {
-                remove_passkeys: true,
+                remove_second_factors: true,
                 revoke_sessions: false,
             },
             now_ms(),
@@ -385,17 +388,33 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
         LoginEmailChanged::Changed {
             old_email: Some("alt@example.org".to_string()),
             new_email: "neu@example.org".to_string(),
-            sessions_revoked: 3,
+            sessions_revoked: 5,
             passkeys_removed: 1,
+            authenticator_app_removed: true,
         }
     );
-    for ended in [&by_passkey, &registering, &unproven] {
+    for ended in [&registering, &by_passkey, &confirming, &by_code, &unproven] {
         assert!(test.session(ended).await.is_none());
     }
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM webauthn_credentials), (SELECT count(*) FROM totp_secrets)",
+    )
+    .fetch_one(&test.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0));
+    let notices: Vec<String> =
+        sqlx::query_scalar("SELECT kind::text FROM account_notices ORDER BY id")
+            .fetch_all(&test.db.pool)
+            .await
+            .unwrap();
     assert_eq!(
-        test.scalar::<i64>("SELECT count(*) FROM webauthn_credentials")
-            .await,
-        0
+        notices,
+        [
+            "SecondFactorsRemoved",
+            "SecondFactorsRemoved",
+            "LoginEmailChanged"
+        ]
     );
     housekeeping(&test).await;
     let mails = test.mailer.mails()[before..].to_vec();
@@ -411,8 +430,21 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
             ("neu@example.org".to_string(), REMOVED.to_string()),
         ]
     );
+    let removed = mails.iter().find(|mail| mail.subject == REMOVED).unwrap();
+    assert!(
+        removed
+            .text
+            .contains("Uhr den zweiten Schritt bei der Anmeldung entfernt"),
+        "{}",
+        removed.text
+    );
+    assert!(removed
+        .text
+        .contains("Hast du das nicht beim Vorstand beantragt?"));
+    let changed = mails.iter().find(|mail| mail.subject == CHANGED).unwrap();
+    assert!(changed.text.contains(FACTORS_WENT_TOO), "{}", changed.text);
 
-    // Without a passkey the link alone logs the account in again.
+    // Without a second factor the link alone logs the account in again.
     let by_link = test.login_by_link("neu@example.org").await;
     let changed = test
         .db
@@ -420,7 +452,7 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
             &user,
             "dritte@example.org",
             LoginEmailChange {
-                remove_passkeys: false,
+                remove_second_factors: false,
                 revoke_sessions: true,
             },
             now_ms(),
@@ -432,10 +464,180 @@ async fn a_change_can_remove_the_passkeys_and_end_the_sessions() {
         LoginEmailChanged::Changed {
             sessions_revoked: 1,
             passkeys_removed: 0,
+            authenticator_app_removed: false,
             ..
         }
     ));
     assert!(test.session(&by_link).await.is_none());
+    test.drop().await;
+}
+
+/// The flag removes an Authenticator-App on an account without passkeys too, and the board's
+/// notice is written only when a second factor went, to the new address and to the old one: a
+/// setup that waited for its code is removed and is none. The mail names no kind of factor
+/// the account never had.
+#[tokio::test]
+async fn removing_the_second_factors_removes_an_app_alone_and_tells_only_of_factors() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let remove = LoginEmailChange {
+        remove_second_factors: true,
+        revoke_sessions: false,
+    };
+    let confirming = test.login_by_link("app@example.org").await;
+    authenticator_app(&test, &confirming).await;
+    let pending = test.login_by_link("wartet@example.org").await;
+    let start = totp_start(&test, &pending).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let app_user = user_of(&test, "app@example.org").await;
+    let pending_user = user_of(&test, "wartet@example.org").await;
+    test.notice_sends_ended().await;
+    test.execute("DELETE FROM account_notices").await;
+    for (user, new_email, sessions, removed) in [
+        (&app_user, "app-neu@example.org", 1, true),
+        (&pending_user, "wartet-neu@example.org", 0, false),
+    ] {
+        let changed = test
+            .db
+            .change_login_email(user, new_email, remove, now_ms())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                changed,
+                LoginEmailChanged::Changed {
+                    sessions_revoked,
+                    passkeys_removed: 0,
+                    authenticator_app_removed,
+                    ..
+                } if sessions_revoked == sessions && authenticator_app_removed == removed
+            ),
+            "{changed:?}"
+        );
+    }
+    assert!(test.session(&confirming).await.is_none());
+    assert!(test.session(&pending).await.is_some());
+    assert_eq!(
+        test.scalar::<i64>("SELECT count(*) FROM totp_secrets")
+            .await,
+        0
+    );
+    let removals: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, to_email FROM account_notices WHERE kind = 'SecondFactorsRemoved' \
+         ORDER BY id",
+    )
+    .fetch_all(&test.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        removals,
+        [
+            (app_user.clone(), None),
+            (app_user, Some("app@example.org".to_string()))
+        ]
+    );
+    housekeeping(&test).await;
+    let removed = test
+        .mailer
+        .mails()
+        .into_iter()
+        .find(|mail| mail.to == "app-neu@example.org" && mail.subject == REMOVED)
+        .unwrap();
+    assert!(
+        removed.text.contains(
+            "den zweiten Schritt bei der Anmeldung entfernt, den du für dein Konto bei Queer \
+             Augsburg eingerichtet hattest."
+        ),
+        "{}",
+        removed.text
+    );
+    assert!(!removed.text.contains("Passkey"), "{}", removed.text);
+    let old = test
+        .mailer
+        .mails()
+        .into_iter()
+        .find(|mail| mail.to == "app@example.org" && mail.subject == CHANGED)
+        .unwrap();
+    assert!(old.text.contains(FACTORS_WENT_TOO), "{}", old.text);
+    let pending_old = test
+        .mailer
+        .mails()
+        .into_iter()
+        .find(|mail| mail.to == "wartet@example.org" && mail.subject == CHANGED)
+        .unwrap();
+    assert!(
+        !pending_old.text.contains(FACTORS_WENT_TOO),
+        "{}",
+        pending_old.text
+    );
+    test.drop().await;
+}
+
+/// The change takes the row of the account's Authenticator-App in its first step, before the
+/// address and the account, as a login and the app's confirmation and removal take it: one that
+/// holds the app's row and waits for the account's (a confirmation does) finishes first. The
+/// test holds the app's row: the change waits for it and holds neither the lock of the address
+/// nor the account's row yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_takes_the_authenticator_apps_row_before_the_account() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let (old, new) = (test.own_address("app"), test.own_address("neu"));
+    let confirming = test.login_by_link(&old).await;
+    authenticator_app(&test, &confirming).await;
+    let user = user_of(&test, &old).await;
+    let mut holder = test.schema.connection().await;
+    let mut held = sqlx::Connection::begin(&mut holder).await.unwrap();
+    sqlx::query("SELECT 1 FROM totp_secrets FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+
+    let change = {
+        let (db, user) = (test.db.clone(), user.clone());
+        let remove = LoginEmailChange {
+            remove_second_factors: true,
+            revoke_sessions: false,
+        };
+        tokio::spawn(async move { db.change_login_email(&user, &new, remove, now_ms()).await })
+    };
+    until_lock_waits(&test, 1, "the change").await;
+    let mut other = test.schema.connection().await;
+    let mut probe = sqlx::Connection::begin(&mut other).await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE _id = $1 FOR UPDATE NOWAIT")
+        .bind(&user)
+        .fetch_one(&mut *probe)
+        .await
+        .expect("the change waits at the app's row and holds the account's row not yet");
+    let address_free: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('magic_link:' || $1, 0))",
+    )
+    .bind(&old)
+    .fetch_one(&mut *probe)
+    .await
+    .unwrap();
+    assert!(
+        address_free,
+        "the change holds the lock of the address not yet"
+    );
+    probe.rollback().await.unwrap();
+    sqlx::Connection::close(other).await.unwrap();
+    held.commit().await.unwrap();
+
+    let changed = change.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            changed,
+            LoginEmailChanged::Changed {
+                authenticator_app_removed: true,
+                ..
+            }
+        ),
+        "{changed:?}"
+    );
+    sqlx::Connection::close(holder).await.unwrap();
     test.drop().await;
 }
 
@@ -474,7 +676,8 @@ async fn the_binary_changes_the_address_and_prints_no_id_and_no_address() {
         run(&change, true),
         (
             0,
-            "LOGIN EMAIL CHANGED sessions_revoked=0 passkeys_removed=0 old_address_told=yes\n"
+            "LOGIN EMAIL CHANGED sessions_revoked=0 passkeys_removed=0 \
+             authenticator_app_removed=no old_address_told=yes\n"
                 .to_string(),
             String::new()
         )
@@ -507,12 +710,63 @@ async fn the_binary_changes_the_address_and_prints_no_id_and_no_address() {
             "no user with this id: nothing changed\n".to_string()
         )
     );
+    // With the flag on an account with an Authenticator-App: the count of what went, and
+    // nothing of the secret.
+    test.execute(
+        "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) \
+         VALUES ('user-one', decode(repeat('5a', 20), 'hex'), 1, 1, 1)",
+    )
+    .await;
+    let (status, stdout, stderr) = run(
+        &[
+            "--user",
+            "user-one",
+            "--email",
+            "dritte@example.org",
+            "--remove-second-factors",
+        ],
+        true,
+    );
+    assert_eq!(
+        (status, stdout.as_str(), stderr.as_str()),
+        (
+            0,
+            "LOGIN EMAIL CHANGED sessions_revoked=0 passkeys_removed=0 \
+             authenticator_app_removed=yes old_address_told=yes\n",
+            ""
+        )
+    );
+    // The secret's bytes in hex, and in base32 as the URL of a QR code carries them.
+    for secret in ["5A5A", "LJNFUWS2"] {
+        assert!(!stdout.to_uppercase().contains(secret), "{stdout}");
+    }
+    assert_eq!(
+        test.scalar::<i64>("SELECT count(*) FROM totp_secrets")
+            .await,
+        0
+    );
+    // `--remove-passkeys`, which an image of an older release takes, is refused, with
+    // nothing changed.
+    assert_eq!(
+        run(
+            &[
+                "--user",
+                "user-one",
+                "--email",
+                "vierte@example.org",
+                "--remove-passkeys"
+            ],
+            true
+        )
+        .0,
+        2
+    );
     assert_eq!(run(&change, false).0, 2);
     assert_eq!(run(&["--user", "user-one"], true).0, 2);
     assert_eq!(run(&["--user", "user-one", "--email", "kaputt"], true).0, 2);
     let email: String = test
         .scalar("SELECT email FROM users WHERE _id = 'user-one'")
         .await;
-    assert_eq!(email, "neu@example.org");
+    assert_eq!(email, "dritte@example.org");
     test.drop().await;
 }

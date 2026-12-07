@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM totp_secrets WHERE id IN (\n                SELECT id FROM totp_secrets\n                WHERE confirmed_at IS NULL AND created_at <= $1\n                FOR UPDATE SKIP LOCKED\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4c9914a9ddd1eb4242536b88a6c462f245f5940233b79d564980d4589b48070e"
+}

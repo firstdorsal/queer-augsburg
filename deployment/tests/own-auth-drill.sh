@@ -227,8 +227,9 @@ case "$*" in
         printf '%q\n' "${@:10}" >"$STUB_TOOL_ARGS"
         printf '%s' "${DATABASE_URL:-}" >"$STUB_TOOL_DB"
         case "${STUB_TOOL_EXIT:-0}" in
-            0) echo "LOGIN EMAIL CHANGED sessions_revoked=1 passkeys_removed=2 old_address_told=yes" ;;
+            0) echo "LOGIN EMAIL CHANGED sessions_revoked=1 passkeys_removed=2 authenticator_app_removed=yes old_address_told=yes" ;;
             1) echo "another account has this login email: nothing changed" >&2; echo "LOGIN EMAIL NOT CHANGED" ;;
+            2) echo "usage: change-login-email --user <id> --email <address> [--revoke-sessions] [--remove-second-factors]" >&2 ;;
         esac
         exit "${STUB_TOOL_EXIT:-0}"
         ;;
@@ -1437,14 +1438,14 @@ pass "after the window: the leftovers and Interossea's volumes go only once noth
 
 # --- Login support: change-login-email ---------------------------------------------------------
 drill_setup
-drill login-support change-login-email u-1 "a b'c@example.org" --remove-passkeys --revoke-sessions ||
+drill login-support change-login-email u-1 "a b'c@example.org" --remove-second-factors --revoke-sessions ||
     fail "change-login-email: $(out)"
 ends_with "LOGIN SUPPORT CHANGE LOGIN EMAIL DONE" || fail "change-login-email did not end on its line: $(out)"
-grep -qx 'LOGIN EMAIL CHANGED sessions_revoked=1 passkeys_removed=2 old_address_told=yes' "$D/out" ||
+grep -qx 'LOGIN EMAIL CHANGED sessions_revoked=1 passkeys_removed=2 authenticator_app_removed=yes old_address_told=yes' "$D/out" ||
     fail "change-login-email did not show the tool's report: $(out)"
 logged '^docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email firstdorsal/queer-augsburg-server:5e6f7a8b ' ||
     fail "change-login-email did not run the tool of the image qa-server runs: $(cat "$D/log")"
-[ "$(cat "$D/tool-args")" = "$(printf '%q\n' --user u-1 --email "a b'c@example.org" --remove-passkeys --revoke-sessions)" ] ||
+[ "$(cat "$D/tool-args")" = "$(printf '%q\n' --user u-1 --email "a b'c@example.org" --remove-second-factors --revoke-sessions)" ] ||
     fail "change-login-email did not hand the tool user, address and options as they were typed: $(cat "$D/tool-args")"
 [ "$(cat "$D/tool-db")" = "postgres://qa_app:AppPassword1@qa-pg:5432/queer-augsburg" ] ||
     fail "change-login-email did not hand the tool qa_app's database in the environment: $(cat "$D/tool-db")"
@@ -1456,6 +1457,13 @@ grep -qx 'LOGIN EMAIL NOT CHANGED' "$D/out" || fail "change-login-email hid the 
 drill_setup
 refused "change-login-email on a server image without the tool" '^STOP: docker could not run /app/change-login-email of firstdorsal/queer-augsburg-server:5e6f7a8b' \
     STUB_TOOL_EXIT=127 login-support change-login-email u-1 neu@example.org
+# Both names of the flag reach the tool as typed: the image decides. One that does not know the
+# name answers with its usage (exit 2), and the step stops.
+drill_setup
+refused "change-login-email with a flag the image does not take" '^STOP: change-login-email refused \(exit 2, its reason above\); nothing was changed$' \
+    STUB_TOOL_EXIT=2 login-support change-login-email u-1 neu@example.org --remove-passkeys
+[ "$(cat "$D/tool-args")" = "$(printf '%q\n' --user u-1 --email neu@example.org --remove-passkeys)" ] ||
+    fail "change-login-email did not hand the tool --remove-passkeys as typed: $(cat "$D/tool-args")"
 for args in "u-1" "u-1 neu@example.org --everything" ""; do
     drill_setup
     # shellcheck disable=SC2086 # the words of each case

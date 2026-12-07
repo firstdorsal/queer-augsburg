@@ -4,6 +4,8 @@
 -- And for the list of an account's own logins: each session gets an id of its own for the API
 -- (public_id, random and UNIQUE) and the device it was made on (three nullable texts, each
 -- with a CHECK).
+-- And for the notice mails: whether a notice is of the account's first second factor
+-- (account_notices.first_second_factor).
 -- Everything here is additive: nullable columns, columns with a default, constraints on new
 -- columns, new enum values, a new table and type, two new functions, and one CHECK of sessions
 -- made wider. The server from before this migration therefore still runs on it, once its row
@@ -167,14 +169,25 @@ CREATE INDEX webauthn_ceremonies_magic_link_token ON webauthn_ceremonies (magic_
 
 -- An Authenticator-App added or removed, every second factor removed by the board, and the
 -- account's codes blocked after too many wrong ones. Nothing in this migration may name these
--- values: Postgres refuses a new enum value inside the transaction that added it. No CHECK
--- needs to: the detail rule of account_notices already demands NULL for every kind that is
--- not a passkey's, and these name nothing. They are the only values here that a server from
--- before this migration cannot read.
+-- values as values of the type: Postgres refuses a new enum value inside the transaction that
+-- added it. No CHECK needs to: the detail rule of account_notices already demands NULL for
+-- every kind that is not a passkey's, and these name nothing. They are the only values here
+-- that a server from before this migration cannot read.
 ALTER TYPE account_notice_kind ADD VALUE 'TotpAdded';
 ALTER TYPE account_notice_kind ADD VALUE 'TotpRemoved';
 ALTER TYPE account_notice_kind ADD VALUE 'SecondFactorsRemoved';
 ALTER TYPE account_notice_kind ADD VALUE 'TotpBlocked';
+
+ALTER TABLE account_notices
+    -- The change gave the account its first second factor: a passkey or an Authenticator-App
+    -- added while it had neither, from which on every login needs the second step. Its mail
+    -- says so, and it goes out at once instead of after the 10 minutes between two notice
+    -- mails: whoever set the factor up can lock the member out until the board removes it. A
+    -- server from before this migration writes false and reads it nowhere. The CHECK compares
+    -- the kind as text, which names no new value of the type.
+    ADD COLUMN first_second_factor boolean NOT NULL DEFAULT false,
+    ADD CONSTRAINT account_notices_first_second_factor_is_an_addition
+        CHECK (NOT first_second_factor OR kind::text IN ('PasskeyAdded', 'TotpAdded'));
 
 -- second factors ---------------------------------------------------------------------------
 

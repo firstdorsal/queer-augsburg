@@ -28,13 +28,13 @@ mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{authenticator, create, next_peer, register, register_start};
 use auth_support::second_factor::{
-    account_with_passkey, authenticator_app, given_passkey, passkey_answer, passkey_step,
+    account_with_passkey, authenticator_app_row, given_passkey, passkey_answer, passkey_step,
     session_without_second_factor, totp_code, verify_call, wrong_code, Factor, STEP_MS,
 };
 use auth_support::store::{
     link, session_of, software_passkey, until_lock_waits, webauthn, MINUTE, T0,
 };
-use auth_support::{revoke_call, told, Answer, AuthTest, Call};
+use auth_support::{holding, revoke_call, sent, told, AuthTest, Call};
 
 const ANNA: &str = "anna@example.org";
 
@@ -61,7 +61,7 @@ async fn link_at(db: &DB, email: &str, at: i64) -> [u8; 32] {
 /// code confirmed two steps before `T0`: its secret.
 async fn account_with_app(db: &DB, email: &str) -> Secret {
     session_of(db, email, T0).await;
-    authenticator_app(db, email, T0).await
+    authenticator_app_row(db, email, T0).await
 }
 
 /// A login with the link and the code `code` at `at`: whether it logged in, or why not.
@@ -94,15 +94,18 @@ async fn link_failures(db: &DB, hash: &[u8; 32]) -> (i32, bool) {
     .unwrap()
 }
 
-/// What a wrong code gets: counted on its link and on the account's app, and whether it was
-/// the one that voided the link or blocked the account's codes.
-const fn rejected(link_voided: bool, codes_blocked: bool) -> Result<(), LoginRefusal> {
+/// What a wrong code gets: counted on its link and on the account's app, whether it was the
+/// one that voided the link, and the account whose codes it blocked, if it did.
+fn rejected(link_voided: bool, blocked_account: Option<&str>) -> Result<(), LoginRefusal> {
     Err(LoginRefusal::SecondFactorRejected {
         link_voided,
-        codes_blocked,
+        blocked_account: blocked_account.map(str::to_string),
     })
 }
-const REJECTED: Result<(), LoginRefusal> = rejected(false, false);
+const REJECTED: Result<(), LoginRefusal> = Err(LoginRefusal::SecondFactorRejected {
+    link_voided: false,
+    blocked_account: None,
+});
 const BLOCKED: Result<(), LoginRefusal> = Err(LoginRefusal::TotpBlocked);
 
 /// Logs every connection of the test's pool in, so that calls released together run together
@@ -133,6 +136,7 @@ async fn the_tenth_wrong_code_in_a_day_blocks_the_accounts_codes_until_the_day_i
     };
     let db = &test.db;
     let secret = account_with_app(db, ANNA).await;
+    let user: String = test.scalar("SELECT _id FROM users").await;
     let confirmed = T0 / STEP_MS - 2;
     assert_eq!(app(db).await, (Some(confirmed), 0, None));
 
@@ -146,7 +150,7 @@ async fn the_tenth_wrong_code_in_a_day_blocks_the_accounts_codes_until_the_day_i
         let hash = if failure <= 5 { &first } else { &second };
         assert_eq!(
             with_code(db, hash, &wrong_code(&secret, at), at).await,
-            rejected(failure == 5, false),
+            rejected(failure == 5, None),
             "failure {failure}"
         );
         assert_eq!(
@@ -172,7 +176,7 @@ async fn the_tenth_wrong_code_in_a_day_blocks_the_accounts_codes_until_the_day_i
     let tenth = link_at(db, ANNA, at).await;
     assert_eq!(
         with_code(db, &tenth, &wrong_code(&secret, at), at).await,
-        rejected(false, true)
+        rejected(false, Some(&user))
     );
     assert_eq!(app(db).await, (used_step, 10, Some(begun)));
     assert_eq!(link_failures(db, &tenth).await, (1, false));
@@ -220,7 +224,7 @@ async fn the_tenth_wrong_code_in_a_day_blocks_the_accounts_codes_until_the_day_i
         let hash = if failure <= 5 { &first } else { &second };
         assert_eq!(
             with_code(db, hash, &wrong_code(&secret, at), at).await,
-            rejected(failure == 10, failure == 10),
+            rejected(failure == 10, (failure == 10).then_some(user.as_str())),
             "failure {failure}"
         );
     }
@@ -278,10 +282,13 @@ async fn of_fifty_wrong_codes_with_one_link_at_once_five_are_counted_and_none_lo
     let (mut wrong_ones, mut voiding, mut void) = (0, 0, 0);
     for one in tries {
         match one.await.unwrap() {
-            REJECTED => wrong_ones += 1,
+            Err(LoginRefusal::SecondFactorRejected {
+                link_voided: false,
+                blocked_account: None,
+            }) => wrong_ones += 1,
             Err(LoginRefusal::SecondFactorRejected {
                 link_voided: true,
-                codes_blocked: false,
+                blocked_account: None,
             }) => voiding += 1,
             Err(LoginRefusal::Link(LinkProblem::Void)) => void += 1,
             other => panic!("{other:?}"),
@@ -348,7 +355,7 @@ async fn a_right_code_racing_the_last_wrong_one_logs_in_or_finds_the_link_void()
                 Err(LoginRefusal::Link(LinkProblem::Void)),
                 Err(LoginRefusal::SecondFactorRejected {
                     link_voided: true,
-                    codes_blocked: false,
+                    blocked_account: None,
                 }),
             ) => {
                 assert_eq!((failures, void, sessions), (5, true, sessions_before));
@@ -568,22 +575,6 @@ async fn a_login_that_finds_an_account_where_it_looked_for_none_asks_for_its_sec
     }
     assert_eq!(test.scalar::<i64>("SELECT count(*) FROM users").await, 2);
     test.drop().await;
-}
-
-/// A request on the test's router, as a task of its own.
-fn sent(test: &AuthTest, call: Call) -> tokio::task::JoinHandle<Answer> {
-    tokio::spawn(call.send(test.router()))
-}
-
-/// A transaction of the test that holds the row `sql` selects, until it is committed.
-async fn holding(test: &AuthTest, sql: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut holder = test.db.pool.begin().await.unwrap();
-    let held = sqlx::query(sqlx::AssertSqlSafe(format!("{sql} FOR UPDATE")))
-        .fetch_all(&mut *holder)
-        .await
-        .unwrap();
-    assert_eq!(held.len(), 1, "{sql}");
-    holder
 }
 
 /// A test of two requests of which one waits for the other: a pool of five, for the
@@ -894,12 +885,12 @@ async fn logging_out_everywhere_and_a_first_passkey_end_the_same_sessions_withou
     test.drop().await;
 }
 
-/// The owner removes an account's passkeys (`change-login-email --remove-passkeys`) while a
-/// login proves one of them: both take the passkeys before the address and the account, so
-/// the change waits for the login instead of deadlocking with it, and the login's session
-/// ends with the passkeys. The login is held at its link, between its locks: it has the
-/// passkeys and the address, and not yet the account. A change that took the account first
-/// would wait for the passkeys with it, and the login could never finish.
+/// The owner removes an account's second factors (`change-login-email
+/// --remove-second-factors`) while a login proves a passkey: both take the passkeys before the
+/// address and the account, so the change waits for the login instead of deadlocking with it,
+/// and the login's session ends with the passkeys. The login is held at its link, between its
+/// locks: it has the passkeys and the address, and not yet the account. A change that took the
+/// account first would wait for the passkeys with it, and the login could never finish.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_the_passkeys_waits_for_a_login_that_proves_one_of_them() {
     let Some(test) = race_test().await else {
@@ -918,7 +909,7 @@ async fn removing_the_passkeys_waits_for_a_login_that_proves_one_of_them() {
         let new_address = test.own_address("neu");
         let change = LoginEmailChange {
             revoke_sessions: false,
-            remove_passkeys: true,
+            remove_second_factors: true,
         };
         tokio::spawn(async move {
             db.change_login_email(&user, &new_address, change, now_ms())

@@ -5,7 +5,8 @@
 <p>Hallo,</p>
 <p>an deinem Konto bei Queer Augsburg wurde Folgendes geändert:</p>
 <ul>{% for change in changes %}<li>{% include "change.html" %}</li>{% endfor %}</ul>
-<p>Warst du das nicht? Melde dich unter <a href="{{ ui_origin }}/login">{{ ui_origin }}/login</a> an, lösche unter <a href="{{ ui_origin }}/ich">{{ ui_origin }}/ich</a> jeden Passkey, den du nicht kennst, und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.</p>
+{% if blocked %}<p>Wegen zu vieler falscher Codes wird bis zu {{ hours }} Stunden lang kein Code aus deiner Authenticator-App angenommen. Prüfe, ob die Uhr deines Telefons richtig geht. Hast du auch einen Passkey eingerichtet, verwende ihn bei der Anmeldung; sonst wende dich an den Vorstand.</p>
+{% endif %}{% if first %}<p>Damit ist für dein Konto ein zweiter Schritt bei der Anmeldung eingerichtet. Ab jetzt braucht jede Anmeldung diesen zweiten Schritt. Warst du das nicht, wende dich an den Vorstand: Nur er kann ihn wieder entfernen. Antworte dazu auf diese E-Mail.</p>{% else %}<p>Warst du das nicht? Melde dich unter <a href="{{ ui_origin }}/login">{{ ui_origin }}/login</a> an, lösche unter <a href="{{ ui_origin }}/ich">{{ ui_origin }}/ich</a> jeden Passkey, den du nicht kennst, entferne dort eine Authenticator-App, die du nicht eingerichtet hast, und wähle „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.</p>{% endif %}
 <p>Mehrere Änderungen kurz nacheinander nennen wir dir in einer E-Mail.</p>
 <p>Queer Augsburg e.V.</p>
 </body>

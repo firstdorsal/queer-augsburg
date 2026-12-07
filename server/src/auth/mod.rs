@@ -66,10 +66,11 @@ pub const MAGIC_LINK_COOLDOWN_MS: i64 = MINUTE_MS;
 pub const MAGIC_LINKS_PER_HOUR: i64 = 5;
 /// Per address over all clients, against mail bombing one mailbox from many clients.
 pub const MAGIC_LINKS_PER_ADDRESS_HOUR: i64 = 20;
-/// A change of an account's second factors (adding a passkey, deleting one) needs a full
-/// login at most this old ([`require_fresh_login`]): a stolen cookie or an unlocked shared
-/// device must not turn into a passkey that outlives "überall abmelden", nor take the
-/// account's second factors away.
+/// A change of an account's second factors (adding or deleting a passkey, setting up or
+/// removing the Authenticator-App) needs a full login at most this old
+/// ([`require_fresh_login`]): a stolen cookie or an unlocked shared device must not turn into
+/// a second factor that outlives "überall abmelden", nor take the account's second factors
+/// away.
 pub const RECENT_LOGIN_MS: i64 = 15 * MINUTE_MS;
 /// A link logs nobody in any more once this many wrong second factors were given with it (a
 /// refused passkey answer, a wrong code): it is void then, and a new one is needed.
@@ -85,11 +86,16 @@ pub const SECOND_FACTOR_FAILURES_PER_LINK: i32 = 5;
 pub const TOTP_FAILURES_PER_WINDOW: i32 = 10;
 /// See [`TOTP_FAILURES_PER_WINDOW`].
 pub const TOTP_FAILURE_WINDOW_MS: i64 = DAY_MS;
+/// The secret of an Authenticator-App that is set up and not confirmed by a code is no second
+/// factor, and is confirmed only within this time of its setup; the hourly purge removes it
+/// after it.
+pub const TOTP_PENDING_MS: i64 = 15 * MINUTE_MS;
 /// Longer than the browser's own timeout (webauthn-rs asks for 300 s).
 pub const CEREMONY_LIFETIME_MS: i64 = 6 * MINUTE_MS;
 pub const MAX_PASSKEYS: i64 = 20;
 pub const MAX_PASSKEY_NAME_CHARS: usize = 64;
-/// How often ended sessions, old links and old account notices are removed.
+/// How often ended sessions, old links, old account notices and Authenticator-Apps whose setup
+/// was not confirmed in time are removed.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often expired ceremonies are removed, account notices that waited go out and the rate
 /// limits forget clients with a full allowance (`housekeeping`). Ceremonies of a minute past
@@ -98,7 +104,11 @@ pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 pub const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60);
 /// At most one notice mail per account and recipient in this time; changes in between wait
 /// and go out together (anyone can make an account, and the notices would be bounded by
-/// nothing but the passkey steps of whoever changes them).
+/// nothing but the steps of whoever changes them). Two changes do not wait, and take what
+/// waits along: the account's first second factor and the block of its codes. Their own
+/// bounds: a block at most once per [`TOTP_FAILURE_WINDOW_MS`], and a first factor needs a
+/// new login by link each time (removing the factor ends the sessions that proved it, and
+/// adding one ended every other), which the caps on links per address bound.
 pub const NOTICE_INTERVAL_MS: i64 = 10 * MINUTE_MS;
 /// After a failed notice mail, the account's notices wait as long as the oldest of them has
 /// waited, at least this long (a mail that always fails is not tried every minute, forever)
@@ -181,7 +191,7 @@ pub struct SessionRef {
     pub created_at: i64,
     pub method: SessionMethod,
     /// What it proved after the mailbox, and when: at its login, or later by registering a
-    /// passkey; `None`: nothing.
+    /// passkey or confirming the Authenticator-App; `None`: nothing.
     pub second_factor: Option<(SecondFactorKind, i64)>,
     /// When it ends unless used again, as of this request (after its slide).
     pub expires_at: i64,
@@ -830,5 +840,6 @@ mod tests {
         assert_eq!(SESSION_ABSOLUTE_MS, 7_776_000_000);
         assert_eq!(MAGIC_LINK_LIFETIME_MS, 600_000);
         assert_eq!(CEREMONY_LIFETIME_MS, 360_000);
+        assert_eq!(TOTP_PENDING_MS, 900_000);
     }
 }

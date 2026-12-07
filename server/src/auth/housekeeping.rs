@@ -1,8 +1,9 @@
 //! The login's work on a timer. Every minute ([`HOUSEKEEPING_INTERVAL`]): expired ceremonies
 //! go, account notices that waited go out, and the rate limits forget clients with a full
 //! allowance again (a scan from many addresses leaves them for a minute at most). Every hour
-//! ([`PURGE_INTERVAL`]): ended sessions, old links and old notices go. Rows become due with
-//! time alone, so a timer is the only way to see them due.
+//! ([`PURGE_INTERVAL`]): ended sessions, old links, old notices and Authenticator-Apps whose
+//! setup no code confirmed in time go. Rows become due with time alone, so a timer is the only
+//! way to see them due.
 //!
 //! A minute's run waits for the database only. Each notice mail goes out in a task of its own
 //! and may take up to the mail transport's timeout (`mail.timeoutSeconds`): awaited in the run,
@@ -127,8 +128,12 @@ pub fn spawn_with(db: Arc<DB>, auth: Arc<AuthContext>, schedule: Schedule) -> [J
             interval.tick().await;
             match every_hour(&db, hour_now()).await {
                 Ok(purged) => println!(
-                    "auth: purged {} sessions, {} links, {} account notices",
-                    purged.sessions, purged.magic_links, purged.notices
+                    "auth: purged {} sessions, {} links, {} account notices, {} unconfirmed \
+                     Authenticator-Apps",
+                    purged.sessions,
+                    purged.magic_links,
+                    purged.notices,
+                    purged.pending_authenticator_apps
                 ),
                 Err(e) => eprintln!("auth: purge failed: {e:#}"),
             }

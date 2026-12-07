@@ -92,7 +92,9 @@ async fn another_accounts_notice_goes_out_while_one_mail_hangs() {
         "the other account was told while the first mail hung"
     );
     let mail = test.mails_to("other@example.org", PASSKEY_ADDED, 1);
-    assert!(mail[0].text.contains("der Passkey „Zwei“ hinzugefügt"));
+    assert!(mail[0]
+        .text
+        .contains("der Passkey „Zwei“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
     assert_eq!(
         mailer.tries("hang@example.org"),
         1,
@@ -717,7 +719,7 @@ async fn passkey_notices_go_out_with_the_mail_budget_used_up() {
     let added = test.mails_to("anna@example.org", PASSKEY_ADDED, 1);
     assert!(added[0]
         .text
-        .contains("der Passkey „Fremdes Handy“ hinzugefügt"));
+        .contains("der Passkey „Fremdes Handy“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
     let list = test
         .call(Call::get("/api/auth/passkeys/").cookie(&anna))
         .await
@@ -770,7 +772,9 @@ async fn a_notice_whose_mail_failed_goes_out_with_the_next_minute() {
         .await;
     assert_eq!(work.notice_mails, 1);
     let mail = test.mails_to("anna@example.org", PASSKEY_ADDED, 1);
-    assert!(mail[0].text.contains("der Passkey „Hintertür“ hinzugefügt"));
+    assert!(mail[0]
+        .text
+        .contains("der Passkey „Hintertür“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
     // And never again.
     let work = housekeeping::every_minute(&test.db, &test.state.auth, now_ms() + 11 * 60_000)
         .await
@@ -824,7 +828,9 @@ async fn a_notice_whose_mail_never_ended_goes_out_once_its_claim_is_old() {
         .await;
     assert_eq!(work.notice_mails, 1);
     let mail = test.mails_to("anna@example.org", PASSKEY_ADDED, 1);
-    assert!(mail[0].text.contains("der Passkey „Hintertür“ hinzugefügt"));
+    assert!(mail[0]
+        .text
+        .contains("der Passkey „Hintertür“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
     test.drop().await;
 }
 
@@ -868,7 +874,9 @@ async fn a_burst_of_passkey_changes_is_one_notice_now_and_one_when_due() {
     let first = notices();
     assert_eq!(first.len(), 1, "the rest of the burst waits");
     assert_eq!(first[0].subject, PASSKEY_ADDED);
-    assert!(first[0].text.contains("der Passkey „Eins“ hinzugefügt"));
+    assert!(first[0]
+        .text
+        .contains("der Passkey „Eins“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
     // Not due yet: nothing goes out.
     let early = backend::auth::housekeeping::every_minute(
         &test.db,
@@ -893,5 +901,140 @@ async fn a_burst_of_passkey_changes_is_one_notice_now_and_one_when_due() {
         assert!(rest.text.contains(line), "{line}: {}", rest.text);
     }
     assert_eq!(notices().len(), 2);
+    test.drop().await;
+}
+
+/// The notice of an account's first second factor and that of a block of its codes are not
+/// held back by the 10 minutes between two notice mails: either makes the account due at once,
+/// and the notices that waited go along. A mail to the recipient that is being sent, or whose
+/// failure waits for its retry, holds them back as it holds back any. Other notices still wait
+/// for the interval. The rows are written here; what writes them is in `tests/auth_totp.rs`.
+#[tokio::test]
+async fn a_first_second_factor_and_a_block_do_not_wait_for_the_interval() {
+    use backend::auth::mail::{AccountChange, NoticeKind};
+    use backend::auth::store::NoticeRetry;
+    use backend::auth::NOTICE_INTERVAL_MS;
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    let (_, user, _) = session_of(db, "n@example.org", T0).await;
+    let notice = |kind: &'static str, first: bool, at: i64| {
+        let user = user.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO account_notices (user_id, kind, changed_at, first_second_factor) \
+                 VALUES ($1, $2::account_notice_kind, $3, $4)",
+            )
+            .bind(&user)
+            .bind(kind)
+            .bind(at)
+            .bind(first)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+    };
+    let due = |at: i64| async move { !db.users_with_due_notices(at).await.unwrap().is_empty() };
+    let changes = |taken: &backend::auth::store::NoticeMail| -> Vec<(AccountChange, bool)> {
+        taken
+            .notices
+            .iter()
+            .map(|notice| (notice.change.clone(), notice.first_second_factor))
+            .collect()
+    };
+    // A notice mail went out at T0.
+    notice("TotpRemoved", false, T0).await;
+    let taken = db.take_account_notices(&user, T0).await.unwrap().unwrap();
+    db.notices_mailed(&taken).await.unwrap();
+
+    // Within the interval a change waits, until the first second factor comes.
+    notice("TotpRemoved", false, T0 + MINUTE).await;
+    assert!(!due(T0 + MINUTE).await);
+    assert_eq!(
+        db.take_account_notices(&user, T0 + MINUTE).await.unwrap(),
+        None
+    );
+    let at = T0 + 2 * MINUTE;
+    notice("TotpAdded", true, at).await;
+    assert!(due(at).await);
+    let claimed = db.take_account_notices(&user, at).await.unwrap().unwrap();
+    assert_eq!(
+        changes(&claimed),
+        [
+            (AccountChange::TotpRemoved, false),
+            (AccountChange::TotpAdded, true)
+        ]
+    );
+
+    // A block while that mail is being sent waits for it, and for the retry of its failure.
+    let at = T0 + 3 * MINUTE - 1;
+    notice("TotpBlocked", false, at).await;
+    assert!(!due(at).await);
+    assert_eq!(db.take_account_notices(&user, at).await.unwrap(), None);
+    let failed = db
+        .notices_failed(&claimed, NoticeRetry::Later)
+        .await
+        .unwrap();
+    assert_eq!(failed.waiting, 2);
+    let retry = claimed.retry_at();
+    assert!(retry > at, "{retry}");
+    assert!(!due(retry - 1).await);
+    assert!(due(retry).await);
+    let taken = db
+        .take_account_notices(&user, retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changes(&taken),
+        [
+            (AccountChange::TotpRemoved, false),
+            (AccountChange::TotpAdded, true),
+            (AccountChange::TotpBlocked, false)
+        ]
+    );
+    db.notices_mailed(&taken).await.unwrap();
+
+    // After that mail, a change waits again; a block does not, and takes it along.
+    notice("TotpRemoved", false, retry + MINUTE).await;
+    assert!(!due(retry + MINUTE).await);
+    notice("TotpBlocked", false, retry + 2 * MINUTE).await;
+    assert!(due(retry + 2 * MINUTE).await);
+    let taken = db
+        .take_account_notices(&user, retry + 2 * MINUTE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changes(&taken),
+        [
+            (AccountChange::TotpRemoved, false),
+            (AccountChange::TotpBlocked, false)
+        ]
+    );
+    db.notices_mailed(&taken).await.unwrap();
+    // And a passkey or app that is no first factor waits for the whole interval.
+    notice("TotpAdded", false, retry + 3 * MINUTE).await;
+    let end = retry + 2 * MINUTE + NOTICE_INTERVAL_MS;
+    assert!(!due(end - 1).await);
+    assert!(due(end).await);
+    let rows: Vec<(NoticeKind, bool)> =
+        sqlx::query_as("SELECT kind, first_second_factor FROM account_notices ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (NoticeKind::TotpRemoved, false),
+            (NoticeKind::TotpRemoved, false),
+            (NoticeKind::TotpAdded, true),
+            (NoticeKind::TotpBlocked, false),
+            (NoticeKind::TotpRemoved, false),
+            (NoticeKind::TotpBlocked, false),
+            (NoticeKind::TotpAdded, false),
+        ]
+    );
     test.drop().await;
 }

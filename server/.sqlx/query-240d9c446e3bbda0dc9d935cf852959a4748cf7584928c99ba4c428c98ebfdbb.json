@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE sessions SET revoked_at = $2\n                WHERE user_id = $1 AND (second_factor IS NOT NULL OR credential_id IS NOT NULL)\n                    AND revoked_at IS NULL\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "240d9c446e3bbda0dc9d935cf852959a4748cf7584928c99ba4c428c98ebfdbb"
+}

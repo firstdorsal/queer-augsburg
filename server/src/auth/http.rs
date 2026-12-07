@@ -1,7 +1,8 @@
 //! What the login's handlers share: the session of the request ([`RequireSession`]), a JSON
 //! body whose rejection is the login's error body ([`AuthJson`]), the rate limit that runs
-//! before any of them ([`rate_limit`]), and the answers that set or remove the cookie. Every
-//! refusal of a route under `/api/auth/` is `{"code", "message"}`.
+//! before any of them ([`rate_limit`]), the answers that set or remove the cookie, and what
+//! the routes of the second factors ask and start alike ([`has_second_factor`], [`notify`]).
+//! Every refusal of a route under `/api/auth/` is `{"code", "message"}`.
 //!
 //! Generic over the router's state: it only needs the login's context and the database
 //! ([`FromRef`]), so this module depends on neither the server's state nor its handlers.
@@ -9,6 +10,7 @@
 use super::cookie::with_cookie;
 use super::cookie::{clearing_cookie, has_session_cookie, session_cookie, session_token_hash};
 use super::error::{internal, AuthError};
+use super::notices::start_notices;
 use super::rate_limit::Limit;
 use super::store::NewSession;
 use super::{now_ms, Auth, AuthContext, Revocation, SessionUser};
@@ -137,5 +139,27 @@ pub fn no_session(auth: &AuthContext, headers: &HeaderMap) -> Response {
         clear_cookie(auth, response)
     } else {
         response
+    }
+}
+
+/// Whether the account has a second factor, which a change of them asks the session's login
+/// to have proven (`require_fresh_login`).
+pub async fn has_second_factor(db: &DB, user_id: &str, route: &str) -> Result<bool, AuthError> {
+    let factors = db
+        .second_factors_of(user_id)
+        .await
+        .map_err(|e| internal(route, e))?;
+    Ok(!factors.is_empty())
+}
+
+/// The notice mail to the login email, unless the account had one in the last 10 minutes:
+/// then the change waits for the next (`auth::notices`), except the account's first second
+/// factor and the block of its codes. The change itself is stored already. The notices are
+/// claimed before the answer, so the next change of the account sees the claim; the mail goes
+/// out in the background, and only a sent one marks them mailed. A failure here is logged and
+/// the housekeeping sends them later.
+pub async fn notify(db: &Arc<DB>, auth: &AuthContext, user_id: &str, now: i64) {
+    if let Err(e) = start_notices(db, auth, user_id, now).await {
+        eprintln!("auth: account notice for {user_id} failed: {e:#}");
     }
 }

@@ -18,7 +18,7 @@ use super::{
     MAGIC_LINK_COOLDOWN_MS, MAGIC_LINK_LIFETIME_MS, MAX_PASSKEYS, NOTICE_CLAIM_MS,
     NOTICE_GIVE_UP_MS, NOTICE_INTERVAL_MS, NOTICE_RETRY_MAX_MS, NOTICE_RETRY_MIN_MS,
     SECOND_FACTOR_FAILURES_PER_LINK, SESSIONS_LISTED, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
-    SESSION_TOUCH_INTERVAL_MS, TOTP_FAILURES_PER_WINDOW, TOTP_FAILURE_WINDOW_MS,
+    SESSION_TOUCH_INTERVAL_MS, TOTP_FAILURES_PER_WINDOW, TOTP_FAILURE_WINDOW_MS, TOTP_PENDING_MS,
 };
 use crate::db::{store_member_data, DB};
 use crate::types::{
@@ -103,7 +103,7 @@ pub enum GivenSecondFactor {
 }
 
 /// Why a link did not log in ([`DB::login_with_magic_link`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginRefusal {
     Link(LinkProblem),
     /// The account has a second factor and none was given. The link stays as it was.
@@ -119,8 +119,8 @@ pub enum LoginRefusal {
         /// It was the link's last one ([`SECOND_FACTOR_FAILURES_PER_LINK`]): the link is void.
         link_voided: bool,
         /// It was the wrong code that blocks the account's codes
-        /// ([`TOTP_FAILURES_PER_WINDOW`]).
-        codes_blocked: bool,
+        /// ([`TOTP_FAILURES_PER_WINDOW`]): that account, whose notice of the block is written.
+        blocked_account: Option<String>,
     },
     /// A code, while the account's codes are blocked ([`TOTP_FAILURES_PER_WINDOW`]): not
     /// looked at and not counted.
@@ -261,12 +261,32 @@ pub struct DeletedPasskey {
     pub revoked_sessions: Vec<i64>,
 }
 
-/// Why no passkey was deleted ([`DB::delete_passkey`]).
+/// Why no passkey or Authenticator-App was deleted ([`DB::delete_passkey`],
+/// [`DB::delete_totp`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteProblem {
-    /// The user has no such passkey.
+    /// The user has no such passkey, or no Authenticator-App that a code confirmed.
     NotFound,
     /// The session that deletes is no login any more: it ended since the request found it.
+    NoLogin,
+}
+
+/// Why the setup of an Authenticator-App was not confirmed
+/// ([`DB::finish_totp_registration`]). Nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpFinishProblem {
+    /// The account has a confirmed Authenticator-App: one per account.
+    Exists,
+    /// No setup waits for its code: none was started, or it was started
+    /// [`TOTP_PENDING_MS`] or longer ago (the hourly purge removes it).
+    NotWaiting,
+    /// The session's login was no full login of the last 15 minutes at the time the setup
+    /// started (`require_fresh_login`).
+    LoginTooOld,
+    /// The code is not the secret's at this time, or of a step that was used.
+    WrongCode,
+    /// The session that confirms is no login any more: it ended since the request found it,
+    /// or the account got its first second factor from another session.
     NoLogin,
 }
 
@@ -276,6 +296,8 @@ pub struct Purged {
     pub sessions: u64,
     pub magic_links: u64,
     pub notices: u64,
+    /// Authenticator-Apps whose setup no code confirmed within [`TOTP_PENDING_MS`].
+    pub pending_authenticator_apps: u64,
 }
 
 /// The account notices of one account and recipient taken for one notice mail
@@ -333,9 +355,9 @@ pub struct FailedNotices {
 pub struct LoginEmailChange {
     /// Ends every session of the account.
     pub revoke_sessions: bool,
-    /// Removes every passkey of the account, and so the sessions whose logins proved one, and
-    /// those that proved no second factor.
-    pub remove_passkeys: bool,
+    /// Removes every second factor of the account, its passkeys and its Authenticator-App,
+    /// and so the sessions that proved one, and those that proved none.
+    pub remove_second_factors: bool,
 }
 
 /// What [`DB::change_login_email`] did.
@@ -348,6 +370,9 @@ pub enum LoginEmailChanged {
         new_email: String,
         sessions_revoked: u64,
         passkeys_removed: u64,
+        /// A confirmed Authenticator-App was removed (one whose setup waited for its code goes
+        /// too, and is not counted: it was no second factor).
+        authenticator_app_removed: bool,
     },
     /// No user with this id; nothing changed.
     NoSuchUser,
@@ -697,12 +722,16 @@ impl DB {
     /// after it are the ones this login must prove, and a session made without one is made
     /// before the account's first factor, which then ends it.
     ///
-    /// The first lock statement locks the passkeys the account has at that moment. One that is
-    /// registered while this login waits for a later lock is locked only when an answer names
-    /// it, after the account's row: out of the order. That deadlocks with a transaction that
-    /// holds that passkey and waits for a lock of this login: another login of the account, a
-    /// delete of that passkey, the owner's change of the login email, the deletion of the
-    /// account. Postgres ends one of the two with an error; nothing is left half done.
+    /// The first lock statements lock the passkeys and the row of the Authenticator-App the
+    /// account has at that moment. A passkey that is registered while this login waits for a
+    /// later lock is locked only when an answer names it, after the account's row: out of the
+    /// order. That deadlocks with a transaction that holds that passkey and waits for a lock of
+    /// this login: another login of the account, a delete of that passkey, the owner's change
+    /// of the login email, the deletion of the account. The app's row has the same gap: one
+    /// that is set up and confirmed while this login waits is written by the judging of a code,
+    /// after the account's row, and deadlocks with its removal ([`Self::delete_totp`]) or the
+    /// owner's change of the login email holding it. Postgres ends one of the two with an
+    /// error (the request answers 500); nothing is left half done.
     pub async fn login_with_magic_link(
         &self,
         webauthn: &Webauthn,
@@ -798,7 +827,7 @@ impl DB {
                         tx.commit().await?;
                         return Ok(Err(LoginRefusal::SecondFactorRejected {
                             link_voided,
-                            codes_blocked,
+                            blocked_account: codes_blocked.then(|| user_id.clone()),
                         }));
                     }
                     Judged::CeremonyInvalid => {
@@ -1044,7 +1073,8 @@ impl DB {
 
     /// Stores a passkey that `session` registered: at most [`MAX_PASSKEYS`] per user (counted
     /// under the user's row lock, so two registrations cannot both take the last place), and
-    /// a credential id once per user.
+    /// a credential id once per user. Its notice says whether it is the account's first second
+    /// factor, which the same lock makes exact.
     ///
     /// The session has proven the passkey by registering it: its row says so from here on,
     /// unless its login proved a second factor already. The account's other sessions that
@@ -1077,7 +1107,8 @@ impl DB {
                 EXISTS (
                     SELECT FROM sessions s
                     WHERE s.id = $2 AND s.user_id = $1 AND session_is_login(s, $3)
-                ) AS "is_login!"
+                ) AS "is_login!",
+                has_second_factor($1) AS "had_second_factor!"
             "#,
             user_id,
             session.id,
@@ -1138,6 +1169,7 @@ impl DB {
                 name: info.name.clone(),
             },
             None,
+            !counted.had_second_factor,
             now,
         )
         .await?;
@@ -1263,6 +1295,7 @@ impl DB {
                 name: name.clone(),
             },
             None,
+            false,
             now,
         )
         .await?;
@@ -1271,6 +1304,250 @@ impl DB {
             name,
             revoked_sessions,
         }))
+    }
+
+    // authenticator app ------------------------------------------------------------------
+
+    /// When the user's Authenticator-App was confirmed by a code, for `GET /api/auth/totp/`;
+    /// `None` if it has none that is confirmed: the condition of `second_factors`, so this is
+    /// a time exactly when the account's second factors name `Totp`.
+    pub async fn totp_confirmed_at(&self, user_id: &str) -> anyhow::Result<Option<i64>> {
+        let confirmed_at = sqlx::query_scalar!(
+            r#"
+            SELECT confirmed_at AS "confirmed_at!" FROM totp_secrets
+            WHERE user_id = $1 AND confirmed_at IS NOT NULL
+            "#,
+            user_id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(confirmed_at)
+    }
+
+    /// Stores `secret` as the user's Authenticator-App that waits for its confirming code, in
+    /// place of one that waits already. `false`, with nothing written, if the user has a
+    /// confirmed one. One statement: of two setups at once the later one's secret is the one
+    /// stored. A secret that is not confirmed is no second factor ([`second_factors`]).
+    pub async fn start_totp_registration(
+        &self,
+        user_id: &str,
+        secret: &totp::Secret,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let stored = sqlx::query_scalar!(
+            r#"
+            INSERT INTO totp_secrets (user_id, secret, created_at) VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO UPDATE
+                SET secret = EXCLUDED.secret, created_at = EXCLUDED.created_at
+                WHERE totp_secrets.confirmed_at IS NULL
+            RETURNING id
+            "#,
+            user_id,
+            &secret.as_bytes()[..],
+            now
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(stored.is_some())
+    }
+
+    /// Confirms the Authenticator-App that waits for its code with `code`, typed in `session`:
+    /// the step of the code is stored as the one last used (`claim_totp_step`), so this code
+    /// logs nobody in, and the app is a second factor from here on.
+    ///
+    /// As a passkey's registration does: the session has proven the app by confirming it,
+    /// unless its login proved a second factor already; the account's other sessions that
+    /// proved none are no logins any more and end here, so their open editors can be closed
+    /// at once; the notice says whether the app is the account's first second factor. A
+    /// session that is no login under the account's row confirms nothing.
+    ///
+    /// `fresh_at` says whether the session's login is a full login of the last 15 minutes at a
+    /// time: it is asked for the time the setup started, as a passkey's registration is asked
+    /// for its ceremony's. The start asked it at that moment; so a setup started in time is
+    /// finished also once the login has turned older, and a session that was too old then
+    /// finishes none. That the session is still a login is asked at the finish's own time.
+    ///
+    /// The locks: the app's row, then the account's row, the order of a login
+    /// ([`Self::change_login_email`]). Under the app's row two confirmations run one after the
+    /// other, and the second finds the app confirmed ([`TotpFinishProblem::Exists`]): one
+    /// notice. For the same reason the claim of the code's step cannot fail here.
+    pub async fn finish_totp_registration(
+        &self,
+        user_id: &str,
+        session: SessionRef,
+        code: &totp::Code,
+        fresh_at: impl FnOnce(i64) -> bool,
+        now: i64,
+    ) -> anyhow::Result<Result<Vec<i64>, TotpFinishProblem>> {
+        let mut tx = self.pool.begin().await?;
+        let app = sqlx::query!(
+            r#"
+            SELECT secret, created_at, confirmed_at, last_used_step FROM totp_secrets
+            WHERE user_id = $1 FOR UPDATE
+            "#,
+            user_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(app) = app else {
+            tx.rollback().await?;
+            return Ok(Err(TotpFinishProblem::NotWaiting));
+        };
+        let problem = if app.confirmed_at.is_some() {
+            Some(TotpFinishProblem::Exists)
+        } else if app.created_at + TOTP_PENDING_MS <= now {
+            Some(TotpFinishProblem::NotWaiting)
+        } else if !fresh_at(app.created_at) {
+            Some(TotpFinishProblem::LoginTooOld)
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            tx.rollback().await?;
+            return Ok(Err(problem));
+        }
+        let secret = totp::Secret::from_stored(&app.secret)
+            .context("a stored secret of an Authenticator-App has another length")?;
+        let Some(step) = totp::verify(&secret, code, now, app.last_used_step) else {
+            tx.rollback().await?;
+            return Ok(Err(TotpFinishProblem::WrongCode));
+        };
+        sqlx::query!("SELECT _id FROM users WHERE _id = $1 FOR UPDATE", user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let checked = sqlx::query!(
+            r#"
+            SELECT EXISTS (
+                    SELECT FROM sessions s
+                    WHERE s.id = $2 AND s.user_id = $1 AND session_is_login(s, $3)
+                ) AS "is_login!",
+                has_second_factor($1) AS "had_second_factor!"
+            "#,
+            user_id,
+            session.id,
+            now
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !checked.is_login {
+            tx.rollback().await?;
+            return Ok(Err(TotpFinishProblem::NoLogin));
+        }
+        anyhow::ensure!(
+            claim_totp_step(&mut tx, user_id, step).await?,
+            "the step of a code was claimed under the row lock of its Authenticator-App"
+        );
+        sqlx::query!(
+            "UPDATE totp_secrets SET confirmed_at = $2 WHERE user_id = $1",
+            user_id,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            r#"
+            UPDATE sessions SET second_factor = 'Totp', second_factor_at = $2
+            WHERE id = $1 AND second_factor IS NULL
+            "#,
+            session.id,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        let revoked_sessions = end_sessions_that_are_no_login(&mut tx, user_id, now).await?;
+        let first = !checked.had_second_factor;
+        add_notice(
+            &mut tx,
+            user_id,
+            &AccountChange::TotpAdded,
+            None,
+            first,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Ok(revoked_sessions))
+    }
+
+    /// Removes the user's confirmed Authenticator-App for `session`, ends the sessions whose
+    /// logins proved it or that confirmed it (`second_factor` 'Totp': a lost phone's sessions
+    /// go with it) and the account's sessions that proved no second factor, and notes the
+    /// change for the notice mail, in one transaction. Returns the sessions it ended.
+    ///
+    /// The shape of [`Self::delete_passkey`], for the same reasons: the app's row first, as a
+    /// login with a code holds it while it checks the code (if the row existed at the login's
+    /// lock statement, [`Self::login_with_magic_link`]), so a login that holds it commits its
+    /// session before the revoking statement takes its snapshot; then the account's row,
+    /// under which the session that removes must still be a login. It names no id that a
+    /// thief would have to know, so that check is what stops a session that ended meanwhile.
+    pub async fn delete_totp(
+        &self,
+        user_id: &str,
+        session: SessionRef,
+        now: i64,
+    ) -> anyhow::Result<Result<Vec<i64>, DeleteProblem>> {
+        let mut tx = self.pool.begin().await?;
+        let locked = sqlx::query_scalar!(
+            r#"
+            SELECT 1 AS "one!" FROM totp_secrets
+            WHERE user_id = $1 AND confirmed_at IS NOT NULL FOR UPDATE
+            "#,
+            user_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            tx.rollback().await?;
+            return Ok(Err(DeleteProblem::NotFound));
+        }
+        sqlx::query!("SELECT _id FROM users WHERE _id = $1 FOR UPDATE", user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let is_login = sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS (
+                SELECT FROM sessions s
+                WHERE s.id = $2 AND s.user_id = $1 AND session_is_login(s, $3)
+            ) AS "is_login!"
+            "#,
+            user_id,
+            session.id,
+            now
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !is_login {
+            tx.rollback().await?;
+            return Ok(Err(DeleteProblem::NoLogin));
+        }
+        let mut revoked_sessions = sqlx::query_scalar!(
+            r#"
+            UPDATE sessions SET revoked_at = $2
+            WHERE user_id = $1 AND second_factor = 'Totp' AND revoked_at IS NULL
+            RETURNING id
+            "#,
+            user_id,
+            now
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        // Before the delete: once the account has no second factor, nothing tells these
+        // sessions from logins.
+        revoked_sessions.extend(end_sessions_that_are_no_login(&mut tx, user_id, now).await?);
+        sqlx::query!("DELETE FROM totp_secrets WHERE user_id = $1", user_id)
+            .execute(&mut *tx)
+            .await?;
+        add_notice(
+            &mut tx,
+            user_id,
+            &AccountChange::TotpRemoved,
+            None,
+            false,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Ok(revoked_sessions))
     }
 
     // second factors ---------------------------------------------------------------------
@@ -1292,9 +1569,12 @@ impl DB {
     /// recipients that are due, the one with the oldest waiting notice comes first; a caller
     /// takes again until `None`. Takers for one account wait for each other (an advisory lock),
     /// so at most one mail per recipient goes out per interval however many changes come at
-    /// once. The rows count as mailed only once the send succeeded ([`Self::notices_mailed`]);
-    /// after a failed one ([`Self::notices_failed`]), or a claim that nobody finished, they are
-    /// taken again, until they are given up.
+    /// once. The interval does not hold back the notice of the account's first second factor
+    /// (`first_second_factor`) nor that of a block of its codes (`TotpBlocked`): such a notice
+    /// makes its recipient due once no mail to it is being sent or waits for its retry, and
+    /// the notices that waited go along. The rows count as mailed only once the send succeeded
+    /// ([`Self::notices_mailed`]); after a failed one ([`Self::notices_failed`]), or a claim
+    /// that nobody finished, they are taken again, until they are given up.
     pub async fn take_account_notices(
         &self,
         user_id: &str,
@@ -1313,13 +1593,19 @@ impl DB {
                 SELECT waiting.to_email FROM account_notices waiting
                 WHERE waiting.user_id = $1 AND waiting.mailed_at IS NULL
                     AND NOT EXISTS (
-                        SELECT FROM account_notices recent
-                        WHERE recent.user_id = $1
-                            AND recent.to_email IS NOT DISTINCT FROM waiting.to_email
-                            AND (recent.mailed_at > $3
-                                OR (recent.mailed_at IS NULL
-                                    AND (recent.claimed_at > $4 OR recent.next_try_at > $2)))
+                        SELECT FROM account_notices busy
+                        WHERE busy.user_id = $1
+                            AND busy.to_email IS NOT DISTINCT FROM waiting.to_email
+                            AND busy.mailed_at IS NULL
+                            AND (busy.claimed_at > $4 OR busy.next_try_at > $2)
                     )
+                    AND (waiting.first_second_factor OR waiting.kind = 'TotpBlocked'
+                        OR NOT EXISTS (
+                            SELECT FROM account_notices recent
+                            WHERE recent.user_id = $1
+                                AND recent.to_email IS NOT DISTINCT FROM waiting.to_email
+                                AND recent.mailed_at > $3
+                        ))
                 ORDER BY waiting.changed_at, waiting.id
                 LIMIT 1
             )
@@ -1327,7 +1613,8 @@ impl DB {
             FROM due
             WHERE n.user_id = $1 AND n.mailed_at IS NULL
                 AND n.to_email IS NOT DISTINCT FROM due.to_email
-            RETURNING n.id, n.kind AS "kind: NoticeKind", n.detail, n.to_email, n.changed_at
+            RETURNING n.id, n.kind AS "kind: NoticeKind", n.detail, n.to_email, n.changed_at,
+                n.first_second_factor
             "#,
             user_id,
             now,
@@ -1359,6 +1646,7 @@ impl DB {
                 Ok(AccountNotice {
                     change,
                     at_ms: row.changed_at,
+                    first_second_factor: row.first_second_factor,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1430,22 +1718,29 @@ impl DB {
         Ok(FailedNotices { given_up, waiting })
     }
 
-    /// The accounts with notices waiting for a recipient whose last notice mail is at least
-    /// [`NOTICE_INTERVAL_MS`] old, none of whose notices is being sent, and whose last failed
-    /// mail is to be tried again ([`NoticeMail::retry_at`]).
+    /// The accounts with notices waiting for a recipient none of whose notices is being sent
+    /// and whose last failed mail is to be tried again ([`NoticeMail::retry_at`]), and whose
+    /// last notice mail is at least [`NOTICE_INTERVAL_MS`] old or which waits with a notice
+    /// the interval does not hold back ([`Self::take_account_notices`]).
     pub async fn users_with_due_notices(&self, now: i64) -> anyhow::Result<Vec<String>> {
         let users = sqlx::query_scalar!(
             r#"
             SELECT DISTINCT waiting.user_id FROM account_notices waiting
             WHERE waiting.mailed_at IS NULL
                 AND NOT EXISTS (
-                    SELECT FROM account_notices recent
-                    WHERE recent.user_id = waiting.user_id
-                        AND recent.to_email IS NOT DISTINCT FROM waiting.to_email
-                        AND (recent.mailed_at > $1
-                            OR (recent.mailed_at IS NULL
-                                AND (recent.claimed_at > $2 OR recent.next_try_at > $3)))
+                    SELECT FROM account_notices busy
+                    WHERE busy.user_id = waiting.user_id
+                        AND busy.to_email IS NOT DISTINCT FROM waiting.to_email
+                        AND busy.mailed_at IS NULL
+                        AND (busy.claimed_at > $2 OR busy.next_try_at > $3)
                 )
+                AND (waiting.first_second_factor OR waiting.kind = 'TotpBlocked'
+                    OR NOT EXISTS (
+                        SELECT FROM account_notices recent
+                        WHERE recent.user_id = waiting.user_id
+                            AND recent.to_email IS NOT DISTINCT FROM waiting.to_email
+                            AND recent.mailed_at > $1
+                    ))
             ORDER BY waiting.user_id
             "#,
             now - NOTICE_INTERVAL_MS,
@@ -1494,13 +1789,13 @@ impl DB {
         Ok((user_id, outcome))
     }
 
-    /// The owner gives an account another login email (`change-login-email`), in one
-    /// transaction: the new address (already parsed by `parse_login_email`), unverified until
-    /// a link to it is opened; links not yet used to the old address expire, so none of them
-    /// makes a new account for it; the old address is told (`account_notices`); and, as
-    /// `change` asks, every session ends and every passkey goes. Sessions end in the database
-    /// only: this runs outside the server, whose open editors notice within their periodic
-    /// check (`EDITOR_CHECK_INTERVAL`).
+    /// The owner gives an account another login email (`change-login-email`), in one transaction:
+    /// the new address (already parsed by `parse_login_email`), unverified until a link to it is
+    /// opened; links not yet used to the old address expire, so none of them makes a new account
+    /// for it; the old address is told (`account_notices`); and, as `change` asks, every session
+    /// ends, and every second factor goes, which the login email and the old address are told of.
+    /// Sessions end in the database only: this runs outside the server, whose open editors notice
+    /// within their periodic check (`EDITOR_CHECK_INTERVAL`).
     ///
     /// The order of the login's locks, which every transaction that takes more than one of
     /// them keeps: the account's passkeys (all of them in the order of their ids) and the row
@@ -1508,9 +1803,10 @@ impl DB {
     /// the rows of links; the account's row; and only under it the rows of the account's
     /// sessions, for every transaction that writes more than one of them. A login by link
     /// takes all of them in this order ([`Self::login_with_magic_link`]). This takes the ones
-    /// it needs in the same order: the passkeys, then the links of the address, each before
-    /// the account's row, and the sessions it ends after it. In another order, a login that
-    /// holds a passkey or a link while this holds the account would deadlock with it.
+    /// it needs in the same order: the passkeys and the Authenticator-App, then the links of
+    /// the address, each before the account's row, and the sessions it ends after it. In
+    /// another order, a login that holds a passkey, the app or a link while this holds the
+    /// account would deadlock with it.
     ///
     /// What writes a session's row without its account's row writes that one row and then
     /// waits for no lock, so nothing waits for it in a circle: a logout, the end of one login
@@ -1527,13 +1823,20 @@ impl DB {
         now: i64,
     ) -> anyhow::Result<LoginEmailChanged> {
         let mut tx = self.pool.begin().await?;
-        // The account's passkeys: the first locks of a login by link, and the lock of a passkey
-        // delete.
+        // The account's passkeys and its Authenticator-App: the first locks of a login by
+        // link, and the first lock of a passkey's delete and of the app's confirmation and
+        // removal.
         sqlx::query!(
             "SELECT 1 AS one FROM webauthn_credentials WHERE user_id = $1 ORDER BY _id FOR UPDATE",
             user_id
         )
         .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "SELECT 1 AS one FROM totp_secrets WHERE user_id = $1 FOR UPDATE",
+            user_id
+        )
+        .fetch_optional(&mut *tx)
         .await?;
         // The links of the address the account has now: the order of a login by link (it locks
         // its link, then takes the account). A login that holds its link finishes first,
@@ -1607,11 +1910,15 @@ impl DB {
         }
         let mut sessions_revoked = 0;
         let mut passkeys_removed = 0;
-        if change.remove_passkeys {
+        let mut authenticator_app_removed = false;
+        if change.remove_second_factors {
+            // The sessions that proved a second factor, and the rows of logins by a passkey
+            // alone that still name theirs.
             sessions_revoked += sqlx::query!(
                 r#"
                 UPDATE sessions SET revoked_at = $2
-                WHERE user_id = $1 AND credential_id IS NOT NULL AND revoked_at IS NULL
+                WHERE user_id = $1 AND (second_factor IS NOT NULL OR credential_id IS NOT NULL)
+                    AND revoked_at IS NULL
                 "#,
                 user_id,
                 now
@@ -1619,25 +1926,37 @@ impl DB {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            // As a passkey delete does: with the last second factor gone, the sessions that
-            // proved none would be logins again.
+            // As a delete of a factor does: with the last second factor gone, the sessions
+            // that proved none would be logins again.
             sessions_revoked += end_sessions_that_are_no_login(&mut tx, user_id, now)
                 .await?
                 .len() as u64;
-            let removed = sqlx::query_scalar!(
-                "DELETE FROM webauthn_credentials WHERE user_id = $1 RETURNING name",
+            passkeys_removed = sqlx::query!(
+                "DELETE FROM webauthn_credentials WHERE user_id = $1",
                 user_id
             )
-            .fetch_all(&mut *tx)
-            .await?;
-            for name in &removed {
-                let change = AccountChange::Passkey {
-                    change: super::mail::PasskeyChange::Removed,
-                    name: name.clone(),
-                };
-                add_notice(&mut tx, user_id, &change, None, now).await?;
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            authenticator_app_removed = sqlx::query_scalar!(
+                r#"
+                DELETE FROM totp_secrets WHERE user_id = $1
+                RETURNING confirmed_at IS NOT NULL AS "confirmed!"
+                "#,
+                user_id
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+            // Told to the login email the account has when the mail goes out, and to the old
+            // address: if the board was misled, that is the member's mailbox.
+            if passkeys_removed > 0 || authenticator_app_removed {
+                let change = AccountChange::SecondFactorsRemoved;
+                add_notice(&mut tx, user_id, &change, None, false, now).await?;
+                if let Some(old) = &old_email {
+                    add_notice(&mut tx, user_id, &change, Some(old), false, now).await?;
+                }
             }
-            passkeys_removed = removed.len() as u64;
         }
         if change.revoke_sessions {
             sessions_revoked += sqlx::query!(
@@ -1655,6 +1974,7 @@ impl DB {
                 user_id,
                 &AccountChange::LoginEmailChanged,
                 Some(old),
+                false,
                 now,
             )
             .await?;
@@ -1665,6 +1985,7 @@ impl DB {
             new_email,
             sessions_revoked,
             passkeys_removed,
+            authenticator_app_removed,
         })
     }
 
@@ -1672,10 +1993,13 @@ impl DB {
 
     /// Removes sessions ended more than [`ENDED_SESSION_RETENTION_MS`](super::ENDED_SESSION_RETENTION_MS)
     /// ago (revoked or idle; the idle expiry is never after the absolute one), links older
-    /// than a day and account notices mailed more than a day ago. Hourly; expired ceremonies
-    /// go every minute ([`Self::purge_ceremonies`]).
+    /// than a day, account notices mailed more than a day ago and Authenticator-Apps whose
+    /// setup no code confirmed within [`TOTP_PENDING_MS`]. Hourly; expired ceremonies go every
+    /// minute ([`Self::purge_ceremonies`]).
     ///
-    /// A session's row that another transaction holds is skipped and goes with the next run.
+    /// A session's row that another transaction holds is skipped and goes with the next run,
+    /// and so is an Authenticator-App's: a confirmation holds it while it waits for the
+    /// account's row.
     /// The statements that end all sessions of an account, and a passkey's delete, which
     /// clears its sessions' `credential_id`, also write rows that ended long ago, under the
     /// account's row and in an order of their own; a purge that waited for one of those rows
@@ -1707,10 +2031,24 @@ impl DB {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        let pending_authenticator_apps = sqlx::query!(
+            r#"
+            DELETE FROM totp_secrets WHERE id IN (
+                SELECT id FROM totp_secrets
+                WHERE confirmed_at IS NULL AND created_at <= $1
+                FOR UPDATE SKIP LOCKED
+            )
+            "#,
+            now - TOTP_PENDING_MS
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(Purged {
             sessions,
             magic_links,
             notices,
+            pending_authenticator_apps,
         })
     }
 
@@ -1885,7 +2223,9 @@ enum Judged {
 }
 
 /// Judges the second factor `given` with the link `link_id` for its account `user_id`, in the
-/// login's transaction, which holds the account's row.
+/// login's transaction, which holds the account's row. A wrong code is counted on the
+/// account's Authenticator-App here, and the one that blocks its codes writes the notice of
+/// the block; the caller commits both with the link's count.
 ///
 /// A passkey's answer counts only for a ceremony that was started for this link (the take
 /// asks for it) and for this account: the answer is verified against the passkeys the
@@ -1962,7 +2302,9 @@ async fn judge_second_factor(
             // that time begins the next count. A right code leaves the count as it is: it
             // ends with its time only, so however often the member logs in, nobody has more
             // wrong codes in that time than the limit. The one that brings the count to the
-            // limit sets the block, and is told so in its answer.
+            // limit sets the block, and is told so in its answer and by the notice written
+            // with it: a blocked code is not counted, so exactly one wrong code reaches the
+            // limit in a time.
             let failures = sqlx::query_scalar!(
                 r#"
                 UPDATE totp_secrets
@@ -1978,9 +2320,11 @@ async fn judge_second_factor(
             )
             .fetch_one(&mut **tx)
             .await?;
-            Ok(Judged::Wrong {
-                codes_blocked: failures >= TOTP_FAILURES_PER_WINDOW,
-            })
+            let codes_blocked = failures >= TOTP_FAILURES_PER_WINDOW;
+            if codes_blocked {
+                add_notice(tx, user_id, &AccountChange::TotpBlocked, None, false, now).await?;
+            }
+            Ok(Judged::Wrong { codes_blocked })
         }
     }
 }
@@ -1991,7 +2335,9 @@ async fn judge_second_factor(
 /// claimed and finds its code used. The row lock of the Authenticator-App does not promise
 /// that: a row made after a login's lock statement is not locked by it. A caller without
 /// the lock of the address relies on the condition: of two that claim one step at the same
-/// time, one changes the row.
+/// time, one changes the row. The confirmation of a setup ([`DB::finish_totp_registration`])
+/// holds the app's row, which exists by then, from before it reads the step, so its claim
+/// cannot fail, which it checks.
 async fn claim_totp_step(tx: &mut PgConnection, user_id: &str, step: i64) -> anyhow::Result<bool> {
     let claimed = sqlx::query!(
         r#"
@@ -2103,23 +2449,28 @@ async fn end_sessions_that_are_no_login(
 
 /// Writes a notice of `change` for the account (to `to_email`, else to its login email when
 /// the mail goes out), in the caller's transaction, so the change and its notice are one.
+/// `first_second_factor`: the change gives the account its first second factor, whose notice
+/// does not wait for the interval ([`DB::take_account_notices`]).
 async fn add_notice(
     tx: &mut PgConnection,
     user_id: &str,
     change: &AccountChange,
     to_email: Option<&str>,
+    first_second_factor: bool,
     now: i64,
 ) -> anyhow::Result<()> {
     let (kind, detail) = change.to_row();
     sqlx::query!(
         r#"
-        INSERT INTO account_notices (user_id, kind, detail, to_email, changed_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO account_notices (user_id, kind, detail, to_email, first_second_factor,
+            changed_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
         "#,
         user_id,
         kind as NoticeKind,
         detail,
         to_email,
+        first_second_factor,
         now
     )
     .execute(&mut *tx)

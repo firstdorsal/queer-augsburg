@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM totp_secrets WHERE user_id = $1\n                RETURNING confirmed_at IS NOT NULL AS \"confirmed!\"\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a835509801bd77c3313332866aaf7f464e6fedab223b722eba30003f2d8c1a49"
+}

@@ -1,6 +1,7 @@
-//! `change-login-email --user <id> --email <address> [--revoke-sessions] [--remove-passkeys]`:
-//! the owner gives an account another login email (`auth::login_email_change`), in the
-//! database of `DATABASE_URL`. Prints the outcome and counts, never an id or an address.
+//! `change-login-email --user <id> --email <address> [--revoke-sessions]
+//! [--remove-second-factors]`: the owner gives an account another login email
+//! (`auth::login_email_change`), in the database of `DATABASE_URL`. Prints the outcome and
+//! counts, never an id, an address or a secret.
 
 #![forbid(unsafe_code)]
 

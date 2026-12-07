@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT 1 AS \"one!\" FROM totp_secrets\n            WHERE user_id = $1 AND confirmed_at IS NOT NULL FOR UPDATE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "one!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b8681d6a60cdcc403321db0cd506b2cdd838b4d1654b3af50f90b8c0d4bb402c"
+}

@@ -532,6 +532,32 @@ pub fn told(revocations: &mut Receiver<Revocation>) -> Vec<Revocation> {
     told
 }
 
+/// A request on the test's router, as a task of its own.
+pub fn sent(test: &AuthTest, call: Call) -> tokio::task::JoinHandle<Answer> {
+    tokio::spawn(call.send(test.router()))
+}
+
+/// A transaction of the test that holds the one row `sql` selects, until it is committed.
+pub async fn holding(test: &AuthTest, sql: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = test.db.pool.begin().await.unwrap();
+    let held = sqlx::query(sqlx::AssertSqlSafe(format!("{sql} FOR UPDATE")))
+        .fetch_all(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1, "{sql}");
+    holder
+}
+
+/// Whether the row of the cookie's session is revoked.
+pub async fn revoked(test: &AuthTest, cookie: &str) -> bool {
+    let hash = backend::auth::tokens::parse_token(cookie).unwrap();
+    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM sessions WHERE token_hash = $1")
+        .bind(&hash[..])
+        .fetch_one(&test.db.pool)
+        .await
+        .unwrap()
+}
+
 /// `POST /api/auth/session_revoke/` for `id`, with the cookie.
 pub fn revoke_call(cookie: &str, id: &str) -> Call {
     Call::post("/api/auth/session_revoke/", serde_json::json!({"id": id})).cookie(cookie)

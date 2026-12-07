@@ -11,9 +11,8 @@ use webauthn_rs::prelude::{CredentialID, PasskeyRegistration, RegisterPublicKeyC
 use crate::{
     auth::{
         error::{internal, AuthError},
-        http::{clear_cookie, no_session, AuthJson, RequireSession},
+        http::{clear_cookie, has_second_factor, no_session, notify, AuthJson, RequireSession},
         ids::{CeremonyId, PasskeyId},
-        notices::start_notices,
         now_ms, passkey_name, require_fresh_login,
         store::{DeleteProblem, RegisterProblem},
         webauthn::{registration_options, CREDENTIAL_ID_LENGTHS},
@@ -31,21 +30,6 @@ const REJECTED: AuthError = AuthError::Code(AuthErrorCode::PasskeyRejected);
 
 fn state_json(state: &impl serde::Serialize, route: &str) -> Result<serde_json::Value, AuthError> {
     serde_json::to_value(state).map_err(|e| internal(route, e))
-}
-
-/// Whether the account has a second factor, which a change of them asks the session's login
-/// to have proven ([`require_fresh_login`]).
-async fn has_second_factor(
-    state: &AppState,
-    user_id: &str,
-    route: &str,
-) -> Result<bool, AuthError> {
-    let factors = state
-        .db
-        .second_factors_of(user_id)
-        .await
-        .map_err(|e| internal(route, e))?;
-    Ok(!factors.is_empty())
 }
 
 #[utoipa::path(
@@ -89,7 +73,7 @@ pub async fn passkey_register_start(
 ) -> Result<Response, AuthError> {
     const ROUTE: &str = "passkey_register_start";
     let (user_id, session) = (user.user_id, user.session);
-    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    let has_factor = has_second_factor(&state.db, &user_id, ROUTE).await?;
     require_fresh_login(&session, has_factor, now_ms())?;
     let Some(profile) = state
         .db
@@ -166,7 +150,7 @@ pub async fn passkey_register_finish(
         .map_err(|e| internal(ROUTE, e))?
         .ok_or(AuthErrorCode::CeremonyInvalid)?;
     // The start checked it; again here, for the time the ceremony was made.
-    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    let has_factor = has_second_factor(&state.db, &user_id, ROUTE).await?;
     require_fresh_login(&session, has_factor, ceremony.created_at)?;
     let ceremony_state: PasskeyRegistration =
         serde_json::from_value(ceremony.state).map_err(|e| internal(ROUTE, e))?;
@@ -194,7 +178,7 @@ pub async fn passkey_register_finish(
     for revoked in &registered.revoked_sessions {
         state.auth.revoke(Revocation::Session(*revoked));
     }
-    notify(&state, &user_id, now).await;
+    notify(&state.db, &state.auth, &user_id, now).await;
     Ok((
         StatusCode::CREATED,
         Json(PasskeyResponseBody {
@@ -263,7 +247,7 @@ pub async fn passkey_delete(
     const ROUTE: &str = "passkey_delete";
     let (user_id, session) = (user.user_id, user.session);
     let now = now_ms();
-    let has_factor = has_second_factor(&state, &user_id, ROUTE).await?;
+    let has_factor = has_second_factor(&state.db, &user_id, ROUTE).await?;
     require_fresh_login(&session, has_factor, now)?;
     let id = PasskeyId::parse(&body.id).ok_or(AuthErrorCode::NotFound)?;
     let deleted = match state
@@ -279,22 +263,11 @@ pub async fn passkey_delete(
     for revoked in &deleted.revoked_sessions {
         state.auth.revoke(Revocation::Session(*revoked));
     }
-    notify(&state, &user_id, now).await;
+    notify(&state.db, &state.auth, &user_id, now).await;
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(if deleted.revoked_sessions.contains(&session.id) {
         clear_cookie(&state.auth, response)
     } else {
         response
     })
-}
-
-/// The notice mail to the login email, unless the account had one in the last 10 minutes:
-/// then the change waits for the next (`auth::notices`). The change itself is stored already.
-/// The notices are claimed before the answer, so the next change of the account sees the
-/// claim; the mail goes out in the background, and only a sent one marks them mailed. A
-/// failure here is logged and the housekeeping sends them later.
-async fn notify(state: &AppState, user_id: &str, now: i64) {
-    if let Err(e) = start_notices(&state.db, &state.auth, user_id, now).await {
-        eprintln!("auth: account notice for {user_id} failed: {e:#}");
-    }
 }

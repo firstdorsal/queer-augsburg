@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (\n                    SELECT FROM sessions s\n                    WHERE s.id = $2 AND s.user_id = $1 AND session_is_login(s, $3)\n                ) AS \"is_login!\",\n                has_second_factor($1) AS \"had_second_factor!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_login!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "had_second_factor!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "2ff4fd009955cbfacb166b7f19e401dc4c63fb4e117e05d69113a75ac3ebc04b"
+}

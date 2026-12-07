@@ -1,9 +1,13 @@
-//! The notice mails about changes to an account: a passkey added or removed (to the login
-//! email), the login email changed by the owner (to the old address). At most one mail per
-//! account and recipient every [`NOTICE_INTERVAL_MS`](super::NOTICE_INTERVAL_MS). Every change
-//! is written with the change itself (`account_notices`); a change while the recipient's last
-//! mail is recent waits, and the housekeeping sends what waited in one mail once the interval
-//! is over. So a burst of changes is one mail.
+//! The notice mails about changes to an account: a passkey or the Authenticator-App added or
+//! removed, every second factor removed by the board, the account's codes blocked after too
+//! many wrong ones (each to the login email), the login email changed by the owner (to the old
+//! address). At most one mail per account and recipient every
+//! [`NOTICE_INTERVAL_MS`](super::NOTICE_INTERVAL_MS). Every change is written with the change
+//! itself (`account_notices`); a change while the recipient's last mail is recent waits, and
+//! the housekeeping sends what waited in one mail once the interval is over. So a burst of
+//! changes is one mail. Two changes do not wait for the interval, and take what waits along:
+//! the account's first second factor (whoever set it up can lock the member out until the
+//! board removes it) and the block of its codes (a member with a wrong clock is told at once).
 //!
 //! A change counts as told only once its mail was sent: the changes are claimed for the mail,
 //! and marked as mailed after the mailer sent it. A send that fails, or runs out of the mail
@@ -27,7 +31,9 @@
 //! housekeeping's other work (the ceremony purge) nor another account's notice.
 //!
 //! The notices never touch the server's mail budget (`rate_limit.rs`): only the account's own
-//! session or the owner causes one, and the interval bounds them per recipient.
+//! session, a wrong code given with its link, or the owner causes one. The interval bounds
+//! them per recipient, the two that do not wait by their own bounds
+//! ([`NOTICE_INTERVAL_MS`](super::NOTICE_INTERVAL_MS)).
 
 use super::mail::{failure_kind, notice_mail};
 use super::store::{NoticeMail, NoticeRetry};
@@ -193,6 +199,7 @@ mod tests {
                     name: "Handy".to_string(),
                 },
                 at_ms: 0,
+                first_second_factor: false,
             }],
             ids: vec![1],
             claimed_at: 0,

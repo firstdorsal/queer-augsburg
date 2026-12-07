@@ -300,8 +300,9 @@ pub struct RateLimitConfig {
     /// Looking at a link, starting its passkey step and using it, together, per client and
     /// minute.
     pub link_uses_per_minute: NonZeroU32,
-    /// Passkey steps of a session (the start and the finish of a registration, renaming,
-    /// deleting), per client and minute.
+    /// Second-factor steps of a session (the start and the finish of a passkey's
+    /// registration, renaming, deleting; the start and the finish of the Authenticator-App's
+    /// setup, removing it), per client and minute.
     pub passkey_steps_per_minute: NonZeroU32,
     /// Each of the three above for a whole IPv6 /48, as a multiple of one client's.
     pub site_factor: NonZeroU32,

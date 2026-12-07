@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            WITH due AS (\n                SELECT waiting.to_email FROM account_notices waiting\n                WHERE waiting.user_id = $1 AND waiting.mailed_at IS NULL\n                    AND NOT EXISTS (\n                        SELECT FROM account_notices recent\n                        WHERE recent.user_id = $1\n                            AND recent.to_email IS NOT DISTINCT FROM waiting.to_email\n                            AND (recent.mailed_at > $3\n                                OR (recent.mailed_at IS NULL\n                                    AND (recent.claimed_at > $4 OR recent.next_try_at > $2)))\n                    )\n                ORDER BY waiting.changed_at, waiting.id\n                LIMIT 1\n            )\n            UPDATE account_notices n SET claimed_at = $2\n            FROM due\n            WHERE n.user_id = $1 AND n.mailed_at IS NULL\n                AND n.to_email IS NOT DISTINCT FROM due.to_email\n            RETURNING n.id, n.kind AS \"kind: NoticeKind\", n.detail, n.to_email, n.changed_at\n            ",
+  "query": "\n            WITH due AS (\n                SELECT waiting.to_email FROM account_notices waiting\n                WHERE waiting.user_id = $1 AND waiting.mailed_at IS NULL\n                    AND NOT EXISTS (\n                        SELECT FROM account_notices busy\n                        WHERE busy.user_id = $1\n                            AND busy.to_email IS NOT DISTINCT FROM waiting.to_email\n                            AND busy.mailed_at IS NULL\n                            AND (busy.claimed_at > $4 OR busy.next_try_at > $2)\n                    )\n                    AND (waiting.first_second_factor OR waiting.kind = 'TotpBlocked'\n                        OR NOT EXISTS (\n                            SELECT FROM account_notices recent\n                            WHERE recent.user_id = $1\n                                AND recent.to_email IS NOT DISTINCT FROM waiting.to_email\n                                AND recent.mailed_at > $3\n                        ))\n                ORDER BY waiting.changed_at, waiting.id\n                LIMIT 1\n            )\n            UPDATE account_notices n SET claimed_at = $2\n            FROM due\n            WHERE n.user_id = $1 AND n.mailed_at IS NULL\n                AND n.to_email IS NOT DISTINCT FROM due.to_email\n            RETURNING n.id, n.kind AS \"kind: NoticeKind\", n.detail, n.to_email, n.changed_at,\n                n.first_second_factor\n            ",
   "describe": {
     "columns": [
       {
@@ -72,6 +72,17 @@
             "name": "changed_at"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "first_second_factor",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "account_notices",
+            "name": "first_second_factor"
+          }
+        }
       }
     ],
     "parameters": {
@@ -87,8 +98,9 @@
       false,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "6004461386b08778a713459f938fb158df543d212389a868e03b7d7c18f7932d"
+  "hash": "d33e99198b437bf7b5e02ec573b8bcaf4f17d5b24201010d06969e1cd9f3f037"
 }

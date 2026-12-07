@@ -24,7 +24,7 @@ mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{authenticator, next_peer, register};
 use auth_support::second_factor::{
-    authenticator_app, passkey_step, session_without_second_factor, verify_call, Factor,
+    authenticator_app_row, passkey_step, session_without_second_factor, verify_call, Factor,
 };
 use auth_support::{eventually, revoke_call, AuthTest, Call, COOKIE, UI_ORIGIN};
 
@@ -595,7 +595,7 @@ async fn ending_a_login_by_its_id_closes_its_editors_and_no_others() {
     // The account gains an Authenticator-App by SQL, which pushes nothing: the tablet's
     // session, which proved no second factor, is live and no login, and its editor is still
     // open. Its id, from a session that proves the app, names no login either.
-    let secret = authenticator_app(&test.db, "anna@example.org", backend::auth::now_ms()).await;
+    let secret = authenticator_app_row(&test.db, "anna@example.org", backend::auth::now_ms()).await;
     let proven = test
         .login_by_link_with("anna@example.org", Factor::Totp(&secret))
         .await;

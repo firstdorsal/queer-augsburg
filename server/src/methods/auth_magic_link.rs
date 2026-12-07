@@ -15,7 +15,7 @@ use crate::{
         device::device_from_headers,
         email::parse_login_email,
         error::{internal, AuthError},
-        http::{logged_in, AuthJson},
+        http::{logged_in, notify, AuthJson},
         ids::CeremonyId,
         mail::magic_link_mail,
         now_ms,
@@ -53,8 +53,8 @@ fn login_refusal(refusal: LoginRefusal) -> AuthError {
         // of a link it voided must offer a new link, and a block of the codes is named.
         LoginRefusal::SecondFactorRejected {
             link_voided,
-            codes_blocked,
-        } => match (link_voided, codes_blocked) {
+            blocked_account,
+        } => match (link_voided, blocked_account.is_some()) {
             (link_void, true) => AuthError::TotpBlocked { link_void },
             (true, false) => AuthErrorCode::LinkVoid.into(),
             (false, false) => AuthErrorCode::SecondFactorRejected.into(),
@@ -206,8 +206,8 @@ pub async fn passkey_second_factor_start(
 /// that is the link's last (`SECOND_FACTOR_FAILURES_PER_LINK`) voids the link and is answered
 /// as every later use of it is (410 `link_void`). A wrong code is also counted on the
 /// account's Authenticator-App: the one that blocks its codes says so in its message, as
-/// every code given during the block does. An account without a second factor is logged in
-/// by the link alone, whatever else the request gives.
+/// every code given during the block does, and the login email is told at once. An account
+/// without a second factor is logged in by the link alone, whatever else the request gives.
 #[utoipa::path(
     post,
     path = "/api/auth/magic_link_verify/",
@@ -251,7 +251,8 @@ pub async fn magic_link_verify(
     // that is no login, which the request's session lookup would not find.
     let replaced = session_token_hash(&headers, state.auth.secure_cookie());
     let device = device_from_headers(&headers);
-    let login = state
+    let now = now_ms();
+    let login = match state
         .db
         .login_with_magic_link(
             state.auth.webauthn(),
@@ -259,11 +260,25 @@ pub async fn magic_link_verify(
             given.as_ref(),
             device,
             replaced.as_ref(),
-            now_ms(),
+            now,
         )
         .await
         .map_err(|e| internal("magic_link_verify", e))?
-        .map_err(login_refusal)?;
+    {
+        Ok(login) => login,
+        Err(refusal) => {
+            // The wrong code that blocked the account's codes wrote the block's notice, which
+            // no interval holds back: it goes out with this answer.
+            if let LoginRefusal::SecondFactorRejected {
+                blocked_account: Some(user_id),
+                ..
+            } = &refusal
+            {
+                notify(&state.db, &state.auth, user_id, now).await;
+            }
+            return Err(login_refusal(refusal));
+        }
+    };
     let body = Json(MagicLinkVerifyResponseBody {
         redirect_to: login.redirect_to,
         created: login.session.created,

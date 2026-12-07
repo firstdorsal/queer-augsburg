@@ -43,6 +43,12 @@ impl Secret {
     pub fn as_bytes(&self) -> &[u8; SECRET_BYTES] {
         &self.0
     }
+
+    /// The secret as a member types it into an app that cannot read the QR code: base32
+    /// (RFC 4648) without padding, as [`otpauth_url`] carries it.
+    pub fn base32(&self) -> String {
+        totp_rs::Secret::from(self.0).to_base32()
+    }
 }
 
 impl fmt::Debug for Secret {
@@ -585,6 +591,22 @@ mod tests {
         let secret = new_secret();
         let read = read_back(&otpauth_url(&secret, "anna@example.org").unwrap());
         assert_eq!(read.secret().as_bytes(), secret.as_bytes());
+    }
+
+    /// The key as text is the URL's `secret`, which an app reads back to the same bytes.
+    #[test]
+    fn the_key_as_text_is_the_secret_of_the_url() {
+        assert_eq!(RFC_SECRET.base32(), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        for secret in [RFC_SECRET, new_secret(), Secret([0; SECRET_BYTES])] {
+            let text = secret.base32();
+            assert_eq!(text.len(), 32);
+            assert!(text
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte)));
+            let url = otpauth_url(&secret, "anna@example.org").unwrap();
+            assert!(url.contains(&format!("?secret={text}&")), "{url}");
+            assert_eq!(read_back(&url).secret().as_bytes(), secret.as_bytes());
+        }
     }
 
     #[test]

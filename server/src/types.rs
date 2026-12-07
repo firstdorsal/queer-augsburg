@@ -1253,6 +1253,9 @@ pub enum AuthErrorCode {
     /// `POST /api/auth/session_revoke/`: the id names none of the caller's logins. It is
     /// unknown, another account's, or of a session that has ended or is no login.
     SessionNotFound,
+    /// The account has an Authenticator-App that a code confirmed: one per account, so a new
+    /// one is set up only after it is removed.
+    TotpExists,
 }
 
 /// Error body of every route under `/api/auth/` and of the origin guard. `message` is German
@@ -1589,9 +1592,9 @@ pub struct SessionResponseBody {
     /// The login email; `null` only if it was removed by hand after the login.
     pub email: Option<String>,
     pub method: SessionMethod,
-    /// What the session proved after the mailbox, at its login or by registering a passkey
-    /// later; `null`: nothing, which is a login while the account has no second factor, and
-    /// for the dev login.
+    /// What the session proved after the mailbox, at its login or later by registering a
+    /// passkey or confirming the Authenticator-App; `null`: nothing, which is a login while
+    /// the account has no second factor, and for the dev login.
     pub second_factor: Option<SecondFactorKind>,
     #[ts(type = "number")]
     pub created_at: i64,
@@ -1655,9 +1658,9 @@ pub struct SessionInfo {
     pub last_seen_at: i64,
     /// `Passkey` only on a session from before the second factor.
     pub method: SessionMethod,
-    /// What the session proved after the mailbox, at its login or by registering a passkey
-    /// later; `null`: nothing, which is a login while the account has no second factor, and
-    /// for the dev login.
+    /// What the session proved after the mailbox, at its login or later by registering a
+    /// passkey or confirming the Authenticator-App; `null`: nothing, which is a login while
+    /// the account has no second factor, and for the dev login.
     pub second_factor: Option<SecondFactorKind>,
     pub device: SessionDevice,
 }
@@ -1720,6 +1723,40 @@ pub struct PasskeyRenameRequestBody {
 #[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
 pub struct PasskeyDeleteRequestBody {
     pub id: String,
+}
+
+/// `GET /api/auth/totp/`: the account's Authenticator-App.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct TotpResponseBody {
+    /// When a code confirmed its setup; `null` without one that is confirmed (a setup that
+    /// waits for its code is none).
+    #[ts(type = "number | null")]
+    pub confirmed_at: Option<i64>,
+}
+
+/// The start of the setup of an Authenticator-App: its secret, which a code from the app
+/// confirms (`POST /api/auth/totp_register_finish/`) within 15 minutes. The one answer of
+/// the server that holds a secret, so it derives no `Debug`: nothing prints it.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Serialize)]
+pub struct TotpRegisterStartResponseBody {
+    /// The key as a member types it into an app: base32 (RFC 4648), 32 characters, without
+    /// padding.
+    pub secret: String,
+    /// `otpauth://totp/…`, for the QR code: the same key, the site's name as issuer and the
+    /// login email as the account's name.
+    pub otpauth_url: String,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct TotpRegisterFinishRequestBody {
+    /// The code the app shows: six digits, spaces are ignored.
+    pub code: String,
 }
 
 #[derive(TS, ToSchema)]

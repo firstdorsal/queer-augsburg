@@ -1522,14 +1522,16 @@ timing does not tell whether the address has an account. A link to an account's 
 takes from the budget like any other, so the budget ends up the same whoever was asked for
 (anyone can watch it through a mailbox of their own), but it is never held back by it (a
 stranger must not be able to lock every member out with it); the account notices do not touch
-the budget. Both are bounded per account:
-links by the per-address caps (one link a minute and five an hour per address and client, an
-IPv6 /48 counting as one client, twenty an hour per address), notices by one mail per account
-and recipient every 10 minutes (changes in between go out together in the next, from the
-server's minute timer). Anyone can make accounts, so their number bounds nothing; what is left
-is the per-client limits, e.g. up to 600 link mails an hour from one IPv4 client into mailboxes
-it made accounts for. A budget of their own for account mails would stop that, but a stranger who
-knows members' addresses could use it up and lock them out; the owner keeps this trade-off.
+the budget. Both are bounded per account: links by the per-address caps (one link a minute and five
+an hour per address and client, an IPv6 /48 counting as one client, twenty an hour per address),
+notices by one mail per account and recipient every 10 minutes (changes in between go out together
+in the next, from the server's minute timer). Two notices do not wait and take what waits along: the
+account's first second factor, which needs a new login by link each time and so falls under the link
+caps, and the block of its Authenticator-App's codes, at most once in 24 hours. Anyone can make
+accounts, so their number bounds nothing; what is left is the per-client limits, e.g. up to 600 link
+mails an hour from one IPv4 client into mailboxes it made accounts for. A budget of their own for
+account mails would stop that, but a stranger who knows members' addresses could use it up and lock
+them out; the owner keeps this trade-off.
 Saving member data ("Meine Daten") sends a confirmation to the account's **login email**, never
 to the contact address in the form, at most `auth.limits.memberMailsPerHour` (default 6) an
 hour per account and per client; past that the data is saved without a mail, so a member who
@@ -1799,7 +1801,9 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
         so further changes within them come together up to about 11 minutes later (the
         server's minute timer), one change as "Neuer Passkey …" or "Passkey … entfernt",
         several as "Passkeys deines Kontos bei Queer Augsburg geändert" naming each. A second
-        mail that comes only then is no failure.
+        mail that comes only then is no failure. Not held back: the account's first second
+        factor (the first passkey, or the first Authenticator-App) and the block of its codes
+        after too many wrong ones, which take what waits along.
     -   Open a document in one browser, "Überall abmelden" in another: the editor says
         "Bitte melde dich neu an" within a second.
     -   A browser still on the old bundle shows "logged out", and its "Login" lands on
@@ -1959,7 +1963,8 @@ login, passkey handle). The migration of the second factor, only when it was app
 parked by then, by the same "Going back" step 1 or by an earlier one): its functions, that
 table with the keys of the Authenticator-Apps, and its type; its columns go with migration 2's
 tables (of `sessions`: the second factor, the id for the API and the device of the login, with
-their constraints). Anything else that depends on them fails the whole transaction.
+their constraints; of `account_notices`: whether a notice is of the account's first second
+factor). Anything else that depends on them fails the whole transaction.
 Afterwards the schema is the one of `0001` alone. It counts what it drops and
 notes `$W/abandoned` (after which "Forward again" and the cleanup of "After the window"
 refuse). Then it removes `/backup/own-auth` from the backup volume and says so: the dump of
@@ -2042,20 +2047,25 @@ prints addresses (contact addresses, to your terminal):
     that is decided no step deletes such an account, and the request goes to the board. The
     user id comes from `login-support account <address>`.
 -   `bash deployment/own-auth/on-turing.sh login-support change-login-email <user id> <address>
-    [--revoke-sessions] [--remove-passkeys]`: gives the account another login email, or its
-    first one. Runs `change-login-email` of the server image `qa-server` runs (it ships in
-    `server/Dockerfile`, so it always matches the schema) as a one-off container:
+    [--revoke-sessions] [--remove-second-factors | --remove-passkeys]`: gives the account another
+    login email, or its first one. Runs `change-login-email` of the server image `qa-server` runs
+    (it ships in `server/Dockerfile`, so it always matches the schema) as a one-off container:
     `docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email
-    firstdorsal/queer-augsburg-server:<tag> --user <user id> --email <address> […]`, with
-    `qa_app`'s database URL in the environment, never on the command line. The new address is
-    unverified until the first link to it, links not yet used to the old address expire, and
-    the old address gets a mail that the login email changed (from the server's next minute).
-    `--revoke-sessions` ends every session; `--remove-passkeys` deletes every passkey, the
-    sessions whose logins proved one and those that proved no second factor: both for an
-    address someone else may control. It prints
-    `LOGIN EMAIL CHANGED sessions_revoked=<n> passkeys_removed=<n> old_address_told=<yes|no …>`
-    or `LOGIN EMAIL UNCHANGED …`; an address another account has, one that cannot receive our
-    mail and an unknown user stop the step with nothing changed.
+    firstdorsal/queer-augsburg-server:<tag> --user <user id> --email <address> […]`, with `qa_app`'s
+    database URL in the environment, never on the command line. The new address is unverified until
+    the first link to it, links not yet used to the old address expire, and the old address gets a
+    mail that the login email changed (from the server's next minute). `--revoke-sessions` ends
+    every session; `--remove-second-factors` deletes every passkey and the Authenticator-App, the
+    sessions that proved one and those that proved no second factor, and the new and the old address
+    get a mail that the board removed them: both for an address someone else may control. The step
+    hands each flag to the tool as typed, and the image decides: one with the Authenticator-App
+    takes `--remove-second-factors` and refuses `--remove-passkeys` (exit 2, the step stops with
+    "refused"); one from before it, which `qa-server` runs during a way back to release `3fff8c39`,
+    takes `--remove-passkeys` (it removes the passkeys only) and refuses the other. It prints `LOGIN
+    EMAIL CHANGED sessions_revoked=<n> passkeys_removed=<n> authenticator_app_removed=<yes|no>
+    old_address_told=<yes|no …>` (never an address or a secret) or `LOGIN EMAIL UNCHANGED …`; an
+    address another account has, one that cannot receive our mail and an unknown user stop the step
+    with nothing changed.
 
 **"The link does not arrive"**, in this order: `login-support account <address>` shows whether
 there is an account (none: the member logs in with another address than the one asked for, or

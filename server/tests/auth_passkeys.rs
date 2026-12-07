@@ -74,7 +74,9 @@ async fn register_and_list() {
         "Neuer Passkey für dein Konto bei Queer Augsburg"
     );
     assert_eq!(mails[1].to, "anna@example.org");
-    assert!(mails[1].text.contains("der Passkey „Handy“ hinzugefügt"));
+    assert!(mails[1]
+        .text
+        .contains("der Passkey „Handy“ als zweiter Schritt bei der Anmeldung hinzugefügt"));
 
     let list = test
         .call(Call::get("/api/auth/passkeys/").cookie(&cookie))

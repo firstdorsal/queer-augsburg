@@ -1,0 +1,13 @@
+Hallo,
+
+{% match what %}{% when SecondFactorWhat::TotpAdded %}zu deinem Konto bei Queer Augsburg wurde am {{ date }} um {{ time }} Uhr eine Authenticator-App als zweiter Schritt bei der Anmeldung eingerichtet.
+
+{% if first %}Ab jetzt braucht jede Anmeldung diesen zweiten Schritt. Warst du das nicht, wende dich an den Vorstand: Nur er kann ihn wieder entfernen. Antworte dazu auf diese E-Mail.{% else %}Warst du das nicht? Melde dich unter {{ ui_origin }}/login an, entferne die Authenticator-App unter {{ ui_origin }}/ich und wähle dort „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.{% endif %}{% when SecondFactorWhat::TotpRemoved %}von deinem Konto bei Queer Augsburg wurde am {{ date }} um {{ time }} Uhr die Authenticator-App entfernt.
+
+Warst du das nicht? Melde dich unter {{ ui_origin }}/login an und wähle unter {{ ui_origin }}/ich „Überall abmelden“. Antworte auf diese E-Mail, wenn du Hilfe brauchst.{% when SecondFactorWhat::SecondFactorsRemoved %}der Vorstand hat am {{ date }} um {{ time }} Uhr den zweiten Schritt bei der Anmeldung entfernt, den du für dein Konto bei Queer Augsburg eingerichtet hattest. Bis du unter {{ ui_origin }}/ich wieder einen einrichtest, meldest du dich allein mit dem Link aus der E-Mail an.
+
+Hast du das nicht beim Vorstand beantragt? Dann antworte bitte auf diese E-Mail.{% when SecondFactorWhat::TotpBlocked %}für dein Konto bei Queer Augsburg wurde am {{ date }} um {{ time }} Uhr zum {{ failures }}. Mal innerhalb von {{ hours }} Stunden ein falscher Code aus der Authenticator-App eingegeben. Deshalb wird bis zu {{ hours }} Stunden lang kein Code aus deiner Authenticator-App angenommen.
+
+Prüfe, ob die Uhr deines Telefons richtig geht. Hast du auch einen Passkey eingerichtet, verwende ihn bei der Anmeldung; sonst wende dich an den Vorstand: Antworte dazu auf diese E-Mail.{% endmatch %}
+
+Queer Augsburg e.V.
