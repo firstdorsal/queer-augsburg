@@ -7,6 +7,7 @@
 //! session that proved a second factor if its account has one), and a request moves a session
 //! on with `slide_session`.
 
+use super::device::{Browser, Device, Os};
 use super::ids::{CeremonyId, PasskeyId};
 use super::mail::{AccountChange, AccountNotice, NoticeKind};
 use super::tokens::{new_token, Token};
@@ -16,12 +17,13 @@ use super::{
     SessionRef, HOUR_MS, MAGIC_LINKS_PER_ADDRESS_HOUR, MAGIC_LINKS_PER_HOUR,
     MAGIC_LINK_COOLDOWN_MS, MAGIC_LINK_LIFETIME_MS, MAX_PASSKEYS, NOTICE_CLAIM_MS,
     NOTICE_GIVE_UP_MS, NOTICE_INTERVAL_MS, NOTICE_RETRY_MAX_MS, NOTICE_RETRY_MIN_MS,
-    SECOND_FACTOR_FAILURES_PER_LINK, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
+    SECOND_FACTOR_FAILURES_PER_LINK, SESSIONS_LISTED, SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
     SESSION_TOUCH_INTERVAL_MS, TOTP_FAILURES_PER_WINDOW, TOTP_FAILURE_WINDOW_MS,
 };
 use crate::db::{store_member_data, DB};
 use crate::types::{
-    AdminCreateMemberLoginEmail, PasskeyInfo, SecondFactorKind, SessionMethod, SubmittedMember,
+    AdminCreateMemberLoginEmail, DeviceKind, PasskeyInfo, SecondFactorKind, SessionInfo,
+    SessionMethod, SubmittedMember,
 };
 use crate::utils::generate_id;
 use anyhow::Context;
@@ -439,6 +441,90 @@ impl DB {
         Ok(revoked)
     }
 
+    /// The user's sessions that are logins (SQL `session_is_login`) for
+    /// `GET /api/auth/sessions/`: the one of the request, `current`, and beside it the most
+    /// recently active ones, [`SESSIONS_LISTED`] in all; most recent activity first, of
+    /// equally recent ones the newest login first. `None` if `current` is not among the
+    /// user's logins any more: it ended since the request found it.
+    pub async fn sessions_of(
+        &self,
+        user_id: &str,
+        current: SessionRef,
+        now: i64,
+    ) -> anyhow::Result<Option<Vec<SessionInfo>>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT listed.id, listed.public_id, listed.created_at, listed.last_seen_at,
+                listed.method AS "method: SessionMethod",
+                listed.second_factor AS "second_factor: SecondFactorKind",
+                listed.device_browser, listed.device_os, listed.device_kind
+            FROM (
+                SELECT s.id, s.public_id, s.created_at, s.last_seen_at, s.method,
+                    s.second_factor, s.device_browser, s.device_os, s.device_kind
+                FROM sessions s
+                WHERE s.user_id = $1 AND session_is_login(s, $2)
+                ORDER BY (s.id = $3) DESC, s.last_seen_at DESC, s.created_at DESC, s.id DESC
+                LIMIT $4
+            ) listed
+            ORDER BY listed.last_seen_at DESC, listed.created_at DESC, listed.id DESC
+            "#,
+            user_id,
+            now,
+            current.id,
+            SESSIONS_LISTED,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if !rows.iter().any(|row| row.id == current.id) {
+            return Ok(None);
+        }
+        let sessions = rows
+            .into_iter()
+            .map(|row| SessionInfo {
+                id: row.public_id.to_string(),
+                current: row.id == current.id,
+                created_at: row.created_at,
+                last_seen_at: row.last_seen_at,
+                method: row.method,
+                second_factor: row.second_factor,
+                device: Device::from_stored(
+                    row.device_browser.as_deref(),
+                    row.device_os.as_deref(),
+                    row.device_kind.as_deref(),
+                )
+                .into(),
+            })
+            .collect();
+        Ok(Some(sessions))
+    }
+
+    /// Ends the one of the user's logins (SQL `session_is_login`) that the API names
+    /// `public_id` (`POST /api/auth/session_revoke/`). Returns the session's id, for its
+    /// open editors to be closed; `None`, with nothing written, if no login of the user has
+    /// that id: it is unknown, another account's, or of a session that has ended or is no
+    /// login. One statement on one row, so it needs no lock on the account's row
+    /// ([`Self::change_login_email`] has the order).
+    pub async fn revoke_own_session(
+        &self,
+        user_id: &str,
+        public_id: Uuid,
+        now: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        let revoked = sqlx::query_scalar!(
+            r#"
+            UPDATE sessions s SET revoked_at = $3
+            WHERE s.public_id = $1 AND s.user_id = $2 AND session_is_login(s, $3)
+            RETURNING s.id
+            "#,
+            public_id,
+            user_id,
+            now
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(revoked)
+    }
+
     /// The periodic check of an open editor: the session is still a login (SQL
     /// `session_is_login`) and the user's, and the user may still edit. Slides the session
     /// like a request does, so an open editor keeps it alive; a session that is no login is
@@ -589,8 +675,9 @@ impl DB {
     }
 
     /// Uses a link up and logs its address in, in one transaction: exactly one of concurrent
-    /// uses wins. The account is found by the address or created; the session of the cookie
-    /// the request came with (`replaced`, the cookie's token hash) is ended. An account that
+    /// uses wins. The account is found by the address or created; its session keeps `device`,
+    /// the device of the request; the session of the cookie the request came with
+    /// (`replaced`, the cookie's token hash) is ended. An account that
     /// has a second factor is logged in only with `given`, which must prove one of them; for
     /// an account without one, `given` is not looked at.
     ///
@@ -621,6 +708,7 @@ impl DB {
         webauthn: &Webauthn,
         token_hash: &[u8; 32],
         given: Option<&GivenSecondFactor>,
+        device: Device,
         replaced: Option<&[u8; 32]>,
         now: i64,
     ) -> anyhow::Result<Result<LinkLogin, LoginRefusal>> {
@@ -756,7 +844,8 @@ impl DB {
             }
         }
         let proof = Proof::Link { second_factor };
-        let session = start_session(&mut tx, &user_id, created, proof, replaced, now).await?;
+        let session =
+            start_session(&mut tx, &user_id, created, proof, device, replaced, now).await?;
         tx.commit().await?;
         Ok(Ok(LinkLogin {
             session,
@@ -841,12 +930,14 @@ impl DB {
 
     /// `POST /api/auth/dev_login/`: what a used link does, for any address, without a link:
     /// the account of `email` found or created (verifying the address), a session of the dev
-    /// login, and the session of the request's cookie (`replaced`, its token hash) ended.
+    /// login that keeps `device`, the device of the request, and the session of the request's
+    /// cookie (`replaced`, its token hash) ended.
     /// `None` where a link would be refused with [`LinkProblem::AccountNeedsBoard`]; nothing
     /// was written then.
     pub async fn dev_login(
         &self,
         email: &str,
+        device: Device,
         replaced: Option<&[u8; 32]>,
         now: i64,
     ) -> anyhow::Result<Option<NewSession>> {
@@ -855,7 +946,9 @@ impl DB {
             tx.rollback().await?;
             return Ok(None);
         };
-        let session = start_session(&mut tx, &user_id, created, Proof::Dev, replaced, now).await?;
+        let proof = Proof::Dev;
+        let session =
+            start_session(&mut tx, &user_id, created, proof, device, replaced, now).await?;
         tx.commit().await?;
         Ok(Some(session))
     }
@@ -1420,9 +1513,10 @@ impl DB {
     /// holds a passkey or a link while this holds the account would deadlock with it.
     ///
     /// What writes a session's row without its account's row writes that one row and then
-    /// waits for no lock, so nothing waits for it in a circle: a logout and the slide of a
-    /// request, each a statement of its own, and a login that ends the session of its
-    /// request's cookie, which can be another account's, as the last row it waits for. The
+    /// waits for no lock, so nothing waits for it in a circle: a logout, the end of one login
+    /// by its id ([`Self::revoke_own_session`]) and the slide of a request, each a statement
+    /// of its own, and a login that ends the session of its request's cookie, which can be
+    /// another account's, as the last row it waits for. The
     /// hourly purge deletes rows of many accounts in one statement and waits for none of
     /// them: it leaves a row somebody holds to its next run ([`Self::purge_auth`]).
     pub async fn change_login_email(
@@ -2133,13 +2227,15 @@ async fn upsert_account(
 /// The session of a login: the session of the request's cookie (`replaced`, the cookie's
 /// token hash) ended, whatever it is worth as a login, and the new session stored with its
 /// `proof`: the method, the second factor with `now` as the time it was proven (both columns
-/// null without one), and in `credential_id` the passkey that was the second factor. The
+/// null without one), in `credential_id` the passkey that was the second factor, and what
+/// `device` holds of the device the login was made on (null where it holds nothing). The
 /// login time of the account is [`account_of_email`]'s to set.
 async fn start_session(
     tx: &mut PgConnection,
     user_id: &str,
     created: bool,
     proof: Proof<'_>,
+    device: Device,
     replaced: Option<&[u8; 32]>,
     now: i64,
 ) -> anyhow::Result<NewSession> {
@@ -2168,8 +2264,9 @@ async fn start_session(
     let id = sqlx::query_scalar!(
         r#"
         INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor,
-            second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)
+            second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at,
+            device_browser, device_os, device_kind)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, $12)
         RETURNING id
         "#,
         &hash[..],
@@ -2181,6 +2278,9 @@ async fn start_session(
         now,
         expires_at,
         now + SESSION_ABSOLUTE_MS,
+        device.browser.map(Browser::label),
+        device.os.map(Os::label),
+        device.kind.map(DeviceKind::label),
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -2226,9 +2326,17 @@ mod tests {
             .await
             .unwrap()
             .expect("the address needs no board");
-        let session = start_session(&mut tx, &user_id, created, proof, None, at)
-            .await
-            .unwrap();
+        let session = start_session(
+            &mut tx,
+            &user_id,
+            created,
+            proof,
+            Device::default(),
+            None,
+            at,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         session
     }

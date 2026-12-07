@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE sessions s SET revoked_at = $3\n            WHERE s.public_id = $1 AND s.user_id = $2 AND session_is_login(s, $3)\n            RETURNING s.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c60ff75d80bae47a024ad9598f810bfd0f02e610a029d84b32bbb1d910981561"
+}

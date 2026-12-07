@@ -1,12 +1,13 @@
 //! A login with a second factor where time and other transactions decide: the limit on wrong
 //! codes per account over a day (the store's methods, with "now" moved by the test), and what
-//! holds when logins, registrations, deletes and the owner's changes run at the same time
-//! (the real routes and methods, held at a lock by a transaction of the test until the other
-//! side waits for it).
+//! holds when logins, registrations, deletes, the owner's changes and the ending of sessions
+//! run at the same time (the real routes and methods, held at a lock by a transaction of the
+//! test until the other side waits for it).
 
 #![forbid(unsafe_code)]
 
 use axum::http::StatusCode;
+use backend::auth::device::Device;
 use backend::auth::ids::PasskeyId;
 use backend::auth::store::{
     DeleteProblem, GivenSecondFactor, LinkProblem, LoginEmailChange, LoginEmailChanged,
@@ -33,7 +34,7 @@ use auth_support::second_factor::{
 use auth_support::store::{
     link, session_of, software_passkey, until_lock_waits, webauthn, MINUTE, T0,
 };
-use auth_support::{Answer, AuthTest, Call};
+use auth_support::{revoke_call, told, Answer, AuthTest, Call};
 
 const ANNA: &str = "anna@example.org";
 
@@ -66,7 +67,7 @@ async fn account_with_app(db: &DB, email: &str) -> Secret {
 /// A login with the link and the code `code` at `at`: whether it logged in, or why not.
 async fn with_code(db: &DB, hash: &[u8; 32], code: &str, at: i64) -> Result<(), LoginRefusal> {
     let given = GivenSecondFactor::Totp(totp::parse_code(code).expect("six digits"));
-    db.login_with_magic_link(&webauthn(), hash, Some(&given), None, at)
+    db.login_with_magic_link(&webauthn(), hash, Some(&given), Device::default(), None, at)
         .await
         .unwrap()
         .map(|_| ())
@@ -520,9 +521,16 @@ async fn a_login_that_finds_an_account_where_it_looked_for_none_asks_for_its_sec
         let login = {
             let db = db.clone();
             tokio::spawn(async move {
-                db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 2 * MINUTE)
-                    .await
-                    .unwrap()
+                db.login_with_magic_link(
+                    &webauthn(),
+                    &hash,
+                    None,
+                    Device::default(),
+                    None,
+                    T0 + 2 * MINUTE,
+                )
+                .await
+                .unwrap()
             })
         };
         // It found no account, and waits to make one with an address that is being given away.
@@ -584,8 +592,8 @@ async fn holding(test: &AuthTest, sql: &str) -> sqlx::Transaction<'static, sqlx:
 ///
 /// The pools of this file fit a database with Postgres's default of 100 connections (three
 /// of them kept for superusers), which is what CI's service has, with every test of the file
-/// running at once: eight tests on this pool (40), the fifty wrong codes on eight, and the
-/// other five on the usual four (20) are 68 at most.
+/// running at once: nine tests on this pool (45), the fifty wrong codes on eight, and the
+/// other five on the usual four (20) are 73 at most.
 ///
 /// Every address such a test logs in is its own ([`AuthTest::own_address`]).
 async fn race_test() -> Option<AuthTest> {
@@ -641,10 +649,7 @@ async fn a_login_by_the_link_alone_that_runs_before_the_first_passkey_is_ended_b
     );
     assert!(test.session(&by_link_alone).await.is_none());
     assert!(test.session(&registering).await.is_some());
-    let mut told = Vec::new();
-    while let Ok(revocation) = revocations.try_recv() {
-        told.push(revocation);
-    }
+    let told = told(&mut revocations);
     // The login told of the session it replaced, the registration of the one it ended.
     let by_link_alone_id = test.session_id(&by_link_alone).await;
     assert_eq!(told.len(), 2, "{told:?}");
@@ -756,10 +761,7 @@ async fn a_login_racing_a_passkey_delete_loses_its_session_with_the_passkey() {
             .await
             .unwrap();
     assert_eq!((revoked, credential), (true, None));
-    let mut told = Vec::new();
-    while let Ok(revocation) = revocations.try_recv() {
-        told.push(revocation);
-    }
+    let told = told(&mut revocations);
     assert!(told.contains(&Revocation::Session(made_id)), "{told:?}");
     test.drop().await;
 }
@@ -1020,5 +1022,117 @@ async fn a_login_behind_a_start_with_the_same_link_waits_and_finds_its_ceremony_
         .call(verify_call(&token, Some(given)).peer(&next_peer()))
         .await;
     assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    test.drop().await;
+}
+
+/// One login is ended by its id (`POST /api/auth/session_revoke/`) while "überall abmelden"
+/// ends every session of the account. The revoke writes one row in one statement and holds
+/// nothing while it waits, so the two never wait for each other in a circle: whichever gets
+/// the row first, both answer, the revoke with 204 or with the 404 of a session that has
+/// ended, and every session of the account is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_one_login_while_all_of_them_are_ended_answers_without_an_error() {
+    let Some(test) = race_test().await else {
+        return;
+    };
+    let logout_all = |cookie: &str| Call::post("/api/auth/logout_all/", json!({})).cookie(cookie);
+    for revoke_first in [true, false] {
+        let address = test.own_address(if revoke_first { "zuerst" } else { "danach" });
+        let mut cookies = Vec::new();
+        for _ in 0..3 {
+            let cookie = test.login_by_link(&address).await;
+            cookies.push((test.session_id(&cookie).await, cookie));
+        }
+        let user: String = test
+            .scalar(&format!(
+                "SELECT user_id FROM sessions WHERE id = {}",
+                cookies[0].0
+            ))
+            .await;
+        // "Überall abmelden" writes the account's rows in the order the table holds them in
+        // (by a scan of the table or of the index of an account's live sessions, which keeps
+        // the rows of one account in that order too), not in the order they were made: a
+        // row can take the place an ended one left. The rows by that place: the caller, the
+        // target, and last the session that logs out everywhere.
+        let in_place: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY ctid",
+        )
+        .bind(&user)
+        .fetch_all(&test.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(in_place.len(), 3, "{address}");
+        let cookie_of = |row: i64| {
+            cookies
+                .iter()
+                .find(|(id, _)| *id == row)
+                .map(|(_, cookie)| cookie.clone())
+                .unwrap()
+        };
+        let (caller, target, everywhere) = (
+            cookie_of(in_place[0]),
+            cookie_of(in_place[1]),
+            cookie_of(in_place[2]),
+        );
+        let (target_row, everywhere_row) = (in_place[1], in_place[2]);
+        let target_id = test.session_public_id(&target).await;
+        let mut revocations = test.state.auth.subscribe_revocations();
+
+        let (revoked, logged_out) = if revoke_first {
+            // The revoke waits for its row, and the logout behind it for the same row.
+            let holder = holding(
+                &test,
+                &format!("SELECT 1 FROM sessions WHERE id = {target_row}"),
+            )
+            .await;
+            let revoked = sent(&test, revoke_call(&caller, &target_id));
+            until_lock_waits(&test, 1, "the revoke").await;
+            let logged_out = sent(&test, logout_all(&everywhere));
+            until_lock_waits(&test, 2, "the logout").await;
+            holder.commit().await.unwrap();
+            (revoked, logged_out)
+        } else {
+            // The logout has ended the first two sessions and waits for the row of the third;
+            // the revoke waits for the row the logout has written.
+            let holder = holding(
+                &test,
+                &format!("SELECT 1 FROM sessions WHERE id = {everywhere_row}"),
+            )
+            .await;
+            let logged_out = sent(&test, logout_all(&everywhere));
+            until_lock_waits(&test, 1, "the logout").await;
+            let revoked = sent(&test, revoke_call(&caller, &target_id));
+            until_lock_waits(&test, 2, "the revoke").await;
+            holder.commit().await.unwrap();
+            (revoked, logged_out)
+        };
+        let (revoked, logged_out) = (revoked.await.unwrap(), logged_out.await.unwrap());
+        assert_eq!(
+            logged_out.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            logged_out.text()
+        );
+        let told = told(&mut revocations);
+        let everybody = Revocation::User(user.clone());
+        if revoke_first {
+            // It waited first for the row, and gets it first.
+            assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text());
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert!(told.contains(&Revocation::Session(target_row)), "{told:?}");
+            assert!(told.contains(&everybody), "{told:?}");
+        } else {
+            // The row it waited for was ended by the logout.
+            assert_eq!(revoked.status, StatusCode::NOT_FOUND, "{}", revoked.text());
+            assert_eq!(revoked.code(), "session_not_found");
+            assert_eq!(told, [everybody]);
+        }
+        let live: i64 = test
+            .scalar(&format!(
+                "SELECT count(*) FROM sessions WHERE user_id = '{user}' AND revoked_at IS NULL"
+            ))
+            .await;
+        assert_eq!(live, 0, "{address}");
+    }
     test.drop().await;
 }

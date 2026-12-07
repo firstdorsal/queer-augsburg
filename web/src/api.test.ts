@@ -231,7 +231,8 @@ describe("auth errors", () => {
         invalid_request: 400,
         second_factor_required: 401,
         second_factor_rejected: 401,
-        link_void: 410
+        link_void: 410,
+        session_not_found: 404
     };
 
     it.each(Object.entries(statuses) as [AuthErrorCode, number][])(

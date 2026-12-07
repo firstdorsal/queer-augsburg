@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use crate::{
     auth::{
         cookie::session_token_hash,
+        device::device_from_headers,
         email::parse_login_email,
         error::{internal, AuthError},
         http::{logged_in, AuthJson},
@@ -195,6 +196,8 @@ pub async fn passkey_second_factor_start(
 
 /// Uses the link: the account of its address (created if there is none) is logged in, the
 /// session of a cookie the request came with ends. Exactly one of concurrent uses succeeds.
+/// The new session keeps the browser, the system and the kind of device the request's
+/// `User-Agent` header names (`GET /api/auth/sessions/` shows them), not the header.
 ///
 /// An account that has a second factor is logged in only with `second_factor`: a code of its
 /// Authenticator-App, or a passkey's answer to the ceremony of
@@ -247,12 +250,14 @@ pub async fn magic_link_verify(
     // The session of the request's cookie ends with a login, by the cookie itself: also one
     // that is no login, which the request's session lookup would not find.
     let replaced = session_token_hash(&headers, state.auth.secure_cookie());
+    let device = device_from_headers(&headers);
     let login = state
         .db
         .login_with_magic_link(
             state.auth.webauthn(),
             &hash,
             given.as_ref(),
+            device,
             replaced.as_ref(),
             now_ms(),
         )

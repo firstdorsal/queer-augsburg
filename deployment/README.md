@@ -312,8 +312,9 @@ read. Leaving the association does not remove it, so take it away when someone l
 A deploy of the server disconnects editors for a few seconds (2.2 s measured). Nothing is lost:
 the server saves on SIGTERM (`STOPSIGNAL SIGTERM`, `stop_grace_period: 20s`), and browsers push
 back what it has not seen. Sessions live in `qa-pg`, so the editors reconnect with the same
-session. A logout, or "Überall abmelden" on another device, closes the person's open editors
-at once (close code 4401). There must only ever be one server process, as rooms live in its
+session. A logout, "Überall abmelden" on another device, or ending one login by its id from
+another device (`POST /api/auth/session_revoke/`) closes the open editors of the sessions it
+ends at once (close code 4401). There must only ever be one server process, as rooms live in its
 memory.
 
 Backups are the jobs in `config/ofelia.conf`, `@weekly` on turing; they cover the whole
@@ -1957,7 +1958,8 @@ login, passkey handle). The migration of the second factor, only when it was app
 `abandon` tells by its table `totp_secrets` (its row cannot tell: like migration 2's it is
 parked by then, by the same "Going back" step 1 or by an earlier one): its functions, that
 table with the keys of the Authenticator-Apps, and its type; its columns go with migration 2's
-tables. Anything else that depends on them fails the whole transaction.
+tables (of `sessions`: the second factor, the id for the API and the device of the login, with
+their constraints). Anything else that depends on them fails the whole transaction.
 Afterwards the schema is the one of `0001` alone. It counts what it drops and
 notes `$W/abandoned` (after which "Forward again" and the cleanup of "After the window"
 refuse). Then it removes `/backup/own-auth` from the backup volume and says so: the dump of

@@ -6,8 +6,10 @@
 # its columns of `users` (login email, verification, creation, last login, passkey handle). The
 # migration of the second factor, only when it was applied (its table `totp_secrets` is there):
 # its functions, that table (the keys of the Authenticator-Apps) and its type; its columns go
-# with migration 2's tables. Interossea stays the login. Writes $W/abandoned, after which
-# "Forward again" and the cleanup of "After the window" refuse. The parked rows stay in $W.
+# with migration 2's tables (of `sessions`: the second factor, the id for the API and the
+# device of the login, with their constraints). Interossea stays the login. Writes
+# $W/abandoned, after which "Forward again" and the cleanup of "After the window" refuse. The
+# parked rows stay in $W.
 #
 # It then removes /backup/own-auth from the backup volume, the dump of Interossea that O3 and
 # day step 3 wrote for the rollout (every Interossea login email), and names every dump that

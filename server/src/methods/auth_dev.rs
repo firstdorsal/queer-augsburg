@@ -11,6 +11,7 @@ use axum::{
 use crate::{
     auth::{
         cookie::session_token_hash,
+        device::device_from_headers,
         email::parse_login_email,
         error::{internal, AuthError},
         http::{logged_in, AuthJson},
@@ -39,9 +40,10 @@ pub async fn dev_login(
 ) -> Result<Response, AuthError> {
     let email = parse_login_email(&body.email).ok_or(AuthErrorCode::InvalidEmail)?;
     let replaced = session_token_hash(&headers, state.auth.secure_cookie());
+    let device = device_from_headers(&headers);
     let session = state
         .db
-        .dev_login(&email, replaced.as_ref(), now_ms())
+        .dev_login(&email, device, replaced.as_ref(), now_ms())
         .await
         .map_err(|e| internal("dev_login", e))?
         .ok_or(AuthErrorCode::AccountNeedsBoard)?;

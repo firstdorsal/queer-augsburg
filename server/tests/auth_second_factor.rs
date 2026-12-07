@@ -25,7 +25,7 @@ use auth_support::second_factor::{
     passkey_step, second_factor_start, session_without_second_factor, totp_code, unconfirmed_app,
     verify, verify_call, wrong_code, Factor, STEP_MS,
 };
-use auth_support::{Answer, AuthTest, Call};
+use auth_support::{told, Answer, AuthTest, Call};
 
 const ANNA: &str = "anna@example.org";
 const MALLORY: &str = "mallory@example.org";
@@ -1824,10 +1824,7 @@ async fn the_first_passkey_is_proven_by_its_session_and_ends_the_accounts_other_
     assert!(test.session(&another).await.is_none());
     assert!(revoked(&test, &elsewhere).await && revoked(&test, &another).await);
     assert!(test.session(&bobs).await.is_some());
-    let mut told = Vec::new();
-    while let Ok(revocation) = revocations.try_recv() {
-        told.push(revocation);
-    }
+    let mut told = told(&mut revocations);
     let by_id = |revocation: &Revocation| match revocation {
         Revocation::Session(id) => *id,
         Revocation::User(_) => 0,
@@ -1900,12 +1897,8 @@ async fn deleting_the_last_passkey_also_ends_the_sessions_that_proved_no_second_
     assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
     // The session that set the passkey up proved it, and ends with it too.
     assert!(answer.clears_cookie());
-    let mut told = Vec::new();
-    while let Ok(revocation) = revocations.try_recv() {
-        told.push(revocation);
-    }
     assert_eq!(
-        told,
+        told(&mut revocations),
         [
             Revocation::Session(test.session_id(&proven).await),
             Revocation::Session(test.session_id(&by_link).await)

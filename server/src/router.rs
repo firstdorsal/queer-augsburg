@@ -31,7 +31,7 @@ use crate::methods::auth_magic_link::{
 use crate::methods::auth_passkeys::{
     passkey_delete, passkey_register_finish, passkey_register_start, passkey_rename, passkeys,
 };
-use crate::methods::auth_session::{logout, logout_all, session};
+use crate::methods::auth_session::{logout, logout_all, session, session_revoke, sessions};
 use crate::methods::confirm_send_email::confirm_send_email;
 use crate::methods::create_meetings::create_meetings;
 use crate::methods::document_groups::{
@@ -99,6 +99,8 @@ use crate::types::AuthErrorCode;
         crate::methods::auth_session::session,
         crate::methods::auth_session::logout,
         crate::methods::auth_session::logout_all,
+        crate::methods::auth_session::sessions,
+        crate::methods::auth_session::session_revoke,
         crate::methods::auth_dev::dev_login,
         crate::methods::auth_legacy::get_assertion_validity_seconds,
         crate::methods::auth_legacy::get_session_cookie,
@@ -189,6 +191,11 @@ use crate::types::AuthErrorCode;
         crate::types::SessionMethod,
         crate::types::SecondFactorKind,
         crate::types::SessionResponseBody,
+        crate::types::DeviceKind,
+        crate::types::SessionDevice,
+        crate::types::SessionInfo,
+        crate::types::SessionsResponseBody,
+        crate::types::SessionRevokeRequestBody,
         crate::types::PasskeyInfo,
         crate::types::PasskeysResponseBody,
         crate::types::PasskeyResponseBody,
@@ -277,6 +284,8 @@ pub fn build(state: AppState) -> Router {
         .route("/session/", get(session))
         .route("/logout/", post(logout))
         .route("/logout_all/", post(logout_all))
+        .route("/sessions/", get(sessions))
+        .route("/session_revoke/", post(session_revoke))
         .route("/passkeys/", get(passkeys))
         .route(
             "/passkey_register_start/",
@@ -406,6 +415,8 @@ mod tests {
             "/api/auth/session/",
             "/api/auth/logout/",
             "/api/auth/logout_all/",
+            "/api/auth/sessions/",
+            "/api/auth/session_revoke/",
             "/api/auth/passkeys/",
             "/api/auth/passkey_register_start/",
             "/api/auth/passkey_register_finish/",
@@ -423,6 +434,11 @@ mod tests {
             "AuthErrorBody",
             "AuthErrorCode",
             "SessionResponseBody",
+            "SessionsResponseBody",
+            "SessionInfo",
+            "SessionDevice",
+            "DeviceKind",
+            "SessionRevokeRequestBody",
             "SecondFactorKind",
             "MagicLinkInspectResponseBody",
             "MagicLinkVerifyRequestBody",
@@ -468,6 +484,8 @@ mod tests {
                 "/api/auth/passkey_second_factor_start/",
                 "/api/auth/passkeys/",
                 "/api/auth/session/",
+                "/api/auth/session_revoke/",
+                "/api/auth/sessions/",
             ]
         );
     }

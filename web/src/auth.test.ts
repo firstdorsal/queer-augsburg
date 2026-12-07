@@ -144,7 +144,8 @@ describe("error codes", () => {
         invalid_request: true,
         second_factor_required: true,
         second_factor_rejected: true,
-        link_void: true
+        link_void: true,
+        session_not_found: true
     };
 
     it("knows every code of the server", () => {

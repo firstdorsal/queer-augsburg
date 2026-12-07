@@ -1,0 +1,148 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT listed.id, listed.public_id, listed.created_at, listed.last_seen_at,\n                listed.method AS \"method: SessionMethod\",\n                listed.second_factor AS \"second_factor: SecondFactorKind\",\n                listed.device_browser, listed.device_os, listed.device_kind\n            FROM (\n                SELECT s.id, s.public_id, s.created_at, s.last_seen_at, s.method,\n                    s.second_factor, s.device_browser, s.device_os, s.device_kind\n                FROM sessions s\n                WHERE s.user_id = $1 AND session_is_login(s, $2)\n                ORDER BY (s.id = $3) DESC, s.last_seen_at DESC, s.created_at DESC, s.id DESC\n                LIMIT $4\n            ) listed\n            ORDER BY listed.last_seen_at DESC, listed.created_at DESC, listed.id DESC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "public_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "public_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "last_seen_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "last_seen_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "method: SessionMethod",
+        "type_info": {
+          "Custom": {
+            "name": "session_method",
+            "kind": {
+              "Enum": [
+                "MagicLink",
+                "Passkey",
+                "Dev"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "method"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "second_factor: SecondFactorKind",
+        "type_info": {
+          "Custom": {
+            "name": "session_second_factor",
+            "kind": {
+              "Enum": [
+                "Passkey",
+                "Totp"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "second_factor"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "device_browser",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "device_browser"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "device_os",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "device_os"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "device_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "device_kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "157ca0c4909c00aa552aac146e953ecdf2e3f61ebb3214c199bcbea88ed5c960"
+}

@@ -1250,6 +1250,9 @@ pub enum AuthErrorCode {
     SecondFactorRejected,
     /// The link was given a wrong second factor too often and logs nobody in any more.
     LinkVoid,
+    /// `POST /api/auth/session_revoke/`: the id names none of the caller's logins. It is
+    /// unknown, another account's, or of a session that has ended or is no login.
+    SessionNotFound,
 }
 
 /// Error body of every route under `/api/auth/` and of the origin guard. `message` is German
@@ -1600,6 +1603,80 @@ pub struct SessionResponseBody {
     /// again. 0 once it does not.
     #[ts(type = "number")]
     pub recent_login_left_ms: i64,
+}
+
+/// The kind of device a login was made on, as far as its browser said.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Hash, Clone, Copy)]
+pub enum DeviceKind {
+    Desktop,
+    Phone,
+    Tablet,
+}
+
+/// The device a login was made on, reduced from the `User-Agent` header of the request that
+/// made the session (`auth::device`); the header itself is not kept. Approximate: a browser
+/// built on another's engine reads as that one (Brave, Vivaldi, DuckDuckGo: `Chrome` or
+/// `Safari`), the view an app opens a link in as the engine's browser or as none, an iPad in
+/// Safari's default desktop mode as `macOS` and `Desktop`, and an Android device that asks
+/// for the desktop site as `Linux` and `Desktop`. All three are `null` for a session from
+/// before the device was kept, for a request without the header, and for a header that
+/// names nothing the server knows.
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct SessionDevice {
+    /// One of `Firefox`, `Chrome`, `Safari`, `Edge`, `Opera`, `Samsung Internet`. A later
+    /// server may name more: a page shows a value it does not know as it is.
+    pub browser: Option<String>,
+    /// One of `Windows`, `macOS`, `Linux`, `Android`, `iOS`, `iPadOS`, `ChromeOS`; as with
+    /// `browser`, a later server may name more.
+    pub os: Option<String>,
+    pub kind: Option<DeviceKind>,
+}
+
+/// One of the caller's logins (`GET /api/auth/sessions/`).
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct SessionInfo {
+    /// A random id of the session (a UUID), which `POST /api/auth/session_revoke/` takes.
+    pub id: String,
+    /// `true` for the session of this request: exactly one of the list.
+    pub current: bool,
+    /// When the login was made.
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// The session's last activity, written at most once a minute: by a request of the
+    /// session, and by an open document editor, which checks its session every 30 seconds.
+    /// An editor left open in a tab keeps a session active.
+    #[ts(type = "number")]
+    pub last_seen_at: i64,
+    /// `Passkey` only on a session from before the second factor.
+    pub method: SessionMethod,
+    /// What the session proved after the mailbox, at its login or by registering a passkey
+    /// later; `null`: nothing, which is a login while the account has no second factor, and
+    /// for the dev login.
+    pub second_factor: Option<SecondFactorKind>,
+    pub device: SessionDevice,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct SessionsResponseBody {
+    /// Most recent activity first, of equally recent ones the newest login first; at most
+    /// 100, of which one is the session of this request.
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(TS, ToSchema)]
+#[ts(export, export_to = "../web/src/apiTypes/")]
+#[derive(Deserialize, Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct SessionRevokeRequestBody {
+    /// The `id` of one of the caller's logins, as `GET /api/auth/sessions/` gives it.
+    pub id: String,
 }
 
 #[derive(TS, ToSchema)]

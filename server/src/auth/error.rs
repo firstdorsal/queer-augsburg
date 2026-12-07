@@ -59,6 +59,7 @@ impl AuthErrorCode {
             AuthErrorCode::SecondFactorRequired => StatusCode::UNAUTHORIZED,
             AuthErrorCode::SecondFactorRejected => StatusCode::UNAUTHORIZED,
             AuthErrorCode::LinkVoid => StatusCode::GONE,
+            AuthErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
         }
     }
 
@@ -139,6 +140,7 @@ impl AuthErrorCode {
                      fordere einen neuen an."
                 )
             }
+            AuthErrorCode::SessionNotFound => "Diese Anmeldung gibt es nicht mehr.",
         };
         text.to_string()
     }
@@ -249,7 +251,7 @@ mod tests {
             | LinkExpired | LinkUsed | CeremonyInvalid | PasskeyRejected | PasskeyExists
             | TooManyPasskeys | InvalidName | NotFound | OriginRejected | Internal
             | ReauthRequired | AccountNeedsBoard | InvalidRequest | SecondFactorRequired
-            | SecondFactorRejected | LinkVoid => code,
+            | SecondFactorRejected | LinkVoid | SessionNotFound => code,
         };
         [
             (NoSession, 401, "no_session"),
@@ -273,6 +275,7 @@ mod tests {
             (SecondFactorRequired, 401, "second_factor_required"),
             (SecondFactorRejected, 401, "second_factor_rejected"),
             (LinkVoid, 410, "link_void"),
+            (SessionNotFound, 404, "session_not_found"),
         ]
         .map(|(code, status, spelling)| (listed(code), status, spelling))
         .to_vec()
@@ -281,7 +284,7 @@ mod tests {
     #[test]
     fn every_code_has_the_status_and_spelling_of_the_plan() {
         let codes = codes();
-        assert_eq!(codes.len(), 21);
+        assert_eq!(codes.len(), 22);
         for (code, status, spelling) in codes {
             assert_eq!(code.status().as_u16(), status, "{code:?}");
             assert_eq!(serde_json::to_value(code).unwrap(), spelling);
@@ -398,7 +401,7 @@ mod tests {
     fn no_text_says_totp() {
         let mut texts = vec![totp_blocked_message()];
         texts.extend(codes().into_iter().map(|(code, _, _)| code.message()));
-        assert_eq!(texts.len(), 22);
+        assert_eq!(texts.len(), 23);
         for text in texts {
             assert!(!text.to_lowercase().contains("totp"), "{text}");
             assert!(text.ends_with('.'), "{text}");

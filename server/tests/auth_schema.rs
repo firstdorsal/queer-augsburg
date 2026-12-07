@@ -373,8 +373,13 @@ async fn sessions_links_credentials_and_ceremonies_keep_their_shape() {
 /// rows stay, and of the CHECKs of `sessions` exactly one is replaced. 0002 gave `credential_id
 /// IS NULL OR method = 'Passkey'` no name, so the migration finds it by its definition; the
 /// constraints are read here before and after, and every other one is the same by name and
-/// definition. The migrators end one before that migration and with it, so a later migration
-/// that changes `sessions` again does not change what is read here.
+/// definition, beside the ones the migration adds under their names. The migrators end one
+/// before that migration and with it, so a later migration that changes `sessions` again does
+/// not change what is read here.
+///
+/// Each row from before gets an API id of its own: the column's default is volatile, so
+/// Postgres asks it per row (a default asked once would give both rows one id, and the
+/// column's unique constraint would then refuse the migration). No such row has a device.
 #[tokio::test]
 async fn the_second_factor_migration_widens_the_one_check_about_the_passkey_of_a_session() {
     let Some(schema) = TestSchema::new().await else {
@@ -427,11 +432,45 @@ async fn the_second_factor_migration_widens_the_one_check_about_the_passkey_of_a
          (NOT (second_factor IS DISTINCT FROM 'Passkey'::session_second_factor))))"
             .to_string(),
     );
-    expected.insert(
-        "sessions_second_factor_with_its_time".to_string(),
-        "CHECK (((second_factor IS NULL) = (second_factor_at IS NULL)))".to_string(),
-    );
+    for (name, definition) in [
+        (
+            "sessions_second_factor_with_its_time",
+            "CHECK (((second_factor IS NULL) = (second_factor_at IS NULL)))",
+        ),
+        (
+            "sessions_device_browser_length",
+            "CHECK ((char_length(device_browser) <= 32))",
+        ),
+        (
+            "sessions_device_os_length",
+            "CHECK ((char_length(device_os) <= 32))",
+        ),
+        (
+            "sessions_device_kind_known",
+            "CHECK ((device_kind = ANY (ARRAY['Desktop'::text, 'Phone'::text, 'Tablet'::text])))",
+        ),
+    ] {
+        expected.insert(name.to_string(), definition.to_string());
+    }
     assert_eq!(session_checks(&pool).await, expected);
+    let (rows, ids, devices): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT public_id), \
+         count(device_browser) + count(device_os) + count(device_kind) FROM sessions",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, ids, devices), (2, 2, 0));
+    let default: (String, String) = sqlx::query_as(
+        "SELECT pg_get_expr(d.adbin, d.adrelid), p.provolatile::text \
+         FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+         JOIN pg_proc p ON p.oid = 'gen_random_uuid()'::regprocedure \
+         WHERE d.adrelid = 'sessions'::regclass AND a.attname = 'public_id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(default, ("gen_random_uuid()".to_string(), "v".to_string()));
 
     // The rows from before: no second factor, no failure, no link.
     let sessions: Vec<(String, Option<String>, bool)> = sqlx::query_as(
@@ -603,6 +642,123 @@ async fn the_second_factor_migration_fails_unless_it_finds_exactly_the_check_it_
         pool.close().await;
         schema.drop().await;
     }
+}
+
+/// What the migration of the second factor gives a session for the list of an account's
+/// logins: an id for the API that no two sessions share, also when a statement names no
+/// such column (as the INSERT of a server from before the migration does not), and the
+/// device of the login as three texts, each null or within its CHECK.
+#[tokio::test]
+async fn a_session_has_an_api_id_of_its_own_and_a_device_within_its_checks() {
+    let Some(schema) = TestSchema::new().await else {
+        return;
+    };
+    let db = schema.migrated(2).await;
+    let pool = &db.pool;
+    execute(pool, "INSERT INTO users (_id) VALUES ('u')")
+        .await
+        .unwrap();
+    // `columns` and `values` are further ones, each starting with a comma.
+    let session = |number: u16, columns: &str, values: &str| {
+        format!(
+            "INSERT INTO sessions (token_hash, user_id, method, created_at, last_seen_at, \
+             idle_expires_at, absolute_expires_at{columns}) VALUES \
+             (sha256('{number}'), 'u', 'MagicLink', 0, 0, 10, 20{values})"
+        )
+    };
+    for number in 0..200 {
+        execute(pool, &session(number, "", "")).await.unwrap();
+    }
+    let (rows, ids, devices): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT public_id), \
+         count(device_browser) + count(device_os) + count(device_kind) FROM sessions",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, ids, devices), (200, 200, 0));
+    let version: i16 =
+        sqlx::query_scalar("SELECT uuid_extract_version(public_id) FROM sessions LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(version, 4, "a random UUID");
+
+    let long = "x".repeat(33);
+    for (sql, constraint) in [
+        // An id that a session has is no other's, and none is without one.
+        (
+            session(
+                300,
+                ", public_id",
+                ", (SELECT public_id FROM sessions LIMIT 1)",
+            ),
+            "sessions_public_id_key",
+        ),
+        (
+            "UPDATE sessions SET public_id = (SELECT min(public_id::text)::uuid FROM sessions)"
+                .to_string(),
+            "sessions_public_id_key",
+        ),
+        // The texts of a device are short, and the kind is one of three.
+        (
+            session(300, ", device_browser", &format!(", '{long}'")),
+            "sessions_device_browser_length",
+        ),
+        (
+            session(300, ", device_os", &format!(", '{long}'")),
+            "sessions_device_os_length",
+        ),
+        (
+            session(300, ", device_kind", ", 'Watch'"),
+            "sessions_device_kind_known",
+        ),
+        (
+            session(300, ", device_kind", ", 'phone'"),
+            "sessions_device_kind_known",
+        ),
+        (
+            session(300, ", device_kind", ", ''"),
+            "sessions_device_kind_known",
+        ),
+    ] {
+        assert_eq!(refused_by(pool, &sql).await, constraint, "{sql}");
+    }
+    // None is without an id: Postgres names no constraint for a column that is NOT NULL, the
+    // error is its `not_null_violation`.
+    let without = execute(pool, &session(300, ", public_id", ", NULL")).await;
+    let Err(sqlx::Error::Database(refused)) = without else {
+        panic!("a session without an API id was stored");
+    };
+    assert_eq!(refused.code().as_deref(), Some("23502"), "{refused}");
+    let longest = "x".repeat(32);
+    for (number, columns, values) in [
+        (
+            300,
+            ", device_browser, device_os, device_kind",
+            ", 'Samsung Internet', 'ChromeOS', 'Desktop'".to_string(),
+        ),
+        (301, ", device_kind", ", 'Phone'".to_string()),
+        (302, ", device_kind", ", 'Tablet'".to_string()),
+        // Each column by itself, and a text the server of this migration does not write.
+        (
+            303,
+            ", device_browser, device_os",
+            format!(", '{longest}', '{longest}'"),
+        ),
+        (304, ", device_os", ", 'HarmonyOS'".to_string()),
+        (
+            305,
+            ", device_browser, device_os, device_kind",
+            ", NULL, NULL, NULL".to_string(),
+        ),
+    ] {
+        execute(pool, &session(number, columns, &values))
+            .await
+            .unwrap();
+    }
+    drop(db);
+    schema.drop().await;
 }
 
 /// The migration of the second factor beside the sessions: the key of an Authenticator-App,
@@ -1006,13 +1162,15 @@ async fn the_server_from_before_still_works_on_the_new_schema() {
 }
 
 /// What the server from before the second factor (release `3fff8c39`) does with rows that
-/// only a server after it makes: a session that proved a second factor, a voided link, a login
-/// ceremony bound to its link. Its statements are kept here word for word (`auth/store.rs` of
-/// that release: `session_by_token_hash`, `inspect_magic_link`, `login_with_magic_link`,
-/// `take_ceremony`, `purge_auth`), because the server's own change with the second factor.
-/// None of them may notice the new columns, and a voided link is one it refuses too. What that
-/// server writes itself, rows without the new columns, the tests above store. The four new
-/// kinds of notices are the one thing it cannot read, as their migration says.
+/// only a server after it makes: a session that proved a second factor, one with the device
+/// of its login and one without, a voided link, a login ceremony bound to its link. Its
+/// statements are kept here word for word (`auth/store.rs` of that release:
+/// `session_by_token_hash`, `start_session`, `revoke_session`, `inspect_magic_link`,
+/// `login_with_magic_link`, `take_ceremony`, `purge_auth`), because the server's own change
+/// with the second factor. None of them may notice the new columns, and a voided link is one
+/// it refuses too. A session it makes itself names none of the new columns: the row gets an
+/// API id all the same, and no device. The four new kinds of notices are the one thing it
+/// cannot read, as their migration says.
 #[tokio::test]
 async fn the_server_from_before_the_second_factor_still_works_on_the_new_schema() {
     use backend::auth::store::CeremonyKind;
@@ -1026,8 +1184,12 @@ async fn the_server_from_before_the_second_factor_still_works_on_the_new_schema(
     for sql in [
         "INSERT INTO users (_id, email) VALUES ('u', 'u@example.org')",
         "INSERT INTO sessions (token_hash, user_id, method, second_factor, second_factor_at, \
-         created_at, last_seen_at, idle_expires_at, absolute_expires_at) VALUES \
-         (decode(repeat('01', 32), 'hex'), 'u', 'MagicLink', 'Totp', 5, 5, 5, 500, 900)",
+         created_at, last_seen_at, idle_expires_at, absolute_expires_at, device_browser, \
+         device_os, device_kind) VALUES \
+         (decode(repeat('01', 32), 'hex'), 'u', 'MagicLink', 'Totp', 5, 5, 5, 500, 900, \
+         'Firefox', 'Linux', 'Desktop'), \
+         (decode(repeat('04', 32), 'hex'), 'u', 'MagicLink', 'Totp', 5, 5, 5, 500, 900, \
+         NULL, NULL, NULL)",
         "INSERT INTO totp_secrets (user_id, secret, created_at, confirmed_at, last_used_step) \
          VALUES ('u', decode(repeat('5a', 20), 'hex'), 0, 1, 1)",
         // Voided at 50 after five wrong proofs, which also moved its expiry there from 600;
@@ -1046,27 +1208,70 @@ async fn the_server_from_before_the_second_factor_still_works_on_the_new_schema(
         execute(pool, sql).await.unwrap();
     }
 
-    // A request with the session's cookie: live, and slid.
-    let session: Option<(i64, String, i64, SessionMethod, Option<i64>)> = sqlx::query_as(
+    // Its login: the row it writes names none of the columns it does not know.
+    let own_session: i64 = sqlx::query_scalar(
         r#"
+        INSERT INTO sessions (token_hash, user_id, method, credential_id, created_at,
+            last_seen_at, idle_expires_at, absolute_expires_at)
+        VALUES ($1, $2, $3, $4, $5, $5, $6, $7)
+        RETURNING id
+        "#,
+    )
+    .bind(&[5_u8; 32][..])
+    .bind("u")
+    .bind(SessionMethod::MagicLink)
+    .bind(None::<String>)
+    .bind(5_i64)
+    .bind(500_i64)
+    .bind(900_i64)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let (ids, own_has_a_device): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(DISTINCT public_id) FROM sessions), \
+         num_nonnulls(device_browser, device_os, device_kind) > 0 FROM sessions WHERE id = $1",
+    )
+    .bind(own_session)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((ids, own_has_a_device), (3, false));
+
+    // A request with the session's cookie: live, and slid. The same for a session with a
+    // device, for one without, and for its own.
+    for token in [1_u8, 4, 5] {
+        let session: Option<(i64, String, i64, SessionMethod, Option<i64>)> = sqlx::query_as(
+            r#"
             SELECT s.id, s.user_id, s.created_at, s.method AS "method: SessionMethod",
                 slide_session(s.id, $2, $3, $4) AS "expires_at?"
             FROM sessions s
             WHERE s.token_hash = $1 AND session_live(s, $2)
             "#,
-    )
-    .bind(&[1_u8; 32][..])
-    .bind(now)
-    .bind(1000_i64)
-    .bind(now - 60)
-    .fetch_optional(pool)
-    .await
-    .unwrap();
-    let (_, user_id, created_at, method, expires_at) = session.unwrap();
-    assert_eq!(
-        (user_id.as_str(), created_at, method, expires_at),
-        ("u", 5, SessionMethod::MagicLink, Some(900))
-    );
+        )
+        .bind(&[token; 32][..])
+        .bind(now)
+        .bind(1000_i64)
+        .bind(now - 60)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        let (_, user_id, created_at, method, expires_at) = session.unwrap();
+        assert_eq!(
+            (user_id.as_str(), created_at, method, expires_at),
+            ("u", 5, SessionMethod::MagicLink, Some(900)),
+            "{token}"
+        );
+    }
+    // Its logout of its own session.
+    let ended =
+        sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL")
+            .bind(own_session)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(ended, 1);
 
     // The voided link: its page says "expired" (`expires_at <= now`), and its use finds no row.
     let inspected: (String, Option<i64>, i64, bool, bool) = sqlx::query_as(
@@ -1143,7 +1348,7 @@ async fn the_server_from_before_the_second_factor_still_works_on_the_new_schema(
         .fetch_one(pool)
         .await
         .unwrap();
-    assert_eq!((links, sessions, ceremonies), (2, 1, 0));
+    assert_eq!((links, sessions, ceremonies), (2, 3, 0));
     drop(db);
     schema.drop().await;
 }
@@ -1258,16 +1463,37 @@ async fn the_rollback_drill() {
 /// folded login email. Asked with sequential scans off, so the plan shows whether an index fits the
 /// statement at all (on a few rows the planner would scan either way).
 ///
-/// And the two statements that ask `session_is_login` of many requests or of many rows: the
-/// lookup of a request's session and the ending of an account's sessions that are no login.
-/// The planner writes the function's body into them (it is not STRICT), so they keep their
-/// indexes and no plan calls the function row by row.
+/// `sessions` has rows and statistics here, as in production: 20 accounts with 50 sessions
+/// each. Of an empty table the planner knows nothing but the width of a row, and two indexes
+/// that both fit a statement cost it the same but for that guess: the token's and the one of
+/// an account's live sessions for the lookup of a request's session, the API id's and that
+/// same one for the ending of a login by its API id.
+///
+/// And the statements that ask `session_is_login` of many requests or of many rows: the
+/// lookup of a request's session, the ending of an account's sessions that are no login, the
+/// list of an account's logins and the ending of one of them by its API id. The planner
+/// writes the function's body into them (it is not STRICT), so they keep their indexes and
+/// no plan calls the function row by row.
 #[tokio::test]
 async fn deletes_by_time_and_by_parent_have_their_indexes() {
     let Some(schema) = TestSchema::new().await else {
         return;
     };
     let db = schema.migrated(1).await;
+    for sql in [
+        "INSERT INTO users (_id) \
+         SELECT CASE WHEN account = 0 THEN 'u' ELSE 'v' || account END \
+         FROM generate_series(0, 19) AS account",
+        "INSERT INTO sessions (token_hash, user_id, method, created_at, last_seen_at, \
+             idle_expires_at, absolute_expires_at, revoked_at) \
+         SELECT sha256((account || ' ' || session)::bytea), \
+             CASE WHEN account = 0 THEN 'u' ELSE 'v' || account END, 'MagicLink', 0, session, \
+             1000 + session, 2000, CASE WHEN session % 5 = 0 THEN 500 END \
+         FROM generate_series(0, 19) AS account, generate_series(1, 50) AS session",
+        "ANALYZE sessions",
+    ] {
+        execute(&db.pool, sql).await.unwrap();
+    }
     drop(db);
     let mut connection = schema.connection().await;
     sqlx::query("SET enable_seqscan = off")
@@ -1313,6 +1539,28 @@ async fn deletes_by_time_and_by_parent_have_their_indexes() {
             "UPDATE sessions s SET revoked_at = 1 \
              WHERE s.user_id = 'u' AND session_live(s, 1) AND NOT session_is_login(s, 1)",
             "sessions_user_live",
+        ),
+        // `DB::sessions_of` as it is sent, with literals for its parameters.
+        (
+            "SELECT listed.id, listed.public_id, listed.created_at, listed.last_seen_at, \
+                 listed.method, listed.second_factor, listed.device_browser, listed.device_os, \
+                 listed.device_kind \
+             FROM ( \
+                 SELECT s.id, s.public_id, s.created_at, s.last_seen_at, s.method, \
+                     s.second_factor, s.device_browser, s.device_os, s.device_kind \
+                 FROM sessions s \
+                 WHERE s.user_id = 'u' AND session_is_login(s, 1) \
+                 ORDER BY (s.id = 1) DESC, s.last_seen_at DESC, s.created_at DESC, s.id DESC \
+                 LIMIT 100 \
+             ) listed \
+             ORDER BY listed.last_seen_at DESC, listed.created_at DESC, listed.id DESC",
+            "sessions_user_live",
+        ),
+        (
+            "UPDATE sessions s SET revoked_at = 1 \
+             WHERE s.public_id = '0b6f1c1e-3c55-4e0a-9d4b-6a4f1f0c2a11' AND s.user_id = 'u' \
+             AND session_is_login(s, 1) RETURNING s.id",
+            "sessions_public_id_key",
         ),
     ] {
         let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {statement}")))

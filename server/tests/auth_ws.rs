@@ -1,7 +1,8 @@
 //! The live editor's WebSocket and the login: a real server on `[::1]`, a real WebSocket
-//! client. A logout, or "überall abmelden" from another device, closes open editors at once
-//! (4401), and the periodic check (`may_stay`) ends sockets of expired or revoked sessions and
-//! of users who lost the capability.
+//! client. A logout, "überall abmelden" from another device, or the end of one login by its
+//! id closes open editors at once (4401), and the periodic check (`may_stay`) ends sockets of
+//! expired or revoked sessions and of users who lost the capability, and keeps the session
+//! of an open editor active.
 
 #![forbid(unsafe_code)]
 
@@ -22,8 +23,10 @@ mod auth_support;
 mod db_support;
 mod drop_guard;
 use auth_support::passkeys::{authenticator, next_peer, register};
-use auth_support::second_factor::{passkey_step, session_without_second_factor, verify_call};
-use auth_support::{AuthTest, Call, COOKIE, UI_ORIGIN};
+use auth_support::second_factor::{
+    authenticator_app, passkey_step, session_without_second_factor, verify_call, Factor,
+};
+use auth_support::{eventually, revoke_call, AuthTest, Call, COOKIE, UI_ORIGIN};
 
 /// How fast a pushed logout must reach the socket.
 const PUSHED: Duration = Duration::from_secs(2);
@@ -519,5 +522,171 @@ async fn unanswered_session_checks_close_the_editor() {
     test.db.pool.close().await;
     assert_eq!(MAX_UNANSWERED_SESSION_CHECKS, 3);
     assert_eq!(closed_with(&mut socket, PUSHED).await, Some(CLOSE_SESSION));
+    test.drop().await;
+}
+
+/// Ending one login by its id (`POST /api/auth/session_revoke/`) closes the editors open on
+/// that session at once, as its logout would, and no other: not the one of another session
+/// of the same account, not another account's. An id that names none of the caller's logins
+/// closes nothing, also the id of a session that is live and no login. Ending the session of
+/// the request closes its own editor. These sockets check their sessions in the database only
+/// every 30 seconds, so what closes one here is the push.
+#[tokio::test]
+async fn ending_a_login_by_its_id_closes_its_editors_and_no_others() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let address = serve(&test).await;
+    let document = test
+        .db
+        .create_document("# Protokoll", vec![], "x")
+        .await
+        .unwrap()
+        ._id;
+    let laptop = editor(&test, "anna@example.org").await;
+    let tablet = editor(&test, "anna@example.org").await;
+    let phone = editor(&test, "anna@example.org").await;
+    let bob = editor(&test, "bob@example.org").await;
+    let mut on_laptop = open(address, &document, Some(&laptop)).await.unwrap();
+    let mut on_tablet = open(address, &document, Some(&tablet)).await.unwrap();
+    let mut bobs = open(address, &document, Some(&bob)).await.unwrap();
+    // The revoke of `id` with the cookie: the status and, of a refusal, its code.
+    let shared = &test;
+    let revoked = move |cookie: &str, id: &str| {
+        let call = revoke_call(cookie, id);
+        async move {
+            let answer = shared.call(call).await;
+            let code = (!answer.status.is_success()).then(|| answer.code());
+            (answer.status, code)
+        }
+    };
+    let not_found = (StatusCode::NOT_FOUND, Some("session_not_found".to_string()));
+
+    // Another account's id and an unknown one: nothing ends, every editor stays.
+    let unknown = uuid::Uuid::new_v4().to_string();
+    for id in [test.session_public_id(&bob).await, unknown] {
+        assert_eq!(revoked(&phone, &id).await, not_found);
+    }
+    for socket in [&mut on_laptop, &mut on_tablet, &mut bobs] {
+        assert_eq!(closed_with(socket, Duration::from_millis(300)).await, None);
+    }
+
+    let laptop_id = test.session_public_id(&laptop).await;
+    assert_eq!(
+        revoked(&phone, &laptop_id).await,
+        (StatusCode::NO_CONTENT, None)
+    );
+    assert_eq!(
+        closed_with(&mut on_laptop, PUSHED).await,
+        Some(CLOSE_SESSION)
+    );
+    // The id of a session that has ended names no login: the other editors stay.
+    assert_eq!(revoked(&phone, &laptop_id).await, not_found);
+    for socket in [&mut on_tablet, &mut bobs] {
+        assert_eq!(closed_with(socket, Duration::from_millis(300)).await, None);
+    }
+    // The ended session opens no editor, the others still do.
+    assert_eq!(
+        open(address, &document, Some(&laptop)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert!(open(address, &document, Some(&tablet)).await.is_ok());
+
+    // The account gains an Authenticator-App by SQL, which pushes nothing: the tablet's
+    // session, which proved no second factor, is live and no login, and its editor is still
+    // open. Its id, from a session that proves the app, names no login either.
+    let secret = authenticator_app(&test.db, "anna@example.org", backend::auth::now_ms()).await;
+    let proven = test
+        .login_by_link_with("anna@example.org", Factor::Totp(&secret))
+        .await;
+    let tablet_id = test.session_public_id(&tablet).await;
+    assert_eq!(revoked(&proven, &tablet_id).await, not_found);
+    for socket in [&mut on_tablet, &mut bobs] {
+        assert_eq!(closed_with(socket, Duration::from_millis(300)).await, None);
+    }
+
+    // The session of the request, ended by its own id: its editor closes.
+    let mut on_proven = open(address, &document, Some(&proven)).await.unwrap();
+    let proven_id = test.session_public_id(&proven).await;
+    assert_eq!(
+        revoked(&proven, &proven_id).await,
+        (StatusCode::NO_CONTENT, None)
+    );
+    assert_eq!(
+        closed_with(&mut on_proven, PUSHED).await,
+        Some(CLOSE_SESSION)
+    );
+    assert_eq!(
+        closed_with(&mut bobs, Duration::from_millis(300)).await,
+        None
+    );
+    test.drop().await;
+}
+
+/// An open editor keeps its session active: its periodic check moves the session's last
+/// activity on, as a request of the session would, and the list of the account's logins
+/// shows that. At most once a minute: the checks after the one that wrote it leave it.
+#[tokio::test]
+async fn an_open_editor_moves_the_last_activity_the_list_shows() {
+    let Some(test) = AuthTest::with_context(
+        |_| {},
+        |auth, _| auth.editor_check_interval(Duration::from_millis(200)),
+    )
+    .await
+    else {
+        return;
+    };
+    let address = serve(&test).await;
+    let document = test
+        .db
+        .create_document("# Protokoll", vec![], "x")
+        .await
+        .unwrap()
+        ._id;
+    let desk = editor(&test, "anna@example.org").await;
+    let elsewhere = test.login_by_link("anna@example.org").await;
+    let desk_id = test.session_public_id(&desk).await;
+    // What another session of the account is shown for the desk's last activity.
+    let last_seen = || async {
+        let answer = test
+            .call(Call::get("/api/auth/sessions/").cookie(&elsewhere))
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        let list = answer.json();
+        let entry = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(desk_id))
+            .expect("the desk's session is listed")
+            .clone();
+        entry["last_seen_at"].as_i64().unwrap()
+    };
+    let five_minutes_ago = backend::auth::now_ms() - 5 * 60_000;
+    let set_back = format!(
+        "UPDATE sessions SET last_seen_at = {five_minutes_ago} WHERE public_id = '{desk_id}'"
+    );
+
+    // Without an editor nothing moves it: the list is asked by the other session.
+    test.execute(&set_back).await;
+    assert_eq!(last_seen().await, five_minutes_ago);
+
+    // Opening the editor is a request of the session, so the row is set back once more
+    // behind it: what moves it from here on is the editor's check. Every check runs after
+    // `started`, so whatever a check writes after the row was set back is no earlier.
+    let started = backend::auth::now_ms();
+    let mut socket = open(address, &document, Some(&desk)).await.unwrap();
+    test.execute(&set_back).await;
+    assert!(
+        eventually(|| async { last_seen().await >= started }).await,
+        "the open editor never moved its session on"
+    );
+    let moved_to = last_seen().await;
+    // Further checks within the minute read the session and do not write it.
+    assert_eq!(
+        closed_with(&mut socket, Duration::from_millis(700)).await,
+        None
+    );
+    assert_eq!(last_seen().await, moved_to);
     test.drop().await;
 }

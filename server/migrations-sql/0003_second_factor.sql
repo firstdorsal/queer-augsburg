@@ -1,11 +1,14 @@
 -- The second factor: a passkey no longer logs in by itself. Every login is the mailed link
 -- first; an account that has a passkey or an Authenticator-App (TOTP, RFC 6238) then proves
 -- one of them, and the session records which and when.
--- Everything here is additive: nullable columns, columns with a default, new enum values, a new
--- table and type, two new functions, and one CHECK of sessions made wider. The server from
--- before this migration therefore still runs on it, once its row in _sqlx_migrations is parked
--- (deployment/README.md "The own login", going back). This file must never change after it ran
--- in production: its checksum is in that row.
+-- And for the list of an account's own logins: each session gets an id of its own for the API
+-- (public_id, random and UNIQUE) and the device it was made on (three nullable texts, each
+-- with a CHECK).
+-- Everything here is additive: nullable columns, columns with a default, constraints on new
+-- columns, new enum values, a new table and type, two new functions, and one CHECK of sessions
+-- made wider. The server from before this migration therefore still runs on it, once its row
+-- in _sqlx_migrations is parked (deployment/README.md "The own login", going back). This file
+-- must never change after it ran in production: its checksum is in that row.
 --
 -- 0002_own_auth.sql cannot change either, so these comments of it are history from here on.
 -- They describe the login by passkey alone (email-first with decoys, and discoverable), which
@@ -63,6 +66,36 @@ ALTER TABLE sessions
     ADD CONSTRAINT sessions_credential_factor
         CHECK (credential_id IS NULL OR method = 'Passkey'
             OR second_factor IS NOT DISTINCT FROM 'Passkey');
+
+ALTER TABLE sessions
+    -- The session's id in the API: the list of an account's own logins names each by it, and
+    -- one of them is ended by it. Random, where the running `id` would tell anyone with an
+    -- account (which needs no membership) how many logins the site had between two of their
+    -- own. `id` stays the key inside the database. The default is volatile, so Postgres
+    -- rewrites the table and asks it once per row: every row from before this migration gets
+    -- a value of its own. The rewrite holds sessions under an ACCESS EXCLUSIVE lock; the
+    -- hourly purge keeps the table to the live sessions and those ended within 7 days, so it
+    -- takes a moment. It first waits for every transaction that holds a lock on the table, a
+    -- running pg_dump included, and the server starts serving only after its migrations: the
+    -- release is not applied while a dump runs.
+    ADD COLUMN public_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    -- The device of the login, by which a member recognises their own logins in that list:
+    -- the browser, the operating system and the kind of device. The server reduces them from
+    -- the User-Agent header of the request that makes the session, each to a value of a
+    -- closed list in its code; the header itself is not stored, and no address of the
+    -- connection. Text and no enum type, so a browser the server learns later needs no
+    -- migration, and a server reads a value it does not know as none. Null: the header was
+    -- missing or named nothing the server knows, or the row is from before this migration or
+    -- of a server from before it. They go with the row, which the server's hourly purge
+    -- deletes 7 days after the session ended.
+    ADD COLUMN device_browser text,
+    ADD COLUMN device_os text,
+    ADD COLUMN device_kind text,
+    ADD CONSTRAINT sessions_public_id_key UNIQUE (public_id),
+    ADD CONSTRAINT sessions_device_browser_length CHECK (char_length(device_browser) <= 32),
+    ADD CONSTRAINT sessions_device_os_length CHECK (char_length(device_os) <= 32),
+    ADD CONSTRAINT sessions_device_kind_known
+        CHECK (device_kind IN ('Desktop', 'Phone', 'Tablet'));
 
 -- authenticator apps -----------------------------------------------------------------------
 

@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use backend::auth::mail::{Mail, Mailer, RecordingMailer};
 use backend::auth::rate_limit::StoppedClock;
-use backend::auth::{AuthContext, AuthContextBuilder, AuthSettings};
+use backend::auth::{AuthContext, AuthContextBuilder, AuthSettings, Revocation};
 use backend::config::RateLimitConfig;
 use backend::db::DB;
 use backend::state::AppState;
@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 
 pub use crate::db_support::{settings, UI_ORIGIN};
@@ -193,6 +194,17 @@ impl AuthTest {
     pub async fn session_id(&self, cookie: &str) -> i64 {
         let hash = backend::auth::tokens::parse_token(cookie).unwrap();
         sqlx::query_scalar("SELECT id FROM sessions WHERE token_hash = $1")
+            .bind(&hash[..])
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The id the API has for the cookie's session (`public_id`), whatever the session is
+    /// worth as a login.
+    pub async fn session_public_id(&self, cookie: &str) -> String {
+        let hash = backend::auth::tokens::parse_token(cookie).unwrap();
+        sqlx::query_scalar("SELECT public_id::text FROM sessions WHERE token_hash = $1")
             .bind(&hash[..])
             .fetch_one(&self.db.pool)
             .await
@@ -511,6 +523,20 @@ pub async fn still_limited(test: &AuthTest, call: impl Fn() -> Call) {
     );
 }
 
+/// What the running server was told to end since the last look.
+pub fn told(revocations: &mut Receiver<Revocation>) -> Vec<Revocation> {
+    let mut told = Vec::new();
+    while let Ok(revocation) = revocations.try_recv() {
+        told.push(revocation);
+    }
+    told
+}
+
+/// `POST /api/auth/session_revoke/` for `id`, with the cookie.
+pub fn revoke_call(cookie: &str, id: &str) -> Call {
+    Call::post("/api/auth/session_revoke/", serde_json::json!({"id": id})).cookie(cookie)
+}
+
 /// The link of a mail's text, its token.
 pub fn token_in(text: &str) -> String {
     let start = text.find("#token=").expect("a link") + "#token=".len();
@@ -566,6 +592,14 @@ impl Call {
         self
     }
 
+    /// [`Self::header`] with a value of any bytes a header can carry, also ones that are no
+    /// visible ASCII.
+    pub fn header_bytes(mut self, name: &'static str, value: &[u8]) -> Self {
+        let value = axum::http::HeaderValue::from_bytes(value).unwrap();
+        self.headers.append(name, value);
+        self
+    }
+
     pub fn origin(mut self, origin: Option<&str>) -> Self {
         self.origin = origin.map(str::to_string);
         self
@@ -590,16 +624,15 @@ impl Call {
             request = request.header(header::ORIGIN, origin);
         }
         let body = match (self.raw_body, self.body) {
-            (Some(raw), _) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-                Body::from(raw)
-            }
-            (None, Some(json)) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-                Body::from(json.to_string())
-            }
-            (None, None) => Body::empty(),
+            (Some(raw), _) => Some(Body::from(raw)),
+            (None, Some(json)) => Some(Body::from(json.to_string())),
+            (None, None) => None,
         };
+        // A body is JSON unless the call set a content type of its own.
+        if body.is_some() && !self.headers.contains_key(header::CONTENT_TYPE) {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let body = body.unwrap_or_else(Body::empty);
         let mut request = request.body(body).unwrap();
         request.extensions_mut().insert(ConnectInfo(self.peer));
         let response = router.oneshot(request).await.unwrap();

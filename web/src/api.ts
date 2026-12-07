@@ -969,8 +969,9 @@ export class QaClient {
         }
         const error = (await res.json().catch(() => null)) as Partial<AuthErrorBody> | null;
         if (res.status === 404 && error === null) {
-            // Every 404 of the own login is JSON (`not_found`); a plain one is a server from
-            // before it, e.g. after going back, while the service worker still serves this bundle.
+            // Every 404 of the own login is JSON (`not_found`, `session_not_found`); a plain one
+            // is a server from before it, e.g. after going back, while the service worker still
+            // serves this bundle.
             void checkForNewServiceWorker();
             return authFailure("outdated", res.status, OUTDATED_MESSAGE);
         }

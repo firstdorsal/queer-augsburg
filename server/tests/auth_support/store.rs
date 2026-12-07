@@ -3,6 +3,7 @@
 //! wait for a lock, and the rows of the account notices.
 
 use super::{AuthTest, DEADLINE};
+use backend::auth::device::Device;
 use backend::auth::ids::CeremonyId;
 use backend::auth::tokens::new_token;
 use backend::auth::{SessionRef, CEREMONY_LIFETIME_MS};
@@ -39,7 +40,7 @@ pub fn webauthn() -> webauthn_rs::Webauthn {
 pub async fn session_of(db: &DB, email: &str, now: i64) -> (SessionRef, String, String) {
     let hash = link(db, email, now).await;
     let login = db
-        .login_with_magic_link(&webauthn(), &hash, None, None, now)
+        .login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, now)
         .await
         .unwrap()
         .unwrap();

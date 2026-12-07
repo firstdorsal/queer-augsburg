@@ -4,14 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+use backend::auth::device::Device;
 use backend::auth::store::{CeremonyKind, EditorSession, LinkProblem, LoginRefusal};
 use backend::auth::tokens::new_token;
 use backend::auth::{
-    CEREMONY_LIFETIME_MS, ENDED_SESSION_RETENTION_MS, MAGIC_LINK_LIFETIME_MS, SESSION_ABSOLUTE_MS,
-    SESSION_IDLE_MS,
+    CEREMONY_LIFETIME_MS, ENDED_SESSION_RETENTION_MS, MAGIC_LINK_LIFETIME_MS, SESSIONS_LISTED,
+    SESSION_ABSOLUTE_MS, SESSION_IDLE_MS,
 };
 use backend::db::DB;
-use backend::types::SessionMethod;
+use backend::types::{SessionInfo, SessionMethod};
 use sqlx::Connection;
 use std::sync::Arc;
 
@@ -40,7 +41,7 @@ async fn of_concurrent_uses_of_a_link_exactly_one_wins() {
         let uses = (0..4).map(|_| {
             let db = test.db.clone();
             tokio::spawn(async move {
-                db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
+                db.login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, T0 + 1)
                     .await
             })
         });
@@ -99,8 +100,15 @@ async fn of_parallel_uses_of_a_link_on_open_connections_exactly_one_wins() {
                 let (db, barrier) = (db.clone(), barrier.clone());
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
-                        .await
+                    db.login_with_magic_link(
+                        &webauthn(),
+                        &hash,
+                        None,
+                        Device::default(),
+                        None,
+                        T0 + 1,
+                    )
+                    .await
                 })
             })
             .collect();
@@ -187,14 +195,14 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
         Err(LinkProblem::Expired)
     );
     assert_eq!(
-        db.login_with_magic_link(&webauthn(), &hash, None, None, expired)
+        db.login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, expired)
             .await
             .unwrap()
             .err(),
         Some(LoginRefusal::Link(LinkProblem::Expired))
     );
     let login = db
-        .login_with_magic_link(&webauthn(), &hash, None, None, last)
+        .login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, last)
         .await
         .unwrap()
         .unwrap();
@@ -206,7 +214,7 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
     );
     // Used beats expired.
     assert_eq!(
-        db.login_with_magic_link(&webauthn(), &hash, None, None, expired)
+        db.login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, expired)
             .await
             .unwrap()
             .err(),
@@ -218,7 +226,7 @@ async fn looking_at_a_link_does_not_use_it_and_problems_are_told_apart() {
         Err(LinkProblem::Invalid)
     );
     assert_eq!(
-        db.login_with_magic_link(&webauthn(), &unknown, None, None, T0)
+        db.login_with_magic_link(&webauthn(), &unknown, None, Device::default(), None, T0)
             .await
             .unwrap()
             .err(),
@@ -395,14 +403,18 @@ async fn a_member_without_login_email_is_not_given_a_second_account() {
             "{email}"
         );
         assert_eq!(
-            db.login_with_magic_link(&webauthn(), &hash, None, None, T0 + 1)
+            db.login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, T0 + 1)
                 .await
                 .unwrap()
                 .err(),
             Some(LoginRefusal::Link(LinkProblem::AccountNeedsBoard)),
             "{email}"
         );
-        assert!(db.dev_login(email, None, T0 + 1).await.unwrap().is_none());
+        assert!(db
+            .dev_login(email, Device::default(), None, T0 + 1)
+            .await
+            .unwrap()
+            .is_none());
     }
     let counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM sessions), \
@@ -417,7 +429,14 @@ async fn a_member_without_login_email_is_not_given_a_second_account() {
         .await;
     let hash = link(db, "alex@example.org", T0 + 2 * MINUTE).await;
     let login = db
-        .login_with_magic_link(&webauthn(), &hash, None, None, T0 + 2 * MINUTE)
+        .login_with_magic_link(
+            &webauthn(),
+            &hash,
+            None,
+            Device::default(),
+            None,
+            T0 + 2 * MINUTE,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -448,7 +467,7 @@ async fn an_address_is_one_account_whatever_its_spelling() {
     let first = session_of(db, "  ÄNNE@Example.org", T0).await;
     let second = session_of(db, "änne@example.ORG", T0 + 2 * MINUTE).await;
     let dev = db
-        .dev_login("Änne@example.org", None, T0 + 3 * MINUTE)
+        .dev_login("Änne@example.org", Device::default(), None, T0 + 3 * MINUTE)
         .await
         .unwrap()
         .unwrap();
@@ -723,7 +742,14 @@ async fn revoked_sessions_are_gone_and_logout_all_ends_every_one() {
     // A login with the cookie of a live session ends that session.
     let hash = link(db, "other@example.org", now).await;
     let login = db
-        .login_with_magic_link(&webauthn(), &hash, None, Some(&hash_of(&cookie_b)), now)
+        .login_with_magic_link(
+            &webauthn(),
+            &hash,
+            None,
+            Device::default(),
+            Some(&hash_of(&cookie_b)),
+            now,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -733,6 +759,97 @@ async fn revoked_sessions_are_gone_and_logout_all_ends_every_one() {
         .await
         .unwrap()
         .is_none());
+    test.drop().await;
+}
+
+/// The list of an account's logins at a "now" of the test's, which nothing moves on: the most
+/// recent activity first, of equally recent ones the newest login, of those the row made
+/// last; at most `SESSIONS_LISTED`, among them always the session of the request, however
+/// long ago it was seen, and none of another account.
+#[tokio::test]
+async fn the_list_of_logins_is_ordered_capped_and_holds_the_current_one() {
+    let Some(test) = AuthTest::new().await else {
+        return;
+    };
+    let db = &test.db;
+    let (here, user, _) = session_of(db, "anna@example.org", T0).await;
+    session_of(db, "bob@example.org", T0 + MINUTE).await;
+    let seen = T0 + 10 * MINUTE;
+    let now = seen + MINUTE;
+    // A login of the account made at `created_at` and last seen at `last_seen_at`: its id in
+    // the API.
+    let stored = |created_at: i64, last_seen_at: i64| async move {
+        sqlx::query_scalar::<_, String>(
+            "INSERT INTO sessions (token_hash, user_id, method, created_at, last_seen_at, \
+                 idle_expires_at, absolute_expires_at) \
+             SELECT sha256(gen_random_uuid()::text::bytea), _id, 'MagicLink', $2, $3, $4, $4 \
+             FROM users WHERE email = $1 RETURNING public_id::text",
+        )
+        .bind("anna@example.org")
+        .bind(created_at)
+        .bind(last_seen_at)
+        .bind(now + SESSION_IDLE_MS)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    // The ids of a list in its order, and the ids of its entries that are `current`.
+    let ids = |list: Option<Vec<SessionInfo>>| -> (Vec<String>, Vec<String>) {
+        let list = list.expect("the session of the request is a login");
+        let current = list
+            .iter()
+            .filter(|session| session.current)
+            .map(|session| session.id.clone())
+            .collect();
+        (
+            list.into_iter().map(|session| session.id).collect(),
+            current,
+        )
+    };
+    let here_id: String = test
+        .scalar(&format!(
+            "SELECT public_id::text FROM sessions WHERE id = {}",
+            here.id
+        ))
+        .await;
+
+    let mut id_of = Vec::new();
+    for created_at in [T0 + 1000, T0 + 3000, T0 + 3000, T0 + 2000] {
+        id_of.push(stored(created_at, seen).await);
+    }
+    let (listed, current) = ids(db.sessions_of(&user, here, now).await.unwrap());
+    assert_eq!(
+        listed,
+        [
+            id_of[2].clone(),
+            id_of[1].clone(),
+            id_of[3].clone(),
+            id_of[0].clone(),
+            here_id.clone(),
+        ]
+    );
+    assert_eq!(current, [here_id.as_str()]);
+    // Activity comes before the login's age.
+    test.execute(&format!(
+        "UPDATE sessions SET last_seen_at = {} WHERE public_id = '{}'",
+        seen + 1,
+        id_of[0]
+    ))
+    .await;
+    let (listed, _) = ids(db.sessions_of(&user, here, now).await.unwrap());
+    assert_eq!(listed[..2], [id_of[0].clone(), id_of[2].clone()]);
+
+    // 120 more, each seen after the ones before: the latest 99 and the one of the request.
+    let mut latest = Vec::new();
+    for n in 1..=120 {
+        latest.push(stored(T0, seen + 1 + n).await);
+    }
+    let (listed, current) = ids(db.sessions_of(&user, here, now).await.unwrap());
+    let mut expected: Vec<String> = latest.iter().rev().take(99).cloned().collect();
+    expected.push(here_id.clone());
+    assert_eq!(SESSIONS_LISTED, 100);
+    assert_eq!(listed, expected);
+    assert_eq!(current, [here_id]);
     test.drop().await;
 }
 
@@ -1300,17 +1417,17 @@ async fn a_login_changes_no_capabilities() {
     };
     for (email, at) in [("admin@example.org", T0), ("editor@example.org", T0 + 1)] {
         let hash = link(db, email, at).await;
-        db.login_with_magic_link(&webauthn(), &hash, None, None, at)
+        db.login_with_magic_link(&webauthn(), &hash, None, Device::default(), None, at)
             .await
             .unwrap()
             .unwrap();
     }
-    db.dev_login("admin@example.org", None, T0 + 2)
+    db.dev_login("admin@example.org", Device::default(), None, T0 + 2)
         .await
         .unwrap()
         .unwrap();
     let new = db
-        .dev_login("new@example.org", None, T0 + 3)
+        .dev_login("new@example.org", Device::default(), None, T0 + 3)
         .await
         .unwrap()
         .unwrap();
@@ -1691,7 +1808,7 @@ async fn a_login_without_a_second_factor_records_none_and_a_registrations_ceremo
     };
     let db = &test.db;
     let (session, user, _) = session_of(db, "anna@example.org", T0).await;
-    db.dev_login("anna@example.org", None, T0 + 1)
+    db.dev_login("anna@example.org", Device::default(), None, T0 + 1)
         .await
         .unwrap()
         .unwrap();

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor,\n            second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)\n        RETURNING id\n        ",
+  "query": "\n        INSERT INTO sessions (token_hash, user_id, method, credential_id, second_factor,\n            second_factor_at, created_at, last_seen_at, idle_expires_at, absolute_expires_at,\n            device_browser, device_os, device_kind)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, $12)\n        RETURNING id\n        ",
   "describe": {
     "columns": [
       {
@@ -46,12 +46,15 @@
         "Int8",
         "Int8",
         "Int8",
-        "Int8"
+        "Int8",
+        "Text",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "6371348d3cfb5c2450df290ef8f0d470a6d65eb2543f48e087864a9574b214ba"
+  "hash": "a2d58bc6d02a51a090af2cc8297ca683e9f570af03599bc69b810aaa0221f92c"
 }

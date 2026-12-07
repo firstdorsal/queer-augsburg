@@ -7,6 +7,7 @@
 
 pub mod client_ip;
 pub mod cookie;
+pub mod device;
 pub mod email;
 pub mod error;
 pub mod housekeeping;
@@ -50,9 +51,13 @@ pub(crate) const DAY_MS: i64 = 24 * HOUR_MS;
 pub const SESSION_IDLE_MS: i64 = 30 * DAY_MS;
 /// …and 90 days after the login in any case.
 pub const SESSION_ABSOLUTE_MS: i64 = 90 * DAY_MS;
-/// The idle expiry is moved on at most this often per session (SQL `slide_session`): the
-/// requests in between read the session without writing it.
+/// The idle expiry and the last activity (`last_seen_at`) are moved on at most this often
+/// per session (SQL `slide_session`): the requests in between read the session without
+/// writing it.
 pub const SESSION_TOUCH_INTERVAL_MS: i64 = MINUTE_MS;
+/// As many of an account's logins as `GET /api/auth/sessions/` lists. An account has more
+/// only by asking for links without pause for days; "überall abmelden" ends those too.
+pub const SESSIONS_LISTED: i64 = 100;
 pub const MAGIC_LINK_LIFETIME_MS: i64 = 10 * MINUTE_MS;
 /// One mailed link per address and requesting client in this time…
 pub const MAGIC_LINK_COOLDOWN_MS: i64 = MINUTE_MS;

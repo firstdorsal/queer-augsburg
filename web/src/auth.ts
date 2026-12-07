@@ -126,7 +126,8 @@ const AUTH_ERROR_CODES: Record<AuthErrorCode, true> = {
     invalid_request: true,
     second_factor_required: true,
     second_factor_rejected: true,
-    link_void: true
+    link_void: true,
+    session_not_found: true
 };
 
 export const isAuthErrorCode = (code: unknown): code is AuthErrorCode =>
