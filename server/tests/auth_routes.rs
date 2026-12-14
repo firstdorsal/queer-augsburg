@@ -767,7 +767,10 @@ async fn the_session_cookie_decides_who_a_request_is_from() {
     // domain (cookie tossing): over HTTPS it is never the session, wherever it stands, even
     // when it carries a live token of another account.
     let tossed = test.login_by_link("attacker@example.org").await;
-    let session_of = |cookies: String| Call::get("/api/auth/session/").header("cookie", &cookies);
+    // As bytes: one of the cookies below is no ASCII, which `HeaderValue::from_str` refuses.
+    let session_of = |cookies: String| {
+        Call::get("/api/auth/session/").header_bytes("cookie", cookies.as_bytes())
+    };
     let answer = test.call(session_of(format!("qa_session={tossed}"))).await;
     assert_eq!(answer.code(), "no_session");
     assert!(answer.set_cookies().is_empty(), "nothing of ours to remove");

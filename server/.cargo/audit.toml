@@ -4,26 +4,4 @@
 # version is reachable.
 
 [advisories]
-ignore = [
-    # RUSTSEC-2023-0071, rsa 0.10.0-rc.19 (Marvin attack: key recovery through timing side
-    # channels of operations with an RSA PRIVATE key). Reached only through webauthn-rs 0.6.2
-    # (webauthn-rs-core and webauthn-attestation-ca -> crypto-glue 0.2.2 -> rsa), which uses
-    # RSA only to VERIFY RS256 assertion and attestation signatures with public keys
-    # (`crypto-glue`'s RS256PublicKey / RS256VerifyingKey in webauthn-rs-core's crypto.rs).
-    # The server holds no RSA private key and never decrypts or signs with one, which is
-    # what the attack needs. No fixed version is reachable: rsa 0.10.0 dropped the `sha2`
-    # feature crypto-glue 0.2.2 asks for, and crypto-glue 0.2.2 / webauthn-rs 0.6.2 are the
-    # newest. Revisit when webauthn-rs or crypto-glue moves to rsa >= 0.10.0, or if the server
-    # ever uses an RSA private key.
-    "RUSTSEC-2023-0071",
-    # RUSTSEC-2026-0459, libsqlite3-sys 0.37.0 (SQLite before 3.54.0 can return
-    # uninitialized memory for a crafted database/-wal pair). Only in Cargo.lock, never
-    # built: sqlx is used with `default-features = false` and without its `sqlite` feature,
-    # and `cargo tree -i libsqlite3-sys -e all --all-features --target all` prints nothing.
-    # The lockfile lists it because it lists every optional dependency (sqlx-macros-core ->
-    # sqlx-sqlite). No sqlx-compatible fix exists: sqlx 0.9.0 is the newest release and
-    # sqlx-sqlite 0.9.0 requires libsqlite3-sys >=0.30.1, <0.38.0; the advisory is patched in
-    # >= 0.39.0. Revisit when sqlx releases a version that allows libsqlite3-sys >= 0.39, or
-    # if the server ever enables sqlx's `sqlite` feature.
-    "RUSTSEC-2026-0459",
-]
+ignore = []

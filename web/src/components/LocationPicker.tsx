@@ -384,7 +384,9 @@ export default class LocationPicker extends Component<LocationPickerProps, Locat
                         </div>
                     )}
                     <div
-                        ref={(el) => (this.mapContainer = el)}
+                        ref={(el) => {
+                            this.mapContainer = el;
+                        }}
                         style={{
                             height: "400px",
                             width: "100%",
