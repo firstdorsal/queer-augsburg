@@ -661,6 +661,8 @@ mod tests {
             "anna@example.org:25",
             "mailto:anna@example.org",
             "a@[IPv6:::1]",
+            "a@::1",
+            "a@2001:db8::1",
             "\"an:na\"@example.org",
         ] {
             assert_eq!(parse_login_email(email), None, "{email}");

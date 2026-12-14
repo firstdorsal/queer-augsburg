@@ -15,8 +15,11 @@ pub const MAX_EMAIL_BYTES: usize = 254;
 /// [`MAX_EMAIL_BYTES`], with no control characters. `None` otherwise: also for a spelling the
 /// transport would read as something else (a display name), for a quoted local part, which
 /// spells one mailbox in more than one way (`"anna"@example.org` is `anna@example.org`) that
-/// the fold keeps apart, so one mailbox would get several accounts, and for an address
-/// literal, which the transport refuses. Not lower-cased (see the module comment);
+/// the fold keeps apart, so one mailbox would get several accounts, and for an IP address in
+/// place of a domain (`anna@[192.0.2.1]`, `anna@192.0.2.1`, `anna@2001:db8::1`, the last
+/// one taken by the transport since lettre 0.11.26), which no member's mail needs and whose
+/// IPv6 forms have the colons an Authenticator-App's label cannot take
+/// (`totp::otpauth_url`). Not lower-cased (see the module comment);
 /// NFC here too, so the length is counted and the address checked as it will be stored,
 /// whichever form the keyboard sent.
 pub fn parse_login_email(raw: &str) -> Option<String> {
@@ -30,6 +33,8 @@ pub fn parse_login_email(raw: &str) -> Option<String> {
     let mailbox = mailbox_of(&normalized).ok()?;
     let as_spelled = mailbox.name.is_none()
         && !mailbox.email.user().starts_with('"')
+        && !mailbox.email.domain().starts_with('[')
+        && mailbox.email.domain().parse::<std::net::IpAddr>().is_err()
         && mailbox.email.to_string() == normalized;
     as_spelled.then_some(normalized)
 }
@@ -93,12 +98,16 @@ mod tests {
             "anna@example.org, bob@example.org",
             "Anna <anna@example.org>",
             "<anna@example.org>",
-            // A quoted local part, which the transport sends to as spelled, and an address
-            // literal, which it does not send to.
+            // A quoted local part, which the transport sends to as spelled, and IP addresses
+            // in place of a domain, which it sends to as well.
             "\"a b\"@example.org",
             "\"anna\"@example.org",
             "a@[127.0.0.1]",
             "a@[IPv6:::1]",
+            "a@192.0.2.1",
+            "a@::1",
+            "a@2001:db8::1",
+            "a@::ffff:192.0.2.1",
         ] {
             assert_eq!(parse_login_email(raw), None, "{raw:?}");
         }

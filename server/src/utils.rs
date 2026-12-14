@@ -551,7 +551,24 @@ mod tests {
                 "the envelope names it"
             );
         }
-        for address in ["a@[127.0.0.1]", "a@[IPv6:::1]"] {
+        // IP addresses in place of a domain: the transport sends to them (bracketed and bare
+        // IPv6 since lettre 0.11.26), the login refuses them all the same; a literal that
+        // names no IP address the transport refuses too.
+        for address in [
+            "a@[127.0.0.1]",
+            "a@[IPv6:::1]",
+            "a@192.0.2.1",
+            "a@2001:db8::1",
+        ] {
+            assert_eq!(parse_login_email(address), None, "{address}");
+            let message = message(address).unwrap();
+            assert_eq!(
+                message.envelope().to()[0].to_string(),
+                address,
+                "the envelope names it"
+            );
+        }
+        for address in ["a@[example]", "a@[999.0.0.1]"] {
             assert_eq!(parse_login_email(address), None, "{address}");
             let error = message(address).unwrap_err();
             assert!(
