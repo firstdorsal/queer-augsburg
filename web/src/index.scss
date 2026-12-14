@@ -758,8 +758,10 @@ body,
     gap: 8px;
     margin: 8px 0px;
 
-    // Long labels ("Konto für … anlegen und anmelden") wrap instead of leaving a phone screen.
-    button {
+    // Long labels ("Konto für … anlegen und anmelden") wrap instead of leaving a phone screen;
+    // a link drawn as a button ("In der Authenticator-App öffnen") too.
+    button,
+    a {
         white-space: normal;
     }
 }

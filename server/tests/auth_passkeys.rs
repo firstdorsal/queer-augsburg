@@ -50,10 +50,10 @@ async fn register_and_list() {
         options["authenticatorSelection"]["userVerification"],
         "required"
     );
-    // A discoverable credential where the authenticator can make one.
+    // No discoverable credential: Brave on Android never answers a request for one.
     assert_eq!(
         options["authenticatorSelection"]["residentKey"],
-        "preferred"
+        "discouraged"
     );
     let credential = create(&mut phone, options);
     let finish = register_finish(

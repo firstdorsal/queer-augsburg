@@ -21,10 +21,14 @@ import LoginSecurity from "./LoginSecurity";
 import {
     DELETE_THE_APP_ENTRY,
     firstFactorWarning,
+    KEY_COPIED,
+    KEY_NOT_COPIED,
     keyInGroups,
     LAST_FACTOR_REMOVED,
+    OPEN_IN_APP,
     REMOVAL_ENDS_THIS_LOGIN,
     SETUP_EXPIRED,
+    SETUP_INTRO,
     TOTP_INTRO
 } from "./LoginTotp";
 
@@ -129,7 +133,15 @@ afterEach(async () => {
     await unmountAll();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
 });
+
+/** The page's clipboard, as `navigator.clipboard` gives it; `restoreAllMocks` puts it back. */
+const stubClipboard = (clipboard: { writeText: (text: string) => Promise<void> } | undefined) =>
+    vi.spyOn(navigator, "clipboard", "get").mockReturnValue(clipboard as Clipboard);
+
+/** The status region of the key's copy. */
+const copyRegion = () => root.querySelector('.LoginTotp [role="status"]');
 
 describe("setting up the Authenticator-App", () => {
     it("is offered with what it is, naming apps once", async () => {
@@ -157,6 +169,71 @@ describe("setting up the Authenticator-App", () => {
         expect(shown.replace(/ /g, "")).toBe(secretOfQr);
         // The setup's explanation takes the focus: the button that had it is gone.
         expect(document.activeElement).toBe(root.querySelector('[data-focus="totp-setup"]'));
+    });
+
+    it("hands the setup to an app on this device by its otpauth link", async () => {
+        await mountSection();
+        await click(button(SETUP));
+        expect(text()).toContain(SETUP_INTRO);
+        // Where no app takes the link (every desktop, some apps), the key is the way on.
+        expect(SETUP_INTRO).toContain("Öffnet sich nichts, kopiere den Schlüssel");
+        const links = [...root.querySelectorAll<HTMLAnchorElement>("a")].filter(
+            (link) => link.textContent === OPEN_IN_APP
+        );
+        expect(links).toHaveLength(1);
+        // The same URL as the QR code: issuer and account come with it, nothing to type.
+        expect(links[0].getAttribute("href")).toBe(URL_OF_SECRET);
+    });
+
+    it("has one primary control, Bestätigen: the link does nothing where no app takes it", async () => {
+        await mountSection();
+        await click(button(SETUP));
+        const primary = [
+            ...root.querySelectorAll<HTMLElement>(".LoginTotp a, .LoginTotp button")
+        ].filter((control) => control.classList.contains("bg-ui-btn-primary"));
+        expect(primary.map((control) => control.textContent)).toEqual(["Bestätigen"]);
+    });
+
+    it("copies the key without its spaces and says so, again for a second copy", async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        stubClipboard({ writeText });
+        await mountSection();
+        await click(button(SETUP));
+        expect(copyRegion()?.textContent).toBe("");
+        await click(button("Schlüssel kopieren"));
+        await flush();
+        expect(writeText).toHaveBeenCalledWith(SECRET);
+        expect(copyRegion()?.textContent).toBe(KEY_COPIED);
+        const first = copyRegion()?.firstElementChild;
+        // The same result again is a new text in the region, so it is announced again.
+        await click(button("Schlüssel kopieren"));
+        await flush();
+        expect(writeText).toHaveBeenCalledTimes(2);
+        expect(copyRegion()?.textContent).toBe(KEY_COPIED);
+        expect(copyRegion()?.firstElementChild).not.toBe(first);
+        // The browser's own navigator is untouched.
+        expect(navigator.userAgent).toBeTruthy();
+    });
+
+    it("says how to copy the key when the browser does not let the page", async () => {
+        const writeText = vi.fn().mockRejectedValue(new DOMException("denied", "NotAllowedError"));
+        stubClipboard({ writeText });
+        await mountSection();
+        await click(button(SETUP));
+        await click(button("Schlüssel kopieren"));
+        await flush();
+        expect(copyRegion()?.textContent).toBe(KEY_NOT_COPIED);
+        // The key stays on the page to mark.
+        expect(root.querySelector(".LoginTotpKey")?.textContent).toBe(keyInGroups(SECRET));
+    });
+
+    it("says how to copy the key on a page without a clipboard (not https)", async () => {
+        stubClipboard(undefined);
+        await mountSection();
+        await click(button(SETUP));
+        await click(button("Schlüssel kopieren"));
+        await flush();
+        expect(copyRegion()?.textContent).toBe(KEY_NOT_COPIED);
     });
 
     it("groups any key in fours", () => {

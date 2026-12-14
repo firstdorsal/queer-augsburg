@@ -2042,10 +2042,12 @@ not applied yet.
     `docker logs qa-server`, then `server-update <the release's sha>` brings the release back
     and puts its parked rows back. Each STOP that names its way out is the last line. **While
     the recorded build runs, no second factor is asked for and a passkey logs in by itself
-    again: the owner tells the members.** The web stays (the new web reads the old server's
-    answers and shows no Authenticator-App); `web-update <old sha>` brings the old page. Day
-    step 4 refuses then (`QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted): the way forward
-    is `server-update`.
+    again: the owner tells the members.** A passkey added since the release (registered
+    without asking for a discoverable credential) may be offered only after the member typed
+    the address on the login page; the owner says that too. The web stays (the new web reads
+    the old server's answers and shows no Authenticator-App); `web-update <old sha>` brings the
+    old page. Day step 4 refuses then (`QA_SERVER_IMAGE_TAG` is not the tag day step 1 noted):
+    the way forward is `server-update`.
 -   Drilled on 2026-12-05 against the images built from `git archive 3fff8c39` and from the
     working tree of 2026-12-05 over `d37a605` (the second factor's release before its merge),
     on Postgres 18.6 set up as `qa-pg` (`pg-init.sql`, the servers as `qa_app`): `3fff8c39`
@@ -2056,8 +2058,10 @@ not applied yet.
     server started on it. `3fff8c39` refuses the database with row 3 (`migration 3 was
     previously applied but is missing in the resolved migrations`), and a notice of a new kind
     left unmailed makes its mails for that account fail every minute (`invalid value
-    "TotpAdded" for enum NoticeKind`). Since that run `server/` changed only in a test of
-    `server/src/auth/mod.rs` (`#[cfg(test)]`, in no image).
+    "TotpAdded" for enum NoticeKind`). Since that run `server/` changed in a test of
+    `server/src/auth/mod.rs` (`#[cfg(test)]`, in no image) and in the options of a passkey
+    registration (`residentKey: "discouraged"`, `server/src/auth/webauthn.rs`): no migration,
+    nothing stored, and no drill step registers a passkey.
 -   After the release, smoke test at a browser: log in by link with a passkey ("Passkey
     verwenden"), and with a code of an Authenticator-App; five wrong codes on one link void it
     ("Neuen Link anfordern"); an account without a second factor logs in by the link alone; a

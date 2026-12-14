@@ -21,6 +21,7 @@ import { RememberedFocus } from "../focus";
 import { PASSKEY_NOT_CREATED, passkeysSupported } from "../passkeys";
 import { G } from "../types";
 import { LoginRelogin } from "./LoginRelogin";
+import { PASSKEY_SILENT_MS } from "./LoginSecondFactor";
 import LoginSessions from "./LoginSessions";
 import LoginTotp, { firstFactorWarning, LAST_FACTOR_REMOVED, type TotpAction } from "./LoginTotp";
 import { Button, Input, Loader, Message } from "./ui";
@@ -70,10 +71,29 @@ interface LoginSecurityState {
     readonly totpForms: number;
     readonly confirmLogoutAll: boolean;
     readonly busy: boolean;
+    /** The browser is asked for a new passkey: "Abbrechen" ends the request. */
+    readonly creating: boolean;
     readonly problem: string | null;
-    /** A hint that is no error: the passkey dialog ended without a passkey. */
+    /** A hint that is no error: the passkey dialog ended without a passkey, or shows none. */
     readonly notice: string | null;
 }
+
+/** The way on when this browser makes no passkey; the Authenticator-App only while it is
+ * offered and not set up yet. */
+const addElsewhere = (offerApp: boolean): string =>
+    `richte den Passkey in einem anderen Browser ein${offerApp ? " oder stattdessen die Authenticator-App" : ""}.`;
+
+/**
+ * For a browser that shows no dialog to make a passkey: Brave on Android never answers some
+ * requests, and the page would wait for ever.
+ */
+export const noPasskeyDialogOnAddText = (offerApp: boolean): string =>
+    `Kein Fenster für den Passkey zu sehen? Manche Browser zeigen es nicht an. Brich dann ab und ${addElsewhere(offerApp)}`;
+
+/** A failed request for a new passkey, with the way on: a browser that never answered an
+ * ended request fails the next one too. */
+export const passkeyAddFailedText = (message: string, offerApp: boolean): string =>
+    `${message} Geht es wieder nicht, ${addElsewhere(offerApp)}`;
 
 /**
  * Added to the question before a passkey is deleted when this session proved a passkey: the
@@ -103,6 +123,7 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         totpForms: 0,
         confirmLogoutAll: false,
         busy: false,
+        creating: false,
         problem: null,
         notice: null
     };
@@ -122,6 +143,13 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     private wanted: FactorRequest | null = null;
     /** Shows the new login when the current one gets too old while the page is open. */
     private loginAgeTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Shows `noPasskeyDialogOnAddText` when the browser has not answered a new passkey. */
+    private silentTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Counts the requests for a new passkey and their ends: the answer to one that is no
+     * longer the latest ("Abbrechen" closed its form) is ignored. */
+    private creation = 0;
+    /** The browser is asked for a new passkey; `state.creating` lags until the next render. */
+    private creationWaiting = false;
 
     /**
      * Focuses a name field when it appears (Enter and Escape act on it at once), and only then:
@@ -160,7 +188,20 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
     componentWillUnmount = () => {
         this.unmounted = true;
         clearTimeout(this.loginAgeTimer);
+        this.endCreation();
     };
+
+    /** Ends a waiting request for a new passkey; an answer that still comes is ignored. Not
+     * waiting for it to end: a browser that never answered may not end it either. */
+    private endCreation = () => {
+        this.creation++;
+        clearTimeout(this.silentTimer);
+        if (this.creationWaiting) this.props.g.passkeyCeremonies.cancel();
+        this.creationWaiting = false;
+    };
+
+    /** The Authenticator-App is a way on for a passkey this browser does not make. */
+    private offerApp = () => this.state.totpAvailable && this.state.totpConfirmedAt === null;
 
     /** Changes the state and moves the focus to `focus` once it is rendered. */
     private setStateAndFocus = <K extends keyof LoginSecurityState>(
@@ -277,9 +318,11 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
         if (failure.code === "reauth_required" && request !== null) {
             // The explanation with its button replaces the forms and the server's text.
             clearTimeout(this.loginAgeTimer);
+            this.endCreation();
             this.focusNext = `relogin-${request.action}`;
             this.setState(({ totpForms }) => ({
                 busy: false,
+                creating: false,
                 adding: null,
                 renaming: null,
                 deleting: null,
@@ -317,11 +360,28 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
             return;
         }
         this.startBusy();
+        // Counted before the server is asked: a new login meanwhile (`reauth_required` of the
+        // Authenticator-App's section) closes the form, and the browser is then not asked.
+        const creation = ++this.creation;
         const start = await client.passkey_register_start();
-        if (this.unmounted) return;
+        if (this.unmounted || creation !== this.creation) return;
         if (!start.ok) return this.failed(start, { action: "passkey-add", passkey: null });
-        const created = await this.props.g.passkeyCeremonies.create(start.options);
-        if (this.unmounted) return;
+        const request = this.props.g.passkeyCeremonies.create(start.options);
+        this.creationWaiting = true;
+        this.setState({ creating: true });
+        // Every end of a request (`endCreation`, its answer) clears this timer with it.
+        this.silentTimer = setTimeout(
+            () => this.setState({ notice: noPasskeyDialogOnAddText(this.offerApp()) }),
+            PASSKEY_SILENT_MS
+        );
+        const created = await request;
+        // Ended ("Abbrechen", a new login, the page left): its form is gone, whatever the
+        // browser answers.
+        if (this.unmounted || creation !== this.creation) return;
+        this.creationWaiting = false;
+        clearTimeout(this.silentTimer);
+        // The browser answered: the hint for a missing dialog no longer applies.
+        this.setState({ creating: false, notice: null });
         if (!created.ok) {
             // The form stays for another try. A dialog that ended without a passkey is no
             // error, but need not be the member's doing (WebKit without a recent click), so it
@@ -329,7 +389,12 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
             const { kind, message } = created;
             this.setState({
                 busy: false,
-                problem: kind === "exists" || kind === "failed" ? message : null,
+                problem:
+                    kind === "exists"
+                        ? message
+                        : kind === "failed"
+                          ? passkeyAddFailedText(message, this.offerApp())
+                          : null,
                 notice: kind === "cancelled" ? PASSKEY_NOT_CREATED : null
             });
             return;
@@ -655,13 +720,21 @@ export default class LoginSecurity extends Component<LoginSecurityProps, LoginSe
                         Weiter
                     </Button>
                     <Button
-                        disabled={busy}
-                        onClick={() =>
+                        // Usable while the browser is asked: some never answer.
+                        disabled={busy && !this.state.creating}
+                        onClick={() => {
+                            this.endCreation();
                             this.setStateAndFocus(
-                                { adding: null, problem: null, notice: null },
+                                {
+                                    adding: null,
+                                    busy: false,
+                                    creating: false,
+                                    problem: null,
+                                    notice: null
+                                },
                                 this.state.loginTooOld ? "relogin-passkey-add" : "add"
-                            )
-                        }
+                            );
+                        }}
                     >
                         Abbrechen
                     </Button>

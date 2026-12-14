@@ -34,6 +34,18 @@ export const REMOVAL_ENDS_THIS_LOGIN =
 export const SETUP_EXPIRED =
     "Die Einrichtung hat zu lange gedauert. Lösche den neuen Eintrag in deiner Authenticator-App und richte sie noch einmal ein.";
 
+/** What the setup asks for: the app link on this device, the key where no app takes the link
+ * (every desktop, some apps), the QR code from another device. */
+export const SETUP_INTRO =
+    "Ist die Authenticator-App auf diesem Gerät, tippe auf „In der Authenticator-App öffnen“. Öffnet sich nichts, kopiere den Schlüssel und gib ihn in der App ein. Ist die App auf einem anderen Gerät, scanne dort den QR-Code. Bestätige die Einrichtung dann mit dem Code, den die App anzeigt.";
+
+/** The link that hands the setup to an app on this device (`otpauth://`). */
+export const OPEN_IN_APP = "In der Authenticator-App öffnen";
+
+export const KEY_COPIED = "Schlüssel kopiert.";
+export const KEY_NOT_COPIED =
+    "Der Schlüssel ließ sich nicht kopieren. Markiere ihn und kopiere ihn selbst.";
+
 /** The key as an app's manual entry asks for it: in groups of four. */
 export const keyInGroups = (secret: string): string => secret.match(/.{1,4}/g)?.join(" ") ?? "";
 
@@ -72,11 +84,24 @@ interface LoginTotpState {
     readonly removing: boolean;
     readonly busy: boolean;
     readonly problem: string | null;
+    /** What became of "Schlüssel kopieren": `KEY_COPIED` or `KEY_NOT_COPIED`. */
+    readonly copied: string | null;
+    /** Counts the copies: each result is a new text in the status region, so a second copy
+     * with the same result is announced again. */
+    readonly copies: number;
 }
 
 /** "Authenticator-App" in "Anmeldung" on /ich: set it up, see it, remove it. One per account. */
 export default class LoginTotp extends Component<LoginTotpProps, LoginTotpState> {
-    state: LoginTotpState = { setup: null, code: "", removing: false, busy: false, problem: null };
+    state: LoginTotpState = {
+        setup: null,
+        code: "",
+        removing: false,
+        busy: false,
+        problem: null,
+        copied: null,
+        copies: 0
+    };
 
     private unmounted = false;
     /** The `data-focus` of the control to focus after the next render (see LoginSecurity). */
@@ -147,7 +172,12 @@ export default class LoginTotp extends Component<LoginTotpProps, LoginTotpState>
         }
         if (!result.ok) return this.failed(result, "totp-add");
         this.setStateAndFocus(
-            { busy: false, code: "", setup: { secret: result.secret, url: result.otpauth_url } },
+            {
+                busy: false,
+                code: "",
+                copied: null,
+                setup: { secret: result.secret, url: result.otpauth_url }
+            },
             "totp-setup"
         );
     };
@@ -199,6 +229,19 @@ export default class LoginTotp extends Component<LoginTotpProps, LoginTotpState>
             return;
         }
         this.failed(result, "totp-delete");
+    };
+
+    /** Copies the key without its spaces, as an app's manual entry takes it. */
+    private copyKey = async (secret: string) => {
+        try {
+            await navigator.clipboard.writeText(secret);
+            if (!this.unmounted)
+                this.setState(({ copies }) => ({ copied: KEY_COPIED, copies: copies + 1 }));
+        } catch {
+            // No clipboard (an insecure page, a refused permission): the key is on the page.
+            if (!this.unmounted)
+                this.setState(({ copies }) => ({ copied: KEY_NOT_COPIED, copies: copies + 1 }));
+        }
     };
 
     private renderProblem = () =>
@@ -287,13 +330,38 @@ export default class LoginTotp extends Component<LoginTotpProps, LoginTotpState>
                     data-focus="totp-setup"
                     aria-describedby={this.props.firstFactor ? "first-factor-totp" : undefined}
                 >
-                    Scanne den QR-Code mit deiner Authenticator-App oder gib dort den Schlüssel ein.
-                    Bestätige die Einrichtung dann mit dem Code, den die App anzeigt.
+                    {SETUP_INTRO}
                 </p>
+                <div className="LoginActions">
+                    {/* Not the primary: where no app takes the link it does nothing. */}
+                    <Button href={setup.url}>
+                        {OPEN_IN_APP}
+                    </Button>
+                </div>
                 <QrCode url={setup.url} label="QR-Code für die Authenticator-App" />
                 <p>
-                    Schlüssel: <code className="LoginTotpKey">{keyInGroups(setup.secret)}</code>
+                    Oder gib den Schlüssel in der App ein:{" "}
+                    <code className="LoginTotpKey">{keyInGroups(setup.secret)}</code>
                 </p>
+                <div className="LoginActions">
+                    <Button onClick={() => void this.copyKey(setup.secret)}>
+                        Schlüssel kopieren
+                    </Button>
+                </div>
+                {/* Always on the page: a live region inserted together with its text is not
+                    reliably announced. */}
+                <div role="status" className="LoginNotice">
+                    {this.state.copied && (
+                        <Message
+                            key={this.state.copies}
+                            showIcon
+                            type={this.state.copied === KEY_COPIED ? "success" : "warning"}
+                            role="none"
+                        >
+                            {this.state.copied}
+                        </Message>
+                    )}
+                </div>
                 <form className="LoginForm" noValidate onSubmit={this.finish}>
                     <label htmlFor="totp-setup-code">Code aus der Authenticator-App</label>
                     <CodeInput

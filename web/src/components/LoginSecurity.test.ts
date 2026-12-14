@@ -10,7 +10,13 @@ import { PASSKEY_NOT_CREATED, type PasskeyCeremonies } from "../passkeys";
 import { button, buttons, click, dropFocus, flush, mount, testG, unmountAll } from "../testDom";
 import { creationOptions, currentSession } from "../testFixtures";
 import { RELOGIN_BUTTON, RELOGIN_REASON } from "./LoginRelogin";
-import LoginSecurity, { DELETE_ENDS_THIS_LOGIN, PASSKEYS_INTRO } from "./LoginSecurity";
+import { PASSKEY_SILENT_MS } from "./LoginSecondFactor";
+import LoginSecurity, {
+    DELETE_ENDS_THIS_LOGIN,
+    noPasskeyDialogOnAddText,
+    PASSKEYS_INTRO,
+    passkeyAddFailedText
+} from "./LoginSecurity";
 import { LAST_FACTOR_REMOVED } from "./LoginTotp";
 
 const router = vi.hoisted(() => ({ route: vi.fn() }));
@@ -213,6 +219,284 @@ describe("adding a passkey", () => {
         await click(button("Weiter"));
         expect(root.textContent).not.toContain(PASSKEY_NOT_CREATED);
         expect(root.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it("names the way out when the browser shows no dialog, and Abbrechen ends the request", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let answer: (value: unknown) => void = () => {};
+        // Brave on Android: the request for a new passkey is never answered.
+        ceremonies.create.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        const region = root.querySelector('[role="status"]');
+        expect(button("Abbrechen").disabled).toBe(false);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS - 1);
+        });
+        expect(region?.textContent).toBe("");
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(1);
+        });
+        // The account has no Authenticator-App yet: it is the other way on.
+        expect(region?.textContent).toBe(noPasskeyDialogOnAddText(true));
+        await click(button("Abbrechen"));
+        expect(ceremonies.cancel).toHaveBeenCalledOnce();
+        // The form closes at once, whether or not the browser ends its request.
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+        expect(region?.textContent).toBe("");
+        expect(document.activeElement).toBe(button("Passkey hinzufügen"));
+        // A late answer of the ended request changes nothing.
+        await act(() => answer({ ok: false, kind: "aborted", message: "" }));
+        await flush();
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+        expect(region?.textContent).toBe("");
+        expect(button("Passkey hinzufügen").disabled).toBe(false);
+    });
+
+    it("offers only another browser when the account has the Authenticator-App already", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        vi.mocked(client.totp).mockResolvedValue({ ok: true, confirmed_at: 5 });
+        ceremonies.create.mockReturnValue(new Promise(() => {}));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS);
+        });
+        expect(root.querySelector('[role="status"]')?.textContent).toBe(
+            noPasskeyDialogOnAddText(false)
+        );
+        expect(noPasskeyDialogOnAddText(false)).not.toContain("Authenticator-App");
+        expect(noPasskeyDialogOnAddText(true)).toContain(
+            "in einem anderen Browser ein oder stattdessen die Authenticator-App."
+        );
+    });
+
+    it("offers only another browser where the server has no Authenticator-App", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        // The way back's server answers the app's route like this.
+        vi.mocked(client.totp).mockResolvedValue(failure("outdated", 400));
+        ceremonies.create.mockReturnValue(new Promise(() => {}));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS);
+        });
+        expect(root.querySelector('[role="status"]')?.textContent).toBe(
+            noPasskeyDialogOnAddText(false)
+        );
+    });
+
+    it("words a failed request without the app where the server has none", async () => {
+        const message = "Der Passkey konnte nicht eingerichtet werden. Bitte versuche es noch einmal.";
+        vi.mocked(client.totp).mockResolvedValue(failure("outdated", 400));
+        ceremonies.create.mockResolvedValue({ ok: false, kind: "failed", message });
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        expect(root.querySelector('[role="alert"]')?.textContent).toBe(
+            passkeyAddFailedText(message, false)
+        );
+    });
+
+    it("asks the browser nothing when a new login closed the form while the server was asked", async () => {
+        let started: (value: Awaited<ReturnType<QaClient["passkey_register_start"]>>) => void =
+            () => {};
+        vi.mocked(client.passkey_register_start).mockReturnValue(
+            new Promise((resolve) => (started = resolve))
+        );
+        vi.spyOn(client, "totp_register_start").mockResolvedValue(
+            failure("reauth_required", 403)
+        );
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await click(button("Authenticator-App einrichten"));
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+        await act(() => started({ ok: true, ceremony_id: "r1", options: creationOptions() }));
+        await flush();
+        expect(ceremonies.create).not.toHaveBeenCalled();
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+    });
+
+    it("drops the hint once a slow dialog made the passkey", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let answer: (value: unknown) => void = () => {};
+        // A security key's PIN and touch, or a phone over the QR code: past the hint's time.
+        ceremonies.create.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+        vi.spyOn(client, "passkey_register_finish").mockResolvedValue({
+            ok: true,
+            passkey: { id: "pk-3", name: "Neu", created_at: 4, last_used_at: null }
+        });
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS);
+        });
+        const region = root.querySelector('[role="status"]');
+        expect(region?.textContent).toBe(noPasskeyDialogOnAddText(true));
+        await act(() => answer({ ok: true, credential: { id: "k" } }));
+        await flush();
+        expect(client.passkey_register_finish).toHaveBeenCalledOnce();
+        expect(region?.textContent).toBe("");
+        expect(buttons("Umbenennen")).toHaveLength(3);
+    });
+
+    it("names the way out with a request the browser failed", async () => {
+        const message = "Der Passkey konnte nicht eingerichtet werden. Bitte versuche es noch einmal.";
+        ceremonies.create.mockResolvedValue({ ok: false, kind: "failed", message });
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        expect(root.querySelector('[role="alert"]')?.textContent).toBe(
+            passkeyAddFailedText(message, true)
+        );
+        expect(passkeyAddFailedText(message, true)).toBe(
+            `${message} Geht es wieder nicht, richte den Passkey in einem anderen Browser ein oder stattdessen die Authenticator-App.`
+        );
+        expect(button("Weiter").disabled).toBe(false);
+    });
+
+    it("keeps Abbrechen off while the server is asked: only the browser's request can end", async () => {
+        let started: (value: Awaited<ReturnType<QaClient["passkey_register_start"]>>) => void =
+            () => {};
+        let finished: (value: Awaited<ReturnType<QaClient["passkey_register_finish"]>>) => void =
+            () => {};
+        vi.mocked(client.passkey_register_start).mockReturnValue(
+            new Promise((resolve) => (started = resolve))
+        );
+        vi.spyOn(client, "passkey_register_finish").mockReturnValue(
+            new Promise((resolve) => (finished = resolve))
+        );
+        ceremonies.create.mockResolvedValue({ ok: true, credential: { id: "k" } });
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        expect(button("Abbrechen").disabled).toBe(true);
+        await act(() => started({ ok: true, ceremony_id: "r1", options: creationOptions() }));
+        await flush();
+        expect(client.passkey_register_finish).toHaveBeenCalledOnce();
+        expect(button("Abbrechen").disabled).toBe(true);
+        await act(() =>
+            finished({
+                ok: true,
+                passkey: { id: "pk-3", name: "Neu", created_at: 4, last_used_at: null }
+            })
+        );
+        await flush();
+        expect(buttons("Umbenennen")).toHaveLength(3);
+    });
+
+    it("never saves a passkey whose request Abbrechen ended, though the browser made it", async () => {
+        let answer: (value: unknown) => void = () => {};
+        ceremonies.create.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+        vi.spyOn(client, "passkey_register_finish");
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await click(button("Abbrechen"));
+        await act(() => answer({ ok: true, credential: { id: "k" } }));
+        await flush();
+        expect(client.passkey_register_finish).not.toHaveBeenCalled();
+        expect(buttons("Umbenennen")).toHaveLength(2);
+    });
+
+    it("ignores the ended request's answer in the next try, which keeps its hint", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let first: (value: unknown) => void = () => {};
+        let second: (value: unknown) => void = () => {};
+        ceremonies.create
+            .mockReturnValueOnce(new Promise((resolve) => (first = resolve)))
+            .mockReturnValueOnce(new Promise((resolve) => (second = resolve)));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await click(button("Abbrechen"));
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await act(() => first({ ok: false, kind: "cancelled", message: "" }));
+        await flush();
+        // The second request still waits: no hint, the form busy.
+        expect(root.textContent).not.toContain(PASSKEY_NOT_CREATED);
+        expect(button("Abbrechen").disabled).toBe(false);
+        // The first answer did not stop the second request's hint.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS);
+        });
+        const region = root.querySelector('[role="status"]');
+        expect(region?.textContent).toBe(noPasskeyDialogOnAddText(true));
+        await act(() => second({ ok: false, kind: "cancelled", message: "" }));
+        await flush();
+        expect(region?.textContent).toBe(PASSKEY_NOT_CREATED);
+    });
+
+    it("ends a waiting request when a new login replaces the form", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let answer: (value: unknown) => void = () => {};
+        ceremonies.create.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+        vi.spyOn(client, "totp_register_start").mockResolvedValue(
+            failure("reauth_required", 403)
+        );
+        vi.spyOn(client, "passkey_register_finish");
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        // The way out the hint names, taken while the browser still waits.
+        await click(button("Authenticator-App einrichten"));
+        expect(ceremonies.cancel).toHaveBeenCalledOnce();
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+        // No hint for a request that is over, and its late answer changes nothing.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(PASSKEY_SILENT_MS);
+        });
+        await act(() => answer({ ok: true, credential: { id: "k" } }));
+        await flush();
+        expect(client.passkey_register_finish).not.toHaveBeenCalled();
+        expect(root.querySelector('[role="status"]')?.textContent).toBe("");
+        expect(root.querySelector("#new-passkey-name")).toBeNull();
+    });
+
+    it("ends a waiting request when the page is left", async () => {
+        ceremonies.create.mockReturnValue(new Promise(() => {}));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        expect(ceremonies.cancel).not.toHaveBeenCalled();
+        await unmountAll();
+        expect(ceremonies.cancel).toHaveBeenCalledOnce();
+    });
+
+    it("leaves other requests alone when the page is left without one", async () => {
+        await mountSection();
+        await unmountAll();
+        expect(ceremonies.cancel).not.toHaveBeenCalled();
+    });
+
+    it("leaves other requests alone when the page is left after a passkey was added", async () => {
+        ceremonies.create.mockResolvedValue({ ok: true, credential: { id: "k" } });
+        vi.spyOn(client, "passkey_register_finish").mockResolvedValue({
+            ok: true,
+            passkey: { id: "pk-3", name: "Neu", created_at: 4, last_used_at: null }
+        });
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        expect(buttons("Umbenennen")).toHaveLength(3);
+        await unmountAll();
+        expect(ceremonies.cancel).not.toHaveBeenCalled();
+    });
+
+    it("ends its request once: Abbrechen, then leaving the page, cancels nothing more", async () => {
+        ceremonies.create.mockReturnValue(new Promise(() => {}));
+        await mountSection();
+        await click(button("Passkey hinzufügen"));
+        await click(button("Weiter"));
+        await click(button("Abbrechen"));
+        await unmountAll();
+        expect(ceremonies.cancel).toHaveBeenCalledOnce();
     });
 
     it("explains a browser without WebAuthn; the list stays usable", async () => {

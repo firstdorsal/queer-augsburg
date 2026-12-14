@@ -22,8 +22,8 @@ use webauthn_rs_proto::{
     AllowCredentials, AttestationConveyancePreference, AuthenticatorSelectionCriteria,
     AuthenticatorTransport, CredProtect, CredentialProtectionPolicy, PubKeyCredParams,
     PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
-    PublicKeyCredentialRequestOptions, RelyingParty, RequestRegistrationExtensions, User,
-    UserVerificationPolicy,
+    PublicKeyCredentialRequestOptions, RelyingParty, RequestRegistrationExtensions,
+    ResidentKeyRequirement, User, UserVerificationPolicy,
 };
 
 /// The relying party of the website: its host is the RP id, its origin the only one allowed.
@@ -84,16 +84,15 @@ pub(crate) fn login_options(
     })
 }
 
-/// The options of a registration for the browser, asking for a discoverable credential where
-/// the authenticator can make one. webauthn-rs's passkey registration says
-/// `residentKey: "discouraged"`, with which security keys, Windows Hello and some password
-/// managers make a credential a browser can offer only for a request that names it. No
-/// request of this server needs a discoverable one: "preferred" keeps a login that offers the
-/// site's passkeys by itself possible for every passkey registered until then, at the cost of
-/// a resident slot on a security key. It changes only the authenticator's choice: webauthn-rs
-/// does not check residency when it finishes the registration, and `requireResidentKey` stays
-/// `false`, so an authenticator without room for one still registers. An error if webauthn-rs
-/// made options without the selection this changes.
+/// The options of a registration for the browser, as webauthn-rs's passkey registration makes
+/// them: `residentKey: "discouraged"`. A passkey is only ever asked for by a request that names
+/// the account's passkeys (the second step of a login), so no discoverable credential is
+/// needed. Asking for one ("preferred": a discoverable credential where the authenticator can
+/// make one) sends Chromium on Android down the passkey route of Google Play services, where
+/// Brave on Android never shows a dialog: the registration then waits for ever. Measured in
+/// Brave on an Android phone with a security key on 2026-12-07 and 2026-12-08, with exactly
+/// these options: "preferred" showed no dialog, "discouraged" registered. An error if
+/// webauthn-rs made options without a selection or without its `residentKey`.
 pub fn registration_options(
     challenge: CreationChallengeResponse,
 ) -> anyhow::Result<PasskeyCreationOptions> {
@@ -120,12 +119,12 @@ pub fn registration_options(
     );
     let Some(AuthenticatorSelectionCriteria {
         authenticator_attachment,
-        resident_key: _,
-        require_resident_key: _,
+        resident_key: Some(resident_key),
+        require_resident_key,
         user_verification,
     }) = authenticator_selection
     else {
-        bail!("webauthn-rs made registration options without authenticatorSelection");
+        bail!("webauthn-rs made registration options without authenticatorSelection.residentKey");
     };
     ensure!(
         authenticator_attachment.is_none(),
@@ -168,8 +167,12 @@ pub fn registration_options(
             })
             .transpose()?,
         authenticator_selection: PasskeyAuthenticatorSelection {
-            resident_key: PasskeyResidentKey::Preferred,
-            require_resident_key: false,
+            resident_key: match resident_key {
+                ResidentKeyRequirement::Discouraged => PasskeyResidentKey::Discouraged,
+                ResidentKeyRequirement::Preferred => PasskeyResidentKey::Preferred,
+                ResidentKeyRequirement::Required => PasskeyResidentKey::Required,
+            },
+            require_resident_key,
             user_verification: user_verification_of(user_verification),
         },
         attestation: attestation.map(|attestation| match attestation {
@@ -399,18 +402,14 @@ pub(crate) mod tests {
                 Some(vec![passkey.cred_id().clone()]),
             )
             .unwrap();
-        let mut expected = serde_json::to_value(&registration).unwrap()["publicKey"].clone();
-        assert_eq!(
-            expected["authenticatorSelection"]["residentKey"],
-            "discouraged"
-        );
-        expected["authenticatorSelection"]["residentKey"] = "preferred".into();
+        let expected = serde_json::to_value(&registration).unwrap()["publicKey"].clone();
         let typed = serde_json::to_value(registration_options(registration).unwrap()).unwrap();
         assert_eq!(typed, expected);
+        // No discoverable credential: Brave on Android never answers a request for one.
         assert_eq!(
             typed["authenticatorSelection"],
             serde_json::json!({
-                "residentKey": "preferred",
+                "residentKey": "discouraged",
                 "requireResidentKey": false,
                 "userVerification": "required"
             })
@@ -458,19 +457,32 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("extensions"), "{error}");
     }
 
-    /// Options without the selection that "preferred" goes into are an error, not options
-    /// that silently ask for no discoverable credential.
+    /// Options without a selection, or with one that names no resident key, are an error,
+    /// not options that silently leave the choice to the browser.
     #[test]
     fn registration_options_without_a_selection_are_refused() {
-        let (mut registration, _) = webauthn()
-            .start_passkey_registration(uuid::Uuid::new_v4(), "a@b.de", "a@b.de", None)
-            .unwrap();
-        registration.public_key.authenticator_selection = None;
-        let error = registration_options(registration).unwrap_err();
-        assert!(
-            error.to_string().contains("authenticatorSelection"),
-            "{error}"
-        );
+        let start = || {
+            webauthn()
+                .start_passkey_registration(uuid::Uuid::new_v4(), "a@b.de", "a@b.de", None)
+                .unwrap()
+                .0
+        };
+        let mut without_selection = start();
+        without_selection.public_key.authenticator_selection = None;
+        let mut without_resident_key = start();
+        without_resident_key
+            .public_key
+            .authenticator_selection
+            .as_mut()
+            .unwrap()
+            .resident_key = None;
+        for registration in [without_selection, without_resident_key] {
+            let error = registration_options(registration).unwrap_err();
+            assert!(
+                error.to_string().contains("authenticatorSelection"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
