@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Step P1 of the Postgres cutover (pin-mongo-server.sh) and update-containers.sh against a real
-# docker daemon: a scratch compose project, a local registry (so images have digests as on
-# Docker Hub) and two stand-ins built from nginx:alpine. The "Mongo build" answers on
+# docker daemon: a scratch compose project, a local registry (so images have digests as in
+# GHCR) and two stand-ins built from nginx:alpine. The "Mongo build" answers on
 # /api/meetings_overview/ only with a mongodb:// db.url; the "Postgres build" exits 1 with one,
 # as the real server does (DB::connect before it listens).
 #

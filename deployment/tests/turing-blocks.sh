@@ -66,7 +66,7 @@ for file in "$work/blocks"/*.sh "$work/streams"/*.sh; do
     if grep -nE 'config --images *\|' "$work/joined.sh"; then
         fail "$what pipes 'config --images' into a command that may stop reading"
     fi
-    if grep -nE "(grep|sed)[^|]*'?\^ {2,}image: (firstdorsal/queer-augsburg-web|\\\$WEB)" "$file"; then
+    if grep -nE "(grep|sed)[^|]*'?\^ {2,}image: ([^ ]*queer-augsburg-web|\\\$WEB)" "$file"; then
         fail "$what matches the web's image line at a fixed indentation"
     fi
     checked=$((checked + 1))

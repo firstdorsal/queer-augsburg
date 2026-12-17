@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sets the tag of the server image in an .env (on turing: results/.env). The compose file
-# runs `firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}` and refuses to start
+# runs `ghcr.io/firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}` and refuses to start
 # without it, so the tag in .env alone decides which build runs: a deploy sets the new tag,
 # going back sets the previous one. A tag names one build: the `:<short sha>` CI pushes, or
 # a local tag like `pre-postgres` made with `docker tag` from a running container's image.

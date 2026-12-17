@@ -17,7 +17,7 @@ services:
             context: {{ $config.qa.web.build.path }}
             dockerfile: {{ $config.qa.web.build.dockerfile }}
         {{- else }}
-        image: firstdorsal/queer-augsburg-web
+        image: ghcr.io/firstdorsal/queer-augsburg-web
         {{- end }}        
         container_name: qa-web
         restart: always
@@ -103,7 +103,7 @@ services:
         # One CI build, named by the tag in .env (set-server-image.sh, README "Server image"),
         # never `latest`: a pull cannot swap the server, the Mongo and the Postgres build
         # cannot be confused, and going back is setting the previous tag.
-        image: firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG:?set QA_SERVER_IMAGE_TAG in .env, see deployment/README.md}
+        image: ghcr.io/firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG:?set QA_SERVER_IMAGE_TAG in .env, see deployment/README.md}
         {{- end }}
         
         container_name: qa-server
@@ -236,7 +236,7 @@ services:
             POSTGRES_APP_PASSWORD: $POSTGRES_APP_PASSWORD_QA
             # Bytewise ordering and Postgres's own Unicode case mapping, independent of the
             # image's system locale: the order MongoDB had, and what the tests run against
-            # (server/dev/docker-compose.yml and .gitlab-ci.yml set the same arguments).
+            # (server/dev/docker-compose.yml and .github/workflows/ci.yml set the same arguments).
             POSTGRES_INITDB_ARGS: "--locale-provider=builtin --builtin-locale=C.UTF-8 --encoding=UTF8 --data-checksums"
         healthcheck:
             # Over TCP, not the socket: on the first start the image runs initdb and the init

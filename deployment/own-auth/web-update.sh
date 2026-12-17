@@ -7,9 +7,9 @@
 #
 # Stops, with nothing changed: no short sha; the live web line is not a short-sha tag (before
 # day step 6, and after "Going back" step 2, qa-web stays on O0's digest: every web build of
-# main has the new login); the image cannot be pulled (CI pushes `:<short sha>` only when the
-# push changed the web). Then: compose does not name the tag after the edit; qa-web runs another
-# image than the one pulled.
+# main has the new login); the image cannot be pulled (CI pushes `:<short sha>` only for the last
+# commit of a push to main, after its tests). Then: compose does not name the tag after the
+# edit; qa-web runs another image than the one pulled.
 #
 #     bash deployment/own-auth/on-turing.sh web-update <short sha>
 #
@@ -27,7 +27,7 @@ IMAGE="$WEB:$1"
 if [ "$(web_lines docker-compose.yml ':[0-9a-f]{8}')" != 1 ]; then
     stop "qa-web is not on a short-sha tag (day step 6 has not run, or \"Going back\" pinned O0's digest): no web update now; nothing was changed"
 fi
-BEFORE=$(sed -n -E "s#^ *image: ($WEB:[0-9a-f]{8})\$#\\1#p" docker-compose.yml)
+BEFORE=$(sed -n -E "s#^ *image: ($WEB_RE:[0-9a-f]{8})\$#\\1#p" docker-compose.yml)
 docker pull "$IMAGE" || stop "$IMAGE cannot be pulled (does the commit's docker-build-web job exist and is it green?); nothing was changed"
 WANT=$(image_id "$IMAGE")
 [ -n "$WANT" ] || stop "$IMAGE has no image ID after the pull; nothing was changed"

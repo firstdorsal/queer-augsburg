@@ -104,8 +104,8 @@ pull() {
 # The image a service of the compose file names (run in results/).
 service_ref() {
     case "$1" in
-        qa-server) echo "firstdorsal/queer-augsburg-server:$(sed -n 's/^QA_SERVER_IMAGE_TAG=//p' .env)" ;;
-        qa-web) sed -n 's/^ *image: \(firstdorsal\/queer-augsburg-web.*\)$/\1/p' docker-compose.yml ;;
+        qa-server) echo "ghcr.io/firstdorsal/queer-augsburg-server:$(sed -n 's/^QA_SERVER_IMAGE_TAG=//p' .env)" ;;
+        qa-web) sed -n 's/^ *image: \(ghcr\.io\/firstdorsal\/queer-augsburg-web.*\)$/\1/p' docker-compose.yml ;;
         *) echo "unexpected service $1" >&2; exit 99 ;;
     esac
 }
@@ -276,7 +276,7 @@ case "$*" in
         ;;
     "compose -p results "*) ;;
     "pull "*) pull "$2" ;;
-    "image inspect sha256:0ld --format "*) printf 'firstdorsal/queer-augsburg-web@sha256:%s\n' "$(printf 'a%.0s' $(seq 64))" ;;
+    "image inspect sha256:0ld --format "*) printf 'ghcr.io/firstdorsal/queer-augsburg-web@sha256:%s\n' "$(printf 'a%.0s' $(seq 64))" ;;
     "image inspect "*" --format {{.Id}}")
         [ -s "$STUB_IMAGES/$(key "$3")" ] || { echo "Error: No such image: $3" >&2; exit 1; }
         cat "$STUB_IMAGES/$(key "$3")"
@@ -349,8 +349,8 @@ esac
 STUB
 chmod +x "$work/bin/docker"
 
-DIGEST_LINE="firstdorsal/queer-augsburg-web@sha256:$(printf 'a%.0s' $(seq 64))"
-RELEASE_TAG=firstdorsal/queer-augsburg-web:9c8d7e6f
+DIGEST_LINE="ghcr.io/firstdorsal/queer-augsburg-web@sha256:$(printf 'a%.0s' $(seq 64))"
+RELEASE_TAG=ghcr.io/firstdorsal/queer-augsburg-web:9c8d7e6f
 key() { printf '%s' "$1" | tr '/:@' '___'; }
 id_of() { echo "sha256:id-$(key "$1")"; }
 
@@ -359,8 +359,8 @@ id_of() { echo "sha256:id-$(key "$1")"; }
 # two-space as production's does, and, with mows-cli, the one render.sh renders from a
 # production-like config (TLS, public routing, no builds, traefik's address).
 mkdir -p "$work/fixtures"
-printf 'services:\n    qa-web:\n        image: firstdorsal/queer-augsburg-web\n    qa-pg:\n        image: postgres:18.6-alpine\n' >"$work/fixtures/four-space.yml"
-printf 'services:\n  qa-web:\n    image: firstdorsal/queer-augsburg-web\n  qa-pg:\n    image: postgres:18.6-alpine\n' >"$work/fixtures/two-space.yml"
+printf 'services:\n    qa-web:\n        image: ghcr.io/firstdorsal/queer-augsburg-web\n    qa-pg:\n        image: postgres:18.6-alpine\n' >"$work/fixtures/four-space.yml"
+printf 'services:\n  qa-web:\n    image: ghcr.io/firstdorsal/queer-augsburg-web\n  qa-pg:\n    image: postgres:18.6-alpine\n' >"$work/fixtures/two-space.yml"
 fixtures=(four-space two-space)
 mpm=${MPM:-mpm}
 if command -v "$mpm" >/dev/null && "$mpm" template --help >/dev/null 2>&1; then
@@ -435,9 +435,9 @@ drill_setup() { # [fixture]: the state of the rollout's day, after day step 1
     ln -s "$work/release" "$D/trees/9c8d7e6f"
     ln -s "$work/release" "$D/W/src"
     echo 1a2b3c4d >"$D/W/pre-own-auth/server-tag"
-    id_of firstdorsal/queer-augsburg-server:1a2b3c4d >"$D/W/pre-own-auth/server-image"
+    id_of ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d >"$D/W/pre-own-auth/server-image"
     echo 9c8d7e6f >"$D/W/sha"
-    printf 'server %s\nweb %s\n' "$(id_of firstdorsal/queer-augsburg-server:9c8d7e6f)" "$(id_of "$RELEASE_TAG")" >"$D/W/release-images"
+    printf 'server %s\nweb %s\n' "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)" "$(id_of "$RELEASE_TAG")" >"$D/W/release-images"
     echo "sha256:0ld $DIGEST_LINE" >"$D/W/web-image"
     printf 'A=1\nQA_SERVER_IMAGE_TAG=5e6f7a8b\nPOSTGRES_APP_PASSWORD_QA=AppPassword1\n' >"$R/.env"
     cp "$work/fixtures/$fixture.yml" "$R/docker-compose.yml"
@@ -446,12 +446,12 @@ drill_setup() { # [fixture]: the state of the rollout's day, after day step 1
     printf 'reverseProxy:\n    trustedProxies: ["192.168.160.27/32"]\n' >"$D/repo/deployment/config.yml"
     # Images: the running server's tag is here, qa-web runs O0's image, whose digest the
     # registry names.
-    id_of firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/$(key firstdorsal/queer-augsburg-server:5e6f7a8b)"
-    cp "$D/images/$(key firstdorsal/queer-augsburg-server:5e6f7a8b)" "$D/images/container-qa-server"
+    id_of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/$(key ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b)"
+    cp "$D/images/$(key ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b)" "$D/images/container-qa-server"
     echo sha256:0ld >"$D/images/container-qa-web"
     echo sha256:0ld >"$D/registry/$(key "$DIGEST_LINE")"
     # The indentation of the web's image line, which every step must keep.
-    IND=$(sed -n 's/^\( *\)image: firstdorsal\/queer-augsburg-web$/\1/p' "$R/docker-compose.yml")
+    IND=$(sed -n 's/^\( *\)image: ghcr\.io\/firstdorsal\/queer-augsburg-web$/\1/p' "$R/docker-compose.yml")
     [ -n "$IND" ] || fail "fixture $fixture has no plain web image line"
     FIXTURE=$fixture
     : >"$D/rows"
@@ -564,10 +564,10 @@ for fixture in "${fixtures[@]}"; do
     web_is "$RELEASE_TAG" || fail "day step 6 ($fixture) did not replace O0's digest with the release's tag"
     [ "$(container qa-web)" = "$(id_of "$RELEASE_TAG")" ] || fail "day step 6 ($fixture): qa-web does not run the release's image"
     drill web-update 5a4b3c2d || fail "web update ($fixture): $(out)"
-    ends_with "NEW WEB RUNNING firstdorsal/queer-augsburg-web:5a4b3c2d (BEFORE: $RELEASE_TAG)" ||
+    ends_with "NEW WEB RUNNING ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d (BEFORE: $RELEASE_TAG)" ||
         fail "web update ($fixture) did not end on its line naming the tag it replaced: $(out)"
-    web_is firstdorsal/queer-augsburg-web:5a4b3c2d || fail "web update ($fixture) did not set its tag"
-    [ "$(container qa-web)" = "$(id_of firstdorsal/queer-augsburg-web:5a4b3c2d)" ] || fail "web update ($fixture): qa-web does not run the pulled image"
+    web_is ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d || fail "web update ($fixture) did not set its tag"
+    [ "$(container qa-web)" = "$(id_of ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d)" ] || fail "web update ($fixture): qa-web does not run the pulled image"
     refused "a web update without a short sha ($fixture)" "^STOP: the web commit is 'latest', not a short sha" web-update latest
     drill back2-old-web || fail "old web ($fixture): $(out)"
     ends_with "OLD WEB RUNNING $DIGEST_LINE" || fail "old web ($fixture) did not end on its line: $(out)"
@@ -583,8 +583,8 @@ done
 
 drill_setup
 rm "$D/W/web-image"
-sed -i 's#image: firstdorsal/queer-augsburg-web$#build: ../../web/#' "$R/docker-compose.yml"
-refused "O0 without the web's image line" "^STOP: docker-compose.yml has 0 image lines 'firstdorsal/queer-augsburg-web', not 1; nothing was changed$" o0-pin-web
+sed -i 's#image: ghcr.io/firstdorsal/queer-augsburg-web$#build: ../../web/#' "$R/docker-compose.yml"
+refused "O0 without the web's image line" "^STOP: docker-compose.yml has 0 image lines 'ghcr.io/firstdorsal/queer-augsburg-web', not 1; nothing was changed$" o0-pin-web
 [ ! -e "$D/W/web-image" ] || fail "O0 recorded an image it did not pin"
 pass "O0 stops with a STOP line when the web is not one plain image line"
 
@@ -594,11 +594,11 @@ drill_setup
 drill day6-web || fail "day step 6 before the web updates: $(out)"
 cp "$R/docker-compose.yml" "$work/compose.before"
 : >"$D/log"
-refused "a web update by a sha without a web tag" "^STOP: firstdorsal/queer-augsburg-web:5a4b3c2d cannot be pulled .*; nothing was changed$" \
-    STUB_MISSING_IMAGE=firstdorsal/queer-augsburg-web:5a4b3c2d web-update 5a4b3c2d
+refused "a web update by a sha without a web tag" "^STOP: ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d cannot be pulled .*; nothing was changed$" \
+    STUB_MISSING_IMAGE=ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d web-update 5a4b3c2d
 cmp -s "$work/compose.before" "$R/docker-compose.yml" || fail "a web update whose image cannot be pulled changed the compose file"
 [ "$(container qa-web)" = "$(id_of "$RELEASE_TAG")" ] && ! logged 'up -d' || fail "a web update whose image cannot be pulled recreated qa-web"
-refused "a web update whose qa-web runs another image" "^STOP: qa-web runs image 'sha256:other', not '$(id_of firstdorsal/queer-augsburg-web:5a4b3c2d)' of firstdorsal/queer-augsburg-web:5a4b3c2d; the way back: web-update 9c8d7e6f$" \
+refused "a web update whose qa-web runs another image" "^STOP: qa-web runs image 'sha256:other', not '$(id_of ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d)' of ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d; the way back: web-update 9c8d7e6f$" \
     STUB_UP_RUNS=sha256:other web-update 5a4b3c2d
 pass "a web update pulls before it edits the compose file, checks the image qa-web runs and names the tag it replaced"
 
@@ -618,10 +618,10 @@ drill o1-checkout 9c8d7e6f || fail "O1: $(out)"
 ends_with 'RELEASE 9c8d7e6f PULLED, CHECKED OUT, RENDERED AND BUILT' || fail "O1 did not end on its line: $(out)"
 [ "$(cat "$D/W/sha")" = 9c8d7e6f ] && [ -L "$D/W/src" ] && [ -s "$D/W/staged/docker-compose.yml" ] ||
     fail "O1 did not check out, record and render the release"
-[ "$(cat "$D/W/release-images")" = "$(printf 'server %s\nweb %s' "$(id_of firstdorsal/queer-augsburg-server:9c8d7e6f)" "$(id_of "$RELEASE_TAG")")" ] ||
+[ "$(cat "$D/W/release-images")" = "$(printf 'server %s\nweb %s' "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)" "$(id_of "$RELEASE_TAG")")" ] ||
     fail "O1 did not record the release's image IDs: $(cat "$D/W/release-images")"
-server_pull=$(line_of '^docker pull firstdorsal/queer-augsburg-server:9c8d7e6f$')
-web_pull=$(line_of '^docker pull firstdorsal/queer-augsburg-web:9c8d7e6f$')
+server_pull=$(line_of '^docker pull ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f$')
+web_pull=$(line_of '^docker pull ghcr.io/firstdorsal/queer-augsburg-web:9c8d7e6f$')
 checked_out=$(line_of '^git -C .* worktree add ')
 [ -n "$server_pull" ] && [ -n "$web_pull" ] && [ -n "$checked_out" ] &&
     [ "$server_pull" -lt "$checked_out" ] && [ "$web_pull" -lt "$checked_out" ] ||
@@ -629,7 +629,7 @@ checked_out=$(line_of '^git -C .* worktree add ')
 refused "a second O1" '^STOP: a release is checked out' o1-checkout 9c8d7e6f
 pass "O1: both release images pulled and their IDs recorded before the checkout; once"
 
-for missing in firstdorsal/queer-augsburg-server:9c8d7e6f firstdorsal/queer-augsburg-web:9c8d7e6f; do
+for missing in ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f ghcr.io/firstdorsal/queer-augsburg-web:9c8d7e6f; do
     o1_setup
     if drill STUB_MISSING_IMAGE="$missing" o1-checkout 9c8d7e6f; then fail "O1 went on without $missing"; fi
     [ ! -e "$D/W/src" ] && [ ! -e "$D/W/sha" ] && ! logged 'worktree add' || fail "O1 checked out a release whose $missing is missing"
@@ -795,7 +795,7 @@ before_day1
 drill day1-way-back-and-files || fail "day step 1: $(out)"
 ends_with "WAY BACK KEPT, NEW FILES IN PLACE" || fail "day step 1 did not end on its line: $(out)"
 [ "$(cat "$D/W/pre-own-auth/server-tag")" = 5e6f7a8b ] || fail "day step 1 did not note the server's tag"
-[ "$(cat "$D/W/pre-own-auth/server-image")" = "$(id_of firstdorsal/queer-augsburg-server:5e6f7a8b)" ] ||
+[ "$(cat "$D/W/pre-own-auth/server-image")" = "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b)" ] ||
     fail "day step 1 did not note the server's image ID"
 [ "$(cat "$D/W/pre-own-auth/qa-server.yml")" = "server: live" ] && [ "$(cat "$R/config/qa-server.yml")" = "server: release" ] ||
     fail "day step 1 did not keep the live files and put the staged ones in place"
@@ -812,7 +812,7 @@ refused "day step 1 on a server not pinned by a short sha" "^STOP: QA_SERVER_IMA
 drill_setup
 before_day1
 echo sha256:rebuilt >"$D/images/container-qa-server"
-refused "day step 1 while qa-server runs another build than its tag" "^STOP: qa-server runs image 'sha256:rebuilt', but firstdorsal/queer-augsburg-server:5e6f7a8b is" day1-way-back-and-files
+refused "day step 1 while qa-server runs another build than its tag" "^STOP: qa-server runs image 'sha256:rebuilt', but ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b is" day1-way-back-and-files
 [ ! -e "$D/W/pre-own-auth" ] && [ "$(cat "$R/config/qa-server.yml")" = "server: live" ] || fail "day step 1 changed something before it stopped"
 pass "day step 1: notes tag and image ID, keeps the live files, puts the staged ones in place; stops on a second run, a file changed since O2, a tag that is no short sha and a server that runs another build"
 
@@ -873,15 +873,15 @@ drill_setup
 old_tag_runs
 applied release
 drill day4-server || fail "day step 4: $(out)"
-ends_with "NEW SERVER LISTENING $(id_of firstdorsal/queer-augsburg-server:9c8d7e6f)" || fail "day step 4 did not end on its line: $(out)"
+ends_with "NEW SERVER LISTENING $(id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)" || fail "day step 4 did not end on its line: $(out)"
 logged '^docker exec -i qa-pg psql -X -q -v ON_ERROR_STOP=1 -U qa_owner -d queer-augsburg$' || fail "day step 4 did not run the owner check: $(cat "$D/log")"
 grep -qx 'QA_SERVER_IMAGE_TAG=9c8d7e6f' "$R/.env" || fail "day step 4 did not set the release's tag"
-[ "$(container qa-server)" = "$(id_of firstdorsal/queer-augsburg-server:9c8d7e6f)" ] || fail "day step 4: qa-server does not run the release's image"
+[ "$(container qa-server)" = "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)" ] || fail "day step 4: qa-server does not run the release's image"
 # The tag pushed again between O1 and the day: another build.
 drill_setup
 old_tag_runs
-echo sha256:rebuilt >"$D/registry/$(key firstdorsal/queer-augsburg-server:9c8d7e6f)"
-refused "day step 4 on a tag pushed again" "^STOP: firstdorsal/queer-augsburg-server:9c8d7e6f is now image 'sha256:rebuilt', not '$(id_of firstdorsal/queer-augsburg-server:9c8d7e6f)' that O1 pulled" day4-server
+echo sha256:rebuilt >"$D/registry/$(key ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)"
+refused "day step 4 on a tag pushed again" "^STOP: ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f is now image 'sha256:rebuilt', not '$(id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f)' that O1 pulled" day4-server
 if logged 'up -d --no-deps qa-server'; then fail "day step 4 started a server whose tag names another build"; fi
 drill_setup
 old_tag_runs
@@ -1037,10 +1037,10 @@ for version in $(later_versions release); do
 done
 grep -qx 'QA_SERVER_IMAGE_TAG=1a2b3c4d' "$R/.env" || fail "park did not set the old tag"
 ends_with 'OLD SERVER LISTENING' || fail "park did not end on the old server listening: $(out)"
-[ "$(container qa-server)" = "$(id_of firstdorsal/queer-augsburg-server:1a2b3c4d)" ] || fail "park: qa-server does not run the old image"
+[ "$(container qa-server)" = "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d)" ] || fail "park: qa-server does not run the old image"
 grep -qx 'own login deleted: 3 sessions, 2 links, 1 ceremonies, 4 account notices (mailed, older than a day, or of the second factor; tell the owner: 1 security notices were not mailed)' "$D/out" ||
     fail "park did not print what it deleted: $(out)"
-pulled=$(line_of '^docker pull firstdorsal/queer-augsburg-server:1a2b3c4d$' || true)
+pulled=$(line_of '^docker pull ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d$' || true)
 stopped=$(line_of 'compose -p results stop qa-server' || true)
 copied=$(line_of "COPY \(SELECT \* FROM _sqlx_migrations WHERE version = $LAST\) TO STDOUT" || true)
 unlisted=$(line_of "DELETE FROM _sqlx_migrations WHERE version IN \($(seq -s , 2 "$LAST")\)\$" || true)
@@ -1163,8 +1163,8 @@ pass "park copies only what is a row (one line, six fields, its version, success
 # The old tag names another build than ran before the own login: nothing changed.
 drill_setup
 applied release
-echo sha256:rebuilt >"$D/registry/$(key firstdorsal/queer-augsburg-server:1a2b3c4d)"
-refused "park with the old tag pushed again" "^STOP: firstdorsal/queer-augsburg-server:1a2b3c4d is image 'sha256:rebuilt', not '$(id_of firstdorsal/queer-augsburg-server:1a2b3c4d)'.*docker tag" back1-old-server
+echo sha256:rebuilt >"$D/registry/$(key ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d)"
+refused "park with the old tag pushed again" "^STOP: ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d is image 'sha256:rebuilt', not '$(id_of ghcr.io/firstdorsal/queer-augsburg-server:1a2b3c4d)'.*docker tag" back1-old-server
 if logged 'compose -p results stop'; then fail "park stopped the server although the old build is not at hand"; fi
 [ "$(cat "$D/rows")" = "$(rows_of release)" ] && grep -qx 'QA_SERVER_IMAGE_TAG=5e6f7a8b' "$R/.env" || fail "park changed something although the old build is not at hand"
 drill_setup
@@ -1222,7 +1222,7 @@ pass "a row is copied, checked and compared before qa-server stops; after it the
 drill_setup
 old_tag_runs
 park release
-sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$DIGEST_LINE#" "$R/docker-compose.yml"
+sed -i -E "s#^( *image: )ghcr.io/firstdorsal/queer-augsburg-web\$#\\1$DIGEST_LINE#" "$R/docker-compose.yml"
 drill forward-again || fail "forward: $(out)"
 ends_with 'FORWARD READY: day step 2 next' || fail "forward did not end on its line: $(out)"
 [ "$(cat "$D/rows")" = "$(rows_of release)" ] || fail "forward did not put the rows back, in ascending order: $(cat "$D/rows")"
@@ -1387,7 +1387,7 @@ for fixture in "${fixtures[@]}"; do
     rm "$D/W/src" "$D/W/sha" "$D/W/release-images"
     park release
     drill o1-checkout 9c8d7e6f || fail "O1 of the first release ($fixture): $(out)"
-    sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$DIGEST_LINE#" "$R/docker-compose.yml"
+    sed -i -E "s#^( *image: )ghcr.io/firstdorsal/queer-augsburg-web\$#\\1$DIGEST_LINE#" "$R/docker-compose.yml"
     refused "set aside while qa-server runs the new tag ($fixture)" '^STOP: QA_SERVER_IMAGE_TAG is .*, not .* that day step 1 noted' new-release-set-aside
     [ -e "$D/W/src" ] && [ -e "$D/W/sha" ] || fail "set aside changed something before it stopped"
     sed -i 's/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=1a2b3c4d/' "$R/.env"
@@ -1628,7 +1628,7 @@ second_factor_runs() {
     drill_setup
     applied release
     sed -i 's/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=9c8d7e6f/' "$R/.env"
-    id_of firstdorsal/queer-augsburg-server:9c8d7e6f >"$D/images/container-qa-server"
+    id_of ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f >"$D/images/container-qa-server"
 }
 # The version of the migration that adds the board's notice.
 SF=$(basename "$(grep -lxF "ALTER TYPE account_notice_kind ADD VALUE 'SecondFactorsRemoved';" "$work/release/server/migrations-sql/"*.sql)" | cut -c1-4)
@@ -1639,7 +1639,7 @@ drill login-support change-login-email u-1 "a b'c@example.org" --remove-second-f
 ends_with "LOGIN SUPPORT CHANGE LOGIN EMAIL DONE" || fail "change-login-email did not end on its line: $(out)"
 grep -qx 'LOGIN EMAIL CHANGED sessions_revoked=1 passkeys_removed=2 authenticator_app_removed=yes old_address_told=yes' "$D/out" ||
     fail "change-login-email did not show the tool's report: $(out)"
-logged '^docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email firstdorsal/queer-augsburg-server:9c8d7e6f ' ||
+logged '^docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f ' ||
     fail "change-login-email did not run the tool of the image qa-server runs: $(cat "$D/log")"
 [ "$(cat "$D/tool-args")" = "$(printf '%q\n' --user u-1 --email "a b'c@example.org" --remove-second-factors --revoke-sessions)" ] ||
     fail "change-login-email did not hand the tool user, address and options as they were typed: $(cat "$D/tool-args")"
@@ -1651,7 +1651,7 @@ refused "change-login-email that the tool refuses" '^STOP: change-login-email re
     STUB_TOOL_EXIT=1 login-support change-login-email u-1 taken@example.org
 grep -qx 'LOGIN EMAIL NOT CHANGED' "$D/out" || fail "change-login-email hid the tool's answer: $(out)"
 drill_setup
-refused "change-login-email on a server image without the tool" '^STOP: docker could not run /app/change-login-email of firstdorsal/queer-augsburg-server:5e6f7a8b' \
+refused "change-login-email on a server image without the tool" '^STOP: docker could not run /app/change-login-email of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b' \
     STUB_TOOL_EXIT=127 login-support change-login-email u-1 neu@example.org
 # Both names of the flag reach the tool as typed: the image decides. One that does not know the
 # name answers with its usage (exit 2), and the step stops.
@@ -1687,8 +1687,8 @@ support_refused() { # <what> <STOP regex> <command run after the setup>
     done
 }
 # shellcheck disable=SC2016 # evaluated by support_refused
-support_refused "while the build from before runs (server-back)" "^STOP: qa-server runs tag 5e6f7a8b \(image $(id_of firstdorsal/queer-augsburg-server:5e6f7a8b)\), not release 9c8d7e6f" \
-    'sed -i "s/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=5e6f7a8b/" "$R/.env"; id_of firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/container-qa-server"'
+support_refused "while the build from before runs (server-back)" "^STOP: qa-server runs tag 5e6f7a8b \(image $(id_of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b)\), not release 9c8d7e6f" \
+    'sed -i "s/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=5e6f7a8b/" "$R/.env"; id_of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/container-qa-server"'
 # shellcheck disable=SC2016
 support_refused "while the old server runs under the new tag (server-update before the start)" "^STOP: qa-server runs tag 9c8d7e6f \(image sha256:old-build\), not release 9c8d7e6f" \
     'echo sha256:old-build >"$D/images/container-qa-server"'
@@ -1725,8 +1725,8 @@ pass "login support: remove-second-factors and change-login-email --remove-secon
 
 # --- Server updates inside the window ---------------------------------------------------------
 NEW=7e6f5a4b
-NEW_SERVER=firstdorsal/queer-augsburg-server:$NEW
-OLD_SERVER=firstdorsal/queer-augsburg-server:9c8d7e6f
+NEW_SERVER=ghcr.io/firstdorsal/queer-augsburg-server:$NEW
+OLD_SERVER=ghcr.io/firstdorsal/queer-augsburg-server:9c8d7e6f
 window_setup() { # [fixture]: the own login runs: release 9c8d7e6f (0001 and 0002), its web by a tag, one dump of the day
     drill_setup "${1:-four-space}"
     checked_out older
@@ -1742,7 +1742,7 @@ window_setup() { # [fixture]: the own login runs: release 9c8d7e6f (0001 and 000
     mkdir -p "$R/data/backup/app_data"
     : >"$R/data/backup/app_data/backup.log"
     echo 1000000000 >"$R/data/backup/app_data/last_backup"
-    sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$RELEASE_TAG#" "$R/docker-compose.yml"
+    sed -i -E "s#^( *image: )ghcr.io/firstdorsal/queer-augsburg-web\$#\\1$RELEASE_TAG#" "$R/docker-compose.yml"
     echo pre-own-auth-20261124-090000-000000002 >"$D/W/dumps"
     echo dump >"$D/backup/pre-own-auth-20261124-090000-000000002.pgdump"
 }
@@ -1788,7 +1788,7 @@ for fixture in "${fixtures[@]}"; do
     for kept in staged sha release-images; do [ -e "$(aside_of 9c8d7e6f)/$kept" ] || fail "server-update ($fixture) did not set aside $kept"; done
     [ "$(cat "$(aside_of 9c8d7e6f)/sha")" = 9c8d7e6f ] && [ "$(cat "$D/W/sha")" = "$NEW" ] && [ "$(readlink "$D/W/src")" = "$work/release" ] &&
         [ -s "$D/W/staged/docker-compose.yml" ] && [ ! -e "$D/W/src.new" ] || fail "server-update ($fixture) did not put the new release in place of the old one"
-    [ "$(cat "$D/W/release-images")" = "$(printf 'server %s\nweb %s' "$(id_of "$NEW_SERVER")" "$(id_of "firstdorsal/queer-augsburg-web:$NEW")")" ] ||
+    [ "$(cat "$D/W/release-images")" = "$(printf 'server %s\nweb %s' "$(id_of "$NEW_SERVER")" "$(id_of "ghcr.io/firstdorsal/queer-augsburg-web:$NEW")")" ] ||
         fail "server-update ($fixture) did not record the release's image IDs: $(cat "$D/W/release-images")"
     logged "^docker build -f Dockerfile.migrate -t qa-migrate:$NEW \.\$" && ! logged 'image rm' || fail "server-update ($fixture) did not build the new import image, or removed one"
     grep -qx "QA_SERVER_IMAGE_TAG=$NEW" "$R/.env" && [ "$(container qa-server)" = "$(id_of "$NEW_SERVER")" ] || fail "server-update ($fixture): qa-server does not run the release"
@@ -1869,7 +1869,7 @@ window_setup
 update_refused "while the configuration files would turn terse off" "^STOP: qa-pg's configuration files set log_error_verbosity to 'default', not terse, and the next reload or start would apply it: .*; nothing was changed\$" STUB_FILE_VERBOSITY=default "$NEW"
 window_setup
 update_refused "without an answer from qa-pg" '^STOP: cannot read the versions in _sqlx_migrations; nothing was changed$' STUB_NO_DATABASE=1 "$NEW"
-for missing in "$NEW_SERVER" "firstdorsal/queer-augsburg-web:$NEW"; do
+for missing in "$NEW_SERVER" "ghcr.io/firstdorsal/queer-augsburg-web:$NEW"; do
     window_setup
     update_refused "without $missing" "^STOP: $missing cannot be pulled: .*; nothing was changed\$" STUB_MISSING_IMAGE="$missing" "$NEW"
 done
@@ -2055,7 +2055,7 @@ updated
 record_before=$(cat "$D/W/pre-second-factor/"*)
 update 6d5c4b3a newer || fail "server-update from the second factor's release to a fix: $(out)"
 [ "$(cat "$D/W/pre-second-factor/"*)" = "$record_before" ] || fail "server-update to a fix release changed the record"
-[ "$(cat "$D/rows")" = "$(rows_of newer)" ] && [ "$(cat "$D/W/sha")" = 6d5c4b3a ] && [ "$(container qa-server)" = "$(id_of firstdorsal/queer-augsburg-server:6d5c4b3a)" ] ||
+[ "$(cat "$D/rows")" = "$(rows_of newer)" ] && [ "$(cat "$D/W/sha")" = 6d5c4b3a ] && [ "$(container qa-server)" = "$(id_of ghcr.io/firstdorsal/queer-augsburg-server:6d5c4b3a)" ] ||
     fail "server-update to a fix release did not start it on its rows"
 if logged 'compose -p results stop|OLD SERVER'; then fail "server-update to a fix release went back on the way"; fi
 : >"$D/log"
@@ -2175,7 +2175,7 @@ snapshot
 if update STUB_CHECK_FAILS=1 "$FIX" newer; then fail "server-update to a fix went on after a failed dump check: $(out)"; fi
 unchanged "server-update to a fix with a failed dump check" checked-out
 update "$FIX" newer >/dev/null || fail "server-update to the fix after a failed dump check: $(out)"
-ends_with "SERVER UPDATED TO $FIX ($(id_of "firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && [ ! -e "$D/W/previous" ] ||
+ends_with "SERVER UPDATED TO $FIX ($(id_of "ghcr.io/firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && [ ! -e "$D/W/previous" ] ||
     fail "server-update to the fix after a failed dump check did not finish: $(out)"
 updated
 if update STUB_WORKTREE_REMOVE_FAILS=1 "$FIX" newer; then fail "server-update to a fix went on although the old worktree stayed: $(out)"; fi
@@ -2188,7 +2188,7 @@ mv "$D/W/staged.new" "$D/W/staged"
 mv "$D/W/release-images.new" "$D/W/release-images"
 mv "$D/W/sha.new" "$D/W/sha"
 update "$FIX" newer >/dev/null || fail "server-update to the fix after the swap was finished by hand: $(out)"
-ends_with "SERVER UPDATED TO $FIX ($(id_of "firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && [ ! -e "$D/W/previous" ] &&
+ends_with "SERVER UPDATED TO $FIX ($(id_of "ghcr.io/firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && [ ! -e "$D/W/previous" ] &&
     [ "$(cat "$D/rows")" = "$(rows_of newer)" ] || fail "server-update to the fix after the swap by hand did not finish: $(out)"
 for then in update back; do
     updated
@@ -2201,7 +2201,7 @@ for then in update back; do
     : >"$D/log"
     if [ "$then" = update ]; then
         update "$FIX" newer >/dev/null || fail "server-update to the fix again after a row could not be put back: $(out)"
-        ends_with "SERVER UPDATED TO $FIX ($(id_of "firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && ! logged 'worktree add' ||
+        ends_with "SERVER UPDATED TO $FIX ($(id_of "ghcr.io/firstdorsal/queer-augsburg-server:$FIX")): web-update $FIX AND day9-upload NEXT" && ! logged 'worktree add' ||
             fail "server-update to the fix again did not finish on the checkout it has: $(out)"
     else
         drill server-back || fail "server-back between the swap and the start: $(out)"
@@ -2223,7 +2223,7 @@ pass "server-update refuses a release whose applied migration's file changed, be
 second_factor_runs
 applied newer
 sed -i 's/^QA_SERVER_IMAGE_TAG=.*/QA_SERVER_IMAGE_TAG=5e6f7a8b/' "$R/.env"
-id_of firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/container-qa-server"
+id_of ghcr.io/firstdorsal/queer-augsburg-server:5e6f7a8b >"$D/images/container-qa-server"
 drill login-support remove-second-factors u-1 || fail "remove-second-factors after the release of After the window: $(out)"
 drill login-support change-login-email u-1 neu@example.org --remove-second-factors || fail "change-login-email --remove-second-factors after the release of After the window: $(out)"
 # Two migrations that add the board's notice: no guess which one.
@@ -2282,7 +2282,7 @@ finish_swap() {
     [ -n "$cmds" ] || fail "server-update's swap named no commands: $(out)"
     env PATH="$work/bin:$PATH" STUB_LOG="$D/log" OWN_AUTH_W="$D/W" bash -c "set -e; $cmds" || fail "the commands of the swap's STOP failed: $cmds"
 }
-updated_line() { ends_with "SERVER UPDATED TO $1 ($(id_of "firstdorsal/queer-augsburg-server:$1")): web-update $1 AND day9-upload NEXT"; } # <sha>
+updated_line() { ends_with "SERVER UPDATED TO $1 ($(id_of "ghcr.io/firstdorsal/queer-augsburg-server:$1")): web-update $1 AND day9-upload NEXT"; } # <sha>
 
 # After server-back, the same release again pulls its image before a row goes back: the tag
 # pushed again stops it with the table as the recorded build has it, and the next run finishes.
@@ -2439,7 +2439,7 @@ refused "after-restore after a half swap" "^STOP: the restore waits for a server
 unchanged "after-restore after a half swap"
 refused "server-update of the release after a half swap" "^STOP: no release is checked out in $D/W \(a server-update stopped in its swap; what is left: git -C $D/repo worktree move" STUB_SHA="$FIX" server-update "$FIX"
 updated
-if update STUB_PUSHED_AGAIN="firstdorsal/queer-augsburg-server:$FIX" "$FIX" newer; then fail "server-update started a server whose tag was pushed again: $(out)"; fi
+if update STUB_PUSHED_AGAIN="ghcr.io/firstdorsal/queer-augsburg-server:$FIX" "$FIX" newer; then fail "server-update started a server whose tag was pushed again: $(out)"; fi
 grep -qx "QA_SERVER_IMAGE_TAG=$NEW" "$R/.env" && [ "$(cat "$D/W/sha")" = "$FIX" ] || fail "the stop after the swap left another state"
 drill STUB_RELEASE="$work/release" STUB_MADE=none after-restore || fail "after-restore under the release \$W/previous names: $(out)"
 ends_with "RESTORE FITS $NEW: docker compose -p results up -d --no-deps qa-server NEXT" || fail "after-restore under the release \$W/previous names did not end on its line: $(out)"

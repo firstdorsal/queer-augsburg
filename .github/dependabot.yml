@@ -1,0 +1,12 @@
+# Version updates only for the actions the workflow pins by commit sha (a pin nothing updates goes
+# stale), in one weekly pull request. Advisories of server/Cargo.lock and web/pnpm-lock.yaml come
+# as Dependabot alerts (a repository setting), without pull requests.
+version: 2
+updates:
+    - package-ecosystem: github-actions
+      directory: /
+      schedule:
+          interval: weekly
+      groups:
+          actions:
+              patterns: ["*"]

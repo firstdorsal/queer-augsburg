@@ -21,7 +21,7 @@
 #
 # The image and initdb arguments are the ones production runs
 # (deployment/templates/docker-compose.yml). Logins over TCP need the password, as in CI
-# (.gitlab-ci.yml) and production, so a test that logs in with a wrong one fails here too.
+# (.github/workflows/ci.yml) and production, so a test that logs in with a wrong one fails here too.
 # The password is no secret: the port is bound to the loopback address only.
 name: queer-augsburg-dev
 services:

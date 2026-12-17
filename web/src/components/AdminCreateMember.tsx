@@ -83,7 +83,7 @@ export default class AdminCreateMember extends Component<
                     <a
                         target="_blank"
                         rel="noreferrer"
-                        href="https://git.vindelicum.eu/firstdorsal/queer-augsburg/-/blob/5c98a1c11a78c41977c03ed5d8fce102906b71e4/server/src/types.rs#L110"
+                        href="https://github.com/firstdorsal/queer-augsburg/blob/5c98a1c11a78c41977c03ed5d8fce102906b71e4/server/src/types.rs#L110"
                     >
                         Format
                     </a>

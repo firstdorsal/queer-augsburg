@@ -19,9 +19,11 @@ W=${OWN_AUTH_W:-/root/qa-own-auth}
 # turing's checkout; production runs the rendered project in its deployment/results.
 REPO=${OWN_AUTH_REPO:-/mnt/alpha/manifest/server/public/queer-augsburg}
 RESULTS=$REPO/deployment/results
-WEB=firstdorsal/queer-augsburg-web
+WEB=ghcr.io/firstdorsal/queer-augsburg-web
+# The web's name inside a regular expression.
+WEB_RE=${WEB//./\\.}
 # shellcheck disable=SC2034 # read by the steps, not by lib.sh
-SERVER=firstdorsal/queer-augsburg-server
+SERVER=ghcr.io/firstdorsal/queer-augsburg-server
 # Left by after-window-cleanup outside $W, which it removes: the window is closed, the release
 # of "After the window" runs, and no server from before the second factor starts any more.
 # shellcheck disable=SC2034 # read by the steps, not by lib.sh
@@ -512,7 +514,7 @@ release_image() { # <server|web>
 }
 
 web_lines() { # <file> <suffix regex>: how many image lines name the web with that suffix
-    grep -cE "^ *image: $WEB$2\$" "$1" || true
+    grep -cE "^ *image: $WEB_RE$2\$" "$1" || true
 }
 
 # set_web_image <suffix regex of the line it replaces> <image>: the web's image line of the
@@ -521,7 +523,7 @@ web_lines() { # <file> <suffix regex>: how many image lines name the web with th
 # first: `grep -q` stops at its match, and compose, still writing, fails on the closed pipe.
 set_web_image() {
     local images
-    sed -i -E "s#^( *image: )$WEB$1\$#\\1$2#" "$RESULTS/docker-compose.yml"
+    sed -i -E "s#^( *image: )$WEB_RE$1\$#\\1$2#" "$RESULTS/docker-compose.yml"
     images=$(cd "$RESULTS" && docker compose -p results config --images)
     grep -qxF "$2" <<<"$images" || stop "compose does not name $2 after the edit of docker-compose.yml"
 }
@@ -566,9 +568,9 @@ dump_and_check() {
 # What O1 and server-update share when they take a release, and new-release-set-aside and
 # server-update when they put the one checked out aside.
 
-# pull_release_images <sha>: both images of the release pulled (CI pushes `:<short sha>` only for
-# an image whose files the push changed, so a release commit must have both); prints `server
-# <image ID>` and `web <image ID>`, the lines of $W/release-images.
+# pull_release_images <sha>: both images of the release pulled (CI pushes both `:<short sha>` only
+# for the last commit of a push to main, after its tests); prints `server <image ID>` and
+# `web <image ID>`, the lines of $W/release-images.
 pull_release_images() {
     local server_id web_id
     docker pull "$SERVER:$1" >&2 || stop "$SERVER:$1 cannot be pulled: the release commit must be one whose docker-build-server job ran green; nothing was changed"

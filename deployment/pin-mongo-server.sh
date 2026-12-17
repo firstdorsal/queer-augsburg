@@ -6,7 +6,7 @@
 #     ssh root@turing 'bash -s -- --check' <deployment/pin-mongo-server.sh
 #
 # Why: until day step 3 production's compose names the server image without a tag
-# (`image: firstdorsal/queer-augsburg-server`, which is `:latest`). From the merge of the
+# (`image: ghcr.io/firstdorsal/queer-augsburg-server`, which is `:latest`). From the merge of the
 # cutover commit on, CI pushes the Postgres build as `:latest`. Any pull of all services
 # (`update-containers.sh`, a web deploy without a service name) followed by any `up` would
 # then recreate qa-server from the Postgres build with the mongodb:// config, and that build
@@ -23,7 +23,7 @@
 #      build connects to the database before it listens, and with a mongodb:// URL it exits
 #      with status 1 instead (measured against mongo:7.0), so nothing would answer.
 #   3. Its image (by the container's image id, never by a tag a pull may have moved) is
-#      tagged `:pre-postgres`, and its Docker Hub digest is recorded.
+#      tagged `:pre-postgres`, and its registry digest is recorded.
 #   4. /root/qa-cutover/pre-postgres gets today's compose, config and .env, the image id and
 #      digest (server-image.txt), and docker-compose.rollback.yml: today's compose with the
 #      server pinned to that digest. R1 installs that file again.
@@ -49,7 +49,7 @@ W=${QA_PIN_CUTOVER:-/root/qa-cutover}
 PROJECT=${QA_PIN_PROJECT:-results}
 SERVICE=${QA_PIN_SERVICE:-qa-server}
 CONTAINER=${QA_PIN_CONTAINER:-qa-server}
-REPO=${QA_PIN_REPO:-firstdorsal/queer-augsburg-server}
+REPO=${QA_PIN_REPO:-ghcr.io/firstdorsal/queer-augsburg-server}
 
 repo_re=$(printf %s "$REPO" | sed 's/[.]/\\./g')
 

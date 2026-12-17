@@ -1,7 +1,8 @@
-# cargo-audit's configuration for this crate (`cd server && cargo audit`, CI job
-# `audit-server`). Every ignore below is an owner decision, with the condition that brings it
-# back up: revisit each one when that condition changes, and remove it as soon as a fixed
-# version is reachable.
+# cargo-audit's configuration for this crate (`cd server && cargo audit`, by hand: CI has no audit
+# job, GitHub's Dependabot alerts report the vulnerabilities of Cargo.lock without RustSec's
+# warnings and do not read this file). Every ignore below is an owner decision, with the
+# condition that brings it back up: revisit each one when that condition changes, and remove it
+# as soon as a fixed version is reachable.
 
 [advisories]
 ignore = []

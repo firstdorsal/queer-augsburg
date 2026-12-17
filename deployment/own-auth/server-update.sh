@@ -2,7 +2,7 @@
 # A new server release inside the window, without the downtime of the day (README "The own
 # login", "Server updates until After the window"): the release of the second factor, whose
 # migration the server from before cannot run on once applied, and every fix release after it.
-# One short sha for both images (a release commit changes server/ and web/ in one push). In
+# One short sha for both images (CI builds both for the last commit of every push to main). In
 # this order:
 #   - nothing is changed before: the own login was not abandoned; qa-server runs the release $W/sha
 #     names (its tag and the image ID O1 or the last server-update pulled), or, after server-back,
@@ -214,7 +214,7 @@ fi
 # The rendered files against production's, as O2 compares them: the web's image line apart
 # (pinned there), and the backup job's own state in data/.
 DIFFERS=0
-diff -u <(sed -E "s#^( *image: )$WEB(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?\$#\\1$WEB#" docker-compose.yml) "$STAGED/docker-compose.yml" || DIFFERS=1
+diff -u <(sed -E "s#^( *image: )$WEB_RE(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?\$#\\1$WEB#" docker-compose.yml) "$STAGED/docker-compose.yml" || DIFFERS=1
 diff -ru config "$STAGED/config" || DIFFERS=1
 diff -r email-templates "$STAGED/email-templates" || DIFFERS=1
 diff -r -x backup.log -x last_backup data "$STAGED/data" || DIFFERS=1
@@ -276,5 +276,5 @@ PHASE=finished
 if [ -e "$PREVIOUS" ]; then rm "$PREVIOUS"; fi
 owner_sql "SELECT format('accounts with a second factor: %s; their live sessions that proved none, no login from now on: %s', (SELECT count(*) FROM users WHERE has_second_factor(_id)), (SELECT count(*) FROM sessions s WHERE session_live(s, $NOW_MS) AND NOT session_is_login(s, $NOW_MS)))" ||
     stop "the update to $SHA is done, only its counts could not be read (above): web-update $SHA and day9-upload next, which uploads $D"
-echo "web: $(sed -n -E "s#^ *image: ($WEB.*)\$#\\1#p" docker-compose.yml); the release's web: web-update $SHA; then day9-upload uploads $D"
+echo "web: $(sed -n -E "s#^ *image: ($WEB_RE.*)\$#\\1#p" docker-compose.yml); the release's web: web-update $SHA; then day9-upload uploads $D"
 echo "SERVER UPDATED TO $SHA ($WANT): web-update $SHA AND day9-upload NEXT"

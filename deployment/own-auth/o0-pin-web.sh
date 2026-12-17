@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# O0: pins qa-web to the build running now, by its Docker Hub digest (README "The own login",
+# O0: pins qa-web to the build running now, by its registry digest (README "The own login",
 # "Before the day"). Pullable, so update-containers.sh keeps working; fixed, so a pull and `up`
 # keep the old bundle after the merge. Only the web's image line of the live compose file
 # changes, nothing is recreated. Records `<image ID> <digest>` in $W/web-image, the web's way
@@ -34,8 +34,8 @@ if [ "$LINES" != 1 ]; then
 fi
 ID=$(container_image qa-web)
 DIGESTS=$(docker image inspect "$ID" --format '{{range .RepoDigests}}{{println .}}{{end}}')
-DIGEST=$(grep -m 1 -E "^(docker\\.io/)?$WEB@sha256:[0-9a-f]{64}\$" <<<"$DIGESTS") ||
-    stop "the image qa-web runs ($ID) has no Docker Hub digest of $WEB; nothing was changed"
+DIGEST=$(grep -m 1 -E "^$WEB_RE@sha256:[0-9a-f]{64}\$" <<<"$DIGESTS") ||
+    stop "the image qa-web runs ($ID) has no registry digest of $WEB; nothing was changed"
 cp docker-compose.yml "$W/docker-compose.before-web-pin.yml"
 set_web_image '' "$DIGEST"
 echo "$ID $DIGEST" >"$W/web-image"

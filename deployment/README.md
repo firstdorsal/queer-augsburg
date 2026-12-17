@@ -13,11 +13,109 @@ shell on turing is fish, so every block for turing here goes through
 own login's steps through `deployment/own-auth/on-turing.sh`, which does the same; the few
 blocks for your own machine say so.
 
+## CI
+
+`.github/workflows/ci.yml`, on GitHub Actions
+(`https://github.com/firstdorsal/queer-augsburg/actions`). `test-server`, `test-deployment` and
+`test-web` run on every push and pull request. A push to `main` then builds both images, for its
+last commit and only when all three passed: `docker-build-server` and `docker-build-web` push
+`:<short sha>` and move `:latest` to it while that commit is still the head of `main`
+(`deployment/ci/move-latest.sh`). A red test job means no images for that push.
+
+-   **The registry** is GitHub's (`ghcr.io/firstdorsal/queer-augsburg-server` and `-web`). The
+    image jobs log in with the workflow's own token; in the committed workflow they alone have
+    `packages: write`, and only a push to `main` runs them. The token is no secret of `main`
+    alone: whoever can push a branch can push a workflow that writes the packages (today only
+    the owner). Both packages are public (package settings → "Change visibility"), so turing
+    pulls without a login. Until 2026-12 the images were on Docker Hub
+    under `firstdorsal/queer-augsburg-…`; "The move to GHCR" below renamed what turing runs.
+-   **The first run on `main`** creates both packages, private and linked to this repository
+    (the source label). Then: make each public (package settings → "Change visibility") and
+    check from turing that `docker pull ghcr.io/firstdorsal/queer-augsburg-web:<short sha>`
+    works without a login. If the first tag check stops instead (the registry gave no token, or
+    answered something else than 404 for the package that does not exist yet), nothing was
+    pushed: read its line, fix the cause and rerun the failed job.
+-   **A red image job:** rerun only the failed job. A job that failed after it pushed its
+    `:<short sha>` stops at the tag check on every rerun (`deployment/ci/registry-tag-free.sh`):
+    that commit keeps its image but no green job, and a release takes a new commit.
+-   **Advisories** of `server/Cargo.lock` and `web/pnpm-lock.yaml` come as Dependabot alerts on
+    GitHub, vulnerabilities only; an accepted one is dismissed there with its reason. RustSec's
+    warnings (unmaintained crates) need a local `cd server && cargo audit`. Dependabot also opens
+    one pull request a week for the actions the workflow pins by commit sha.
+-   **A change to the workflow:** `bash deployment/tests/ci-config.sh` checks what it must keep,
+    actionlint its syntax; run both before the push.
+-   **turing's checkout** fetches from `https://github.com/firstdorsal/queer-augsburg`
+    (`git -C /mnt/alpha/manifest/server/public/queer-augsburg remote get-url origin`), which every
+    `git fetch origin` below reads.
+
+### The move to GHCR (once)
+
+Once, after the first push to `main` that GitHub built and after both packages were made public,
+before that push's release (`server-update`, then `web-update`). The release steps take the
+images under the new name; this block renames what turing runs to it, without a pull and
+without restarting anything. It first checks that the live compose file names `qa-server` by
+`QA_SERVER_IMAGE_TAG` and `qa-web` by a short-sha tag, and the release's rendered one (`$W/staged`)
+both by the plain names, all under the old names, and stops with nothing changed otherwise (also
+when it ran already). Then it keeps both files in `$W`, renames their two image lines and the one
+comment line the same push changed there, so that `server-update` finds them as the release
+renders them (it stops on any other difference, with nothing changed); gives every image turing
+has under a tag of the old name (`:latest` apart) the same tag under the new one (the same image
+ID, so the running release and the way back of `server-back` are found without a pull); and
+turns turing's checkout to GitHub.
+
+```sh
+ssh root@turing 'bash -s' <<'EOF'
+set -euo pipefail
+REPO=/mnt/alpha/manifest/server/public/queer-augsburg
+W=/root/qa-own-auth
+LIVE=$REPO/deployment/results/docker-compose.yml
+STAGED=$W/staged/docker-compose.yml
+SERVER_LINE=' *image: firstdorsal/queer-augsburg-server:\$\{QA_SERVER_IMAGE_TAG:\?[^}]*\}'
+[ -f "$LIVE" ] && [ -f "$STAGED" ] &&
+    [ "$(grep -cxE "$SERVER_LINE" "$LIVE")" = 1 ] &&
+    [ "$(grep -cxE ' *image: firstdorsal/queer-augsburg-web:[0-9a-f]{8}' "$LIVE")" = 1 ] &&
+    [ "$(grep -cxE "$SERVER_LINE" "$STAGED")" = 1 ] &&
+    [ "$(grep -cxE ' *image: firstdorsal/queer-augsburg-web' "$STAGED")" = 1 ] ||
+    { echo "STOP: the compose files do not name the images as before the move; nothing was changed"; exit 1; }
+for f in "$LIVE" "$STAGED"; do
+    cp "$f" "$W/pre-ghcr-$(basename "$(dirname "$f")").yml"
+    sed -i -E -e 's#^( *image: )firstdorsal/queer-augsburg-(server|web)([:@]|$)#\1ghcr.io/firstdorsal/queer-augsburg-\2\3#' \
+        -e 's|^( *# \(server/dev/docker-compose\.yml and )\.gitlab-ci\.yml( set the same arguments\)\.)$|\1.github/workflows/ci.yml\2|' "$f"
+    [ "$(grep -cE '^ *image: ghcr\.io/firstdorsal/queer-augsburg-(server|web)([:@]|$)' "$f")" = 2 ] &&
+        ! grep -qE '(^|[^/])firstdorsal/queer-augsburg-|gitlab-ci' "$f" ||
+        { echo "STOP: $f still names the old registry or CI; the copy from before is in $W"; exit 1; }
+done
+docker images --format '{{.Repository}}:{{.Tag}}' |
+    { grep -E '^firstdorsal/queer-augsburg-(server|web):' || true; } |
+    { grep -vE ':(latest|<none>)$' || true; } |
+    while read -r old; do docker tag "$old" "ghcr.io/$old"; done
+git -C "$REPO" remote set-url origin https://github.com/firstdorsal/queer-augsburg
+git -C "$REPO" fetch origin
+docker compose -p results -f "$LIVE" config --images >"$W/ghcr-images"
+cat "$W/ghcr-images"
+[ "$(grep -cE '^ghcr\.io/firstdorsal/queer-augsburg-(server|web):[0-9a-f]{8}$' "$W/ghcr-images")" = 2 ] ||
+    { echo "STOP: compose does not name both images on ghcr.io by their tags; the copies from before are in $W"; exit 1; }
+grep -E '^ghcr\.io/' "$W/ghcr-images" | while read -r image; do
+    docker image inspect "$image" >/dev/null || { echo "STOP: $image is not on turing"; exit 1; }
+done
+echo "MOVED TO GHCR"
+EOF
+```
+
+The list names `qa-server` and `qa-web` on `ghcr.io` with the tags they run, both found on
+turing; then `server-update <short sha>`, `web-update <short sha>` and `day9-upload` of that push
+as usual. Until both updates ran, `update-containers.sh` stops (the registry has no image of the
+running tags, they are only on turing), and an `up` without a service name recreates
+`qa-server` and `qa-web` (same images). Every build from before the move is on turing only:
+`web-update` to one of them stops (it pulls), `server-back` finds the recorded build here. The
+web's way back to the bundle from before the own login (`$W/web-image`, a Docker Hub digest) is
+not moved: it is not needed any more (owner, 2026-12-17).
+
 ## Order of updates
 
--   **Pull only after the CI image jobs of the commit are green.** A commit that changes both
-    builds both images in parallel and the web image is usually pushed first; a pull in
-    between mixes versions. A commit that changes only one of them builds only that image.
+-   **Pull only after the CI image jobs of the commit are green.** Every push to `main` builds
+    both images in parallel after the tests, and either may be pushed first; a pull in between
+    mixes versions.
 -   **When the server's rules change, update the server first** (a new request field, or a
     rule that now allows more). An old web works with a new server, a new web against an
     old server does not:
@@ -45,7 +143,7 @@ last. How the build is fixed, by time:
     untagged image, which is `:latest`. Harmless while every build on `main` reads MongoDB,
     and the reason P1 comes **before** the cutover commit is merged.
 -   **From P1 to day step 3**: `results/docker-compose.yml` names the running Mongo build by
-    its Docker Hub digest (`firstdorsal/queer-augsburg-server@sha256:…`, written by
+    its registry digest (`firstdorsal/queer-augsburg-server@sha256:…`, written by
     `pin-mongo-server.sh`). A pull fetches exactly that image, so pulls, `update-containers.sh`,
     web deploys and `up` keep the Mongo build although `:latest` is the Postgres build from the
     merge on (`deployment/tests/pin-mongo-server-docker.sh` shows both: the swap without the
@@ -53,7 +151,9 @@ last. How the build is fixed, by time:
     the server's image line and do not render templates into `results/` (`start.sh`); day
     step 3 is the one step that replaces the compose file.
 -   **From day step 3 on** (production since the cutover on 2026-11-15, first with
-    `1f601785`): `firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}`, and
+    `1f601785`): `ghcr.io/firstdorsal/queer-augsburg-server:${QA_SERVER_IMAGE_TAG}` (until
+    "The move to GHCR" `firstdorsal/queer-augsburg-server:…` on Docker Hub, as the records of
+    the cutover and of the own login's rollout below name it), and
     compose refuses `config`, `pull`, `create` and `up` of the project while that line is
     missing from `results/.env`. `ps`, `stop`, `restart`, `rm`, `logs`, `exec` and `down`
     still work: called with `-p results` and without `-f`, compose does not read the compose
@@ -404,7 +504,7 @@ In this order, each check stopping it before the next action (the comment at the
     exits with status 1 (`Error: connecting to the database`, measured against `mongo:7.0`),
     so nothing would answer: a server already swapped is never saved as the way back.
 3.  Its image, by the container's image id (never by a tag a pull may have moved), is tagged
-    `:pre-postgres`, and its Docker Hub digest recorded.
+    `:pre-postgres`, and its registry digest recorded.
 4.  `/root/qa-cutover/pre-postgres` (mode 700) gets copies of today's compose, config and
     `.env`, `server-image.txt` (image id and digest) and `docker-compose.rollback.yml`: today's
     compose with the server pinned to that digest. R1 installs it again.
@@ -444,8 +544,7 @@ from now on; the pin keeps the server where it is, also against a pull of every 
 
 P3. A checkout of the cutover commit and the files rendered from it with production's
 `config.yml`. `<short sha>` is the commit merged in P2 (the first 8 characters, as CI tags the
-image). The commit does not touch `web/`, so no web image is built for it and `qa-web` stays as
-it is.
+image). `qa-web` stays as it is.
 
 ```sh
 ssh root@turing 'bash -s' <<'EOF'
@@ -1259,7 +1358,7 @@ follow the own login's state on turing).
 
 **When, against the own login** (whose blocks keep their state in `/root/qa-own-auth`): this
 release runs on turing before the own login's O0 or after its day step 1, never in between. A
-render from the template names `qa-web` by the plain line `firstdorsal/queer-augsburg-web`
+render from the template names `qa-web` by the plain line `ghcr.io/firstdorsal/queer-augsburg-web`
 (`:latest`), and a commit without the own login renders neither the `auth:` block of
 `qa-server.yml`, nor its passkey `permissions-policy` in `qa-web.yml`, nor its two priority-1
 routers. From O0 on `qa-web` is pinned (O0's digest, from day step 6 on the release's
@@ -1300,12 +1399,12 @@ if [ -e "$OA/web-image" ] && [ ! -e "$OA/pre-own-auth" ]; then
     exit 1
 fi
 # qa-web's image as it runs: the plain name, a short-sha tag or O0's digest, at any indentation.
-LINES=$(grep -cE '^ *image: firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?$' docker-compose.yml || true)
+LINES=$(grep -cE '^ *image: ghcr\.io/firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?$' docker-compose.yml || true)
 if [ "$LINES" != 1 ]; then
     echo "STOP: docker-compose.yml has $LINES image lines of qa-web, not 1; nothing was changed"
     exit 1
 fi
-WEB=$(sed -n -E 's#^ *image: (firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?)$#\1#p' docker-compose.yml)
+WEB=$(sed -n -E 's#^ *image: (ghcr\.io/firstdorsal/queer-augsburg-web(:[0-9a-f]{8}|@sha256:[0-9a-f]{64})?)$#\1#p' docker-compose.yml)
 git -C "$REPO" fetch origin
 mkdir -p "$A"
 git -C "$REPO" worktree add --detach "$A/src" "$SHA"
@@ -1317,12 +1416,12 @@ if [ -e "$OA/pre-own-auth" ] && ! { grep -q '^auth:' "$A/staged/config/qa-server
     echo "STOP: the own login is live and commit $SHA does not have it: render from its release commit or a later one; nothing was changed"
     exit 1
 fi
-LINES=$(grep -cE '^ *image: firstdorsal/queer-augsburg-web$' "$A/staged/docker-compose.yml" || true)
+LINES=$(grep -cE '^ *image: ghcr\.io/firstdorsal/queer-augsburg-web$' "$A/staged/docker-compose.yml" || true)
 if [ "$LINES" != 1 ]; then
-    echo "STOP: the staged compose file has $LINES image lines 'firstdorsal/queer-augsburg-web', not 1; nothing was changed"
+    echo "STOP: the staged compose file has $LINES image lines 'ghcr.io/firstdorsal/queer-augsburg-web', not 1; nothing was changed"
     exit 1
 fi
-sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$WEB#" "$A/staged/docker-compose.yml"
+sed -i -E "s#^( *image: )ghcr\\.io/firstdorsal/queer-augsburg-web\$#\\1$WEB#" "$A/staged/docker-compose.yml"
 LIVE_WEB=$(docker compose -p results config --images qa-web)
 STAGED_WEB=$(docker compose -p results -f "$A/staged/docker-compose.yml" --project-directory . config --images qa-web)
 if [ "$LIVE_WEB" != "$WEB" ] || [ "$STAGED_WEB" != "$WEB" ]; then
@@ -1462,14 +1561,14 @@ turing (no `:pre-own-auth`, unlike the cutover's `:pre-postgres`, which named an
 build), and every step checks the image ID it expects, not only the name. The server's way
 back is its short-sha tag (`1f601785` today), which day step 1 notes in
 `pre-own-auth/server-tag` together with the image ID `qa-server` runs (`server-image`); the
-web's is its Docker Hub digest, which O0 reads off the running container and notes with its
+web's is its registry digest, which O0 reads off the running container and notes with its
 image ID in `web-image` (`:latest` moves with every web build, and which `:<short sha>` the
 running web is, is recorded nowhere). O1 notes the image IDs of the release it pulls in
 `release-images`; day steps 4 and 6 start nothing when the release's tag names another build
 by then, and "Going back" checks the old tag and digest against the noted IDs before it stops
-anything. CI pushes a `:<short sha>` only from a push to `main` and never over one Docker Hub
-already has (`deployment/ci/registry-tag-free.sh`, jobs `docker-tag-*`), so these checks only
-fail when something outside CI pushed.
+anything. CI pushes a `:<short sha>` only from a push to `main` and never over a tag the registry
+already has (`deployment/ci/registry-tag-free.sh`, in the jobs `docker-build-*` before the
+push), so these checks only fail when something outside CI pushed.
 
 **Login emails.** `users.email` is the login identity, `members.email` stays the contact
 address. Nobody has a login email before the rollout: `import-login-emails` sets them once from
@@ -1668,7 +1767,7 @@ which fails every login against a server without `/api/auth/*`; the server is sa
 until day step 6 `qa-web` is not pulled or recreated by hand.
 
 -   **O0.** `bash deployment/own-auth/on-turing.sh o0-pin-web` → `WEB PINNED <digest>`. Pins
-    `qa-web` to the build running now by its Docker Hub digest: pullable, so
+    `qa-web` to the build running now by its registry digest: pullable, so
     `update-containers.sh` keeps working, and fixed, so a pull and `up` keep the old bundle.
     Only the web's image line of the live compose file changes; nothing is recreated. Stops on
     a second run, on a pin without its record (an earlier O0 that stopped halfway: the STOP
@@ -1695,10 +1794,10 @@ until day step 6 `qa-web` is not pulled or recreated by hand.
 
     Then merge the release commit to `main` and wait until its image jobs are green. The release
     commit (`<short sha>` below) is a commit on `main` whose `docker-build-server` **and**
-    `docker-build-web` jobs both ran green: CI pushes `:<short sha>` only for an image whose
-    files the push changed, so a later README or plan commit on `main`, or a merge whose server
-    and web changes came in separate pushes, has no tag for one of them. O1 pulls both and
-    stops on a missing one, days before the downtime instead of in it.
+    `docker-build-web` jobs both ran green: CI builds both images, after the tests, only for the
+    last commit of a push to `main`, so a commit pushed together with later ones has no tag, and
+    neither has one whose tests failed. O1 pulls both and stops on a missing one, days before the
+    downtime instead of in it.
 -   **O1.** First, in turing's own `deployment/config.yml`, under `reverseProxy:`, the line
     `    trustedProxies: ["192.168.160.27/32"]`. Then
     `bash deployment/own-auth/on-turing.sh o1-checkout <short sha>` → `RELEASE <sha> PULLED,
@@ -1906,9 +2005,8 @@ an Authenticator-App; five wrong codes on one link (the link is void, "Neuen Lin
 an account without a second factor (the link alone logs in); a browser that shows no dialog for
 the key (the hint after 15 s and the way out); a tab on the web bundle from before the release
 (below). The release commit has both images: its `docker-build-server` and `docker-build-web`
-jobs ran green, so it changes `server/` and `web/` in one push (a fix release too:
-`server-update` pulls both tags of one sha, and a commit that changes only one of them has no
-tag for the other).
+jobs ran green (a fix release too: `server-update` pulls both tags of one sha, and CI builds
+them only for the last commit of a push to `main`).
 
 Which steps belong where, by what `qa-server` runs:
 
@@ -2038,7 +2136,7 @@ not applied yet.
     **The way out of each STOP** after `qa-server` stopped: the transaction failed (nothing
     parked or deleted): `server-back` again, or start the release again with `docker compose -p
     results up -d --no-deps qa-server`; another image: `docker tag <recorded image ID>
-    firstdorsal/queer-augsburg-server:<tag>`, then `server-back` again; no `Listening on`:
+    ghcr.io/firstdorsal/queer-augsburg-server:<tag>`, then `server-back` again; no `Listening on`:
     `docker logs qa-server`, then `server-update <the release's sha>` brings the release back
     and puts its parked rows back. Each STOP that names its way out is the last line. **While
     the recorded build runs, no second factor is asked for and a passkey logs in by itself
@@ -2420,7 +2518,7 @@ prints addresses (contact addresses, to your terminal):
     login email, or its first one. Runs `change-login-email` of the server image `qa-server` runs
     (it ships in `server/Dockerfile`, so it always matches the schema) as a one-off container:
     `docker run --rm --network qa-pg -e DATABASE_URL --entrypoint /app/change-login-email
-    firstdorsal/queer-augsburg-server:<tag> --user <user id> --email <address> […]`, with `qa_app`'s
+    ghcr.io/firstdorsal/queer-augsburg-server:<tag> --user <user id> --email <address> […]`, with `qa_app`'s
     database URL in the environment, never on the command line. The new address is unverified until
     the first link to it, links not yet used to the old address expire, and the old address gets a
     mail that the login email changed (from the server's next minute). `--revoke-sessions` ends

@@ -123,28 +123,28 @@ pass "createSecrets.sh refuses to replace an existing .env"
 # --- pin-mongo-server.sh --rewrite (Postgres cutover step P1) -------------------------------
 
 pin() { bash "$DEPLOYMENT/pin-mongo-server.sh" --rewrite "$@"; }
-SERVER=firstdorsal/queer-augsburg-server
+SERVER=ghcr.io/firstdorsal/queer-augsburg-server
 DIGEST=$SERVER@sha256:$(printf '%064d' 0 | tr 0 a)
 # As render.sh writes the compose of main (production's config, images not built): the web
 # and the server without a tag, 8 spaces in front.
 cat >"$work/live.yml" <<'YAML'
 services:
     qa-web:
-        image: firstdorsal/queer-augsburg-web
+        image: ghcr.io/firstdorsal/queer-augsburg-web
         container_name: qa-web
     qa-server:
-        image: firstdorsal/queer-augsburg-server
+        image: ghcr.io/firstdorsal/queer-augsburg-server
         container_name: qa-server
         volumes:
             - ./config/qa-server.yml:/config.yml:ro
     qa-server-tools:
-        image: firstdorsal/queer-augsburg-server-tools
+        image: ghcr.io/firstdorsal/queer-augsburg-server-tools
 YAML
 pin "$work/live.yml" "$DIGEST" "$work/pinned.yml" >"$work/out" 2>&1 || fail "rewrite of the rendered compose: $(cat "$work/out")"
 grep -qx "        image: $DIGEST" "$work/pinned.yml" || fail "the server line is not pinned"
 [ "$(grep -vx "        image: $DIGEST" "$work/pinned.yml")" = "$(grep -vx "        image: $SERVER" "$work/live.yml")" ] ||
     fail "lines other than the server's image changed"
-grep -qx '        image: firstdorsal/queer-augsburg-web' "$work/pinned.yml" || fail "the web line changed"
+grep -qx '        image: ghcr.io/firstdorsal/queer-augsburg-web' "$work/pinned.yml" || fail "the web line changed"
 pass "P1 pins the untagged server image line to the digest and changes no other line"
 
 sed "s#image: $SERVER\$#image: $SERVER:latest#" "$work/live.yml" >"$work/latest.yml"
@@ -192,12 +192,12 @@ STUB
 chmod +x "$work/stub/docker"
 update() { # <server image line, or fail> [web image line]
     : >"$work/pulls"
-    STUB_IMAGES=$(printf '%s\n' "${2:-firstdorsal/queer-augsburg-web}" "$1" mcuadros/ofelia:latest)
+    STUB_IMAGES=$(printf '%s\n' "${2:-ghcr.io/firstdorsal/queer-augsburg-web}" "$1" mcuadros/ofelia:latest)
     [ "$1" != fail ] || STUB_IMAGES=fail
     STUB_IMAGES=$STUB_IMAGES STUB_LOG=$work/pulls PATH="$work/stub:$PATH" \
         bash "$DEPLOYMENT/update-containers.sh" >"$work/out" 2>&1
 }
-for floating in "$SERVER" "$SERVER:latest" "docker.io/$SERVER"; do
+for floating in "$SERVER" "$SERVER:latest" firstdorsal/queer-augsburg-server docker.io/firstdorsal/queer-augsburg-server:latest; do
     if update "$floating"; then fail "update-containers.sh pulled with the server as $floating"; fi
     [ ! -s "$work/pulls" ] || fail "update-containers.sh pulled with the server as $floating"
     grep -q 'without a fixed build' "$work/out" || fail "message for $floating: $(cat "$work/out")"
@@ -213,7 +213,7 @@ done
 pass "update-containers.sh pulls every service once the server is pinned by digest or tag"
 # It names the web it pulled too, so a web pinned by the own login's rollout shows, and nothing
 # else.
-WEB_PIN="firstdorsal/queer-augsburg-web:9c8d7e6f"
+WEB_PIN="ghcr.io/firstdorsal/queer-augsburg-web:9c8d7e6f"
 update "$SERVER:1a2b3c4d" "$WEB_PIN" || fail "update-containers.sh with a pinned web: $(cat "$work/out")"
 [ "$(grep '^pulled: ' "$work/out")" = "pulled: $WEB_PIN
 pulled: $SERVER:1a2b3c4d" ] || fail "update-containers.sh named other images than server and web: $(cat "$work/out")"

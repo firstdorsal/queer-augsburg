@@ -1,0 +1,281 @@
+name: ci
+
+# No test job has a path filter: the tests read files outside their own directory (the web tests
+# the shared fixtures in server/ and the deployment templates, deployment/tests server/ and web/),
+# so a commit cannot skip a test it breaks. Only a push to main builds images, both of them, after
+# all three test jobs passed, and only for the last commit of the push: it gets :<short sha> (the
+# first 8 characters of the sha, what the own login's runbook pins a release by), and :latest
+# moves to it while it is still the head of main. The tests run in the images the GitLab jobs used
+# (rust:1, postgres:18.6-alpine as in production, node:24-alpine as web/Dockerfile).
+# deployment/tests/ci-config.sh checks this file; deployment/README.md "CI" has the settings it
+# needs on GitHub.
+on: [push, pull_request]
+
+# A newer push to a branch or pull request cancels the older run; on main every commit runs to the
+# end (a group keeps only one waiting run, which would drop a commit's images).
+concurrency:
+    group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+    cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+    contents: read
+
+jobs:
+    test-server:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 90
+        container: rust:1
+        services:
+            # The image and initdb arguments production runs
+            # (deployment/templates/docker-compose.yml), for the tests that need a database
+            # (server/tests/*.rs). They create a schema per test (migrator.rs a database per
+            # test) and must not be skipped here: they assert CI is unset when TEST_DATABASE_URL
+            # is missing.
+            postgres:
+                image: postgres:18.6-alpine
+                env:
+                    # Password auth (the image's default scram-sha-256 for TCP), as in production,
+                    # so the roles the tests create log in with their passwords instead of being
+                    # let in by trust. The database lives only as long as the job; the password
+                    # protects nothing.
+                    POSTGRES_PASSWORD: ci
+                    POSTGRES_INITDB_ARGS: "--locale-provider=builtin --builtin-locale=C.UTF-8 --encoding=UTF8 --data-checksums"
+                # Over TCP: while the image initialises the database, its temporary server
+                # answers on the socket only.
+                options: >-
+                    --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+                    --health-interval 2s
+                    --health-timeout 5s
+                    --health-retries 30
+        env:
+            TEST_DATABASE_URL: postgres://postgres:ci@postgres/postgres
+            # The query macros compile against this database (migrated below), and
+            # `cargo sqlx prepare --check` compares the result with the committed server/.sqlx/.
+            DATABASE_URL: postgres://postgres:ci@postgres/postgres
+            SQLX_CLI_VERSION: "0.9.0"
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            # The checkout belongs to the runner's user and the container runs as root; checkout's
+            # own safe.directory lasts only for its step.
+            - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            # Inside the workspace, so the caches below can keep the crate downloads and sqlx-cli
+            # (the toolchain stays in the image's RUSTUP_HOME). Not a job-level env: in a container
+            # job the expression github.workspace is the runner's path, not the container's.
+            - run: |
+                  echo "CARGO_HOME=$GITHUB_WORKSPACE/.cargo-home" >>"$GITHUB_ENV"
+                  echo "$GITHUB_WORKSPACE/.cargo-home/bin" >>"$GITHUB_PATH"
+            # sqlx-cli, built once per version (cargo install finds it in .crates.toml and skips
+            # the build), and saved right after the install, also when a later step fails.
+            - id: sqlx-cli
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  key: sqlx-cli-${{ env.SQLX_CLI_VERSION }}
+                  path: |
+                      .cargo-home/bin/
+                      .cargo-home/.crates.toml
+                      .cargo-home/.crates2.json
+            # The crate downloads of the locked dependencies; an older set is a start.
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  key: cargo-downloads-${{ hashFiles('server/Cargo.lock') }}
+                  restore-keys: cargo-downloads-
+                  path: |
+                      .cargo-home/registry/index/
+                      .cargo-home/registry/cache/
+                      .cargo-home/git/db/
+            - working-directory: server
+              run: cargo install sqlx-cli --version "$SQLX_CLI_VERSION" --no-default-features --features postgres --locked
+            - if: steps.sqlx-cli.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  key: sqlx-cli-${{ env.SQLX_CLI_VERSION }}
+                  path: |
+                      .cargo-home/bin/
+                      .cargo-home/.crates.toml
+                      .cargo-home/.crates2.json
+            - working-directory: server
+              run: sqlx migrate run --source migrations-sql
+            # A stale .sqlx/ fails here, not in the image build (which compiles offline against it).
+            # With the feature: import-login-emails (migrate::login_emails) has queries of its own,
+            # which a check without it would call unused.
+            - working-directory: server
+              run: cargo sqlx prepare --check -- --all-targets --features mongo-source
+            # Both images compile offline against .sqlx/ (server/Dockerfile: `main` and
+            # `change-login-email`; server/Dockerfile.migrate: the `mongo-source` binaries). The
+            # same here for every target with and without the feature, so a query missing from the
+            # cache fails CI, not the image build or the cutover.
+            - working-directory: server
+              run: |
+                  SQLX_OFFLINE=true cargo check --locked --all-targets
+                  SQLX_OFFLINE=true cargo check --locked --all-targets --features mongo-source
+            - working-directory: server
+              run: cargo test --locked
+            # What the `mongo-source` feature adds, and only that (the run above has every other
+            # test): the migrate::* unit tests and the test files gated on the feature. Until the
+            # feature goes (after the rollback window), every run takes them against the same
+            # database.
+            - working-directory: server
+              run: |
+                  cargo test --locked --features mongo-source --lib migrate::
+                  cargo test --locked --features mongo-source --test migrator --test anonymize_dump --test login_emails
+            # ts-rs regenerates web/src/apiTypes during the tests; they must be committed. A failing
+            # git stops here instead of reading as "nothing changed".
+            - run: |
+                  changed=$(git status --porcelain -- web/src/apiTypes)
+                  if [ -n "$changed" ]; then
+                      echo "$changed"
+                      echo "web/src/apiTypes is out of date: run cargo test in server/ and commit it"
+                      exit 1
+                  fi
+
+    # The deployment as production runs it, in the image of qa-pg: pg-init.sql through the image's
+    # entrypoint, the schema applied and a later migration run by the role the server connects
+    # as, the backup job's dump restored and compared (postgres.sh), the SQL of the own login's
+    # steps on a real database (own-auth-sql.sh), the operator scripts of the cutover
+    # (env-scripts.sh, compare-api.sh) and the blocks of its "After the window"
+    # (cutover-after-window.sh), the steps of the own login against stand-ins (turing-blocks.sh,
+    # own-auth-drill.sh), the template text (templates.sh; its rendered part needs mows-cli and
+    # is a merge precondition, deployment/README.md "The own login"), update-deployment.sh, the
+    # registry check of the image builds and this file's invariants. Starts its own servers, so
+    # no service. postgres.sh fails if this image is not the one the template pins.
+    test-deployment:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        container: postgres:18.6-alpine
+        steps:
+            # coreutils: the own login's steps use GNU sha384sum, `sha256sum --quiet` and
+            # `date +%N`, as turing has them (busybox has none of them); diffutils: server-update's
+            # `diff -x`, as turing has it; git: the checkout, update-deployment.sh and ci-config.sh;
+            # sed: ci-config.sh breaks copies of this file with GNU sed, as turing has it.
+            - run: apk add --no-cache jq coreutils diffutils git sed
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            # As in test-server: the container runs as root.
+            - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+            - run: bash deployment/tests/postgres.sh
+            - run: bash deployment/tests/own-auth-sql.sh
+            - run: bash deployment/tests/env-scripts.sh
+            - run: bash deployment/tests/compare-api.sh
+            - run: bash deployment/tests/cutover-after-window.sh
+            - run: bash deployment/tests/turing-blocks.sh
+            - run: bash deployment/tests/own-auth-drill.sh
+            - run: bash deployment/tests/templates.sh
+            - run: bash deployment/tests/update-deployment.sh
+            - run: bash deployment/tests/registry-tag-free.sh
+            - run: bash deployment/tests/move-latest.sh
+            - run: bash deployment/tests/ci-config.sh
+
+    test-web:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        container: node:24-alpine
+        steps:
+            # git for a real checkout (no git command runs after it, so no safe.directory); GNU tar
+            # for actions/cache (busybox tar lacks its options).
+            - run: apk add --no-cache git tar
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            # pnpm's store of the locked packages; an older store is a start.
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  key: pnpm-store-${{ hashFiles('web/pnpm-lock.yaml') }}
+                  restore-keys: pnpm-store-
+                  path: .pnpm-store/
+            # The build too, as web/Dockerfile runs it, so a change that breaks it fails here and
+            # not only in docker-build-web after the merge.
+            - working-directory: web
+              run: |
+                  corepack enable pnpm
+                  pnpm config set store-dir "$GITHUB_WORKSPACE/.pnpm-store"
+                  pnpm install --frozen-lockfile
+                  pnpm test
+                  pnpm build
+
+    # Two jobs on purpose, not a matrix: the runbook names each job, and ci-config.sh checks both
+    # the same way. A failed tag check stops a job before anything is pushed: a build never
+    # replaces the image a :<short sha> named (deployment/ci/registry-tag-free.sh). They push to
+    # the GitHub container registry with the workflow's own token, which only these two jobs may
+    # use for packages (deployment/README.md "CI").
+    docker-build-server:
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        needs: [test-server, test-deployment, test-web]
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        permissions:
+            contents: read
+            packages: write
+        env:
+            IMAGE: ghcr.io/firstdorsal/queer-augsburg-server
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            # 8 characters, as deployment/own-auth/lib.sh short_sha() reads a release.
+            - run: echo "SHORT_SHA=${GITHUB_SHA::8}" >>"$GITHUB_ENV"
+            - run: sh deployment/ci/registry-tag-free.sh "$IMAGE" "$SHORT_SHA"
+              env:
+                  REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+            - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.repository_owner }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+            # One image manifest per tag, no attestation manifests: the runbook notes and compares
+            # the digests and image IDs it pulls. The source label links the package to this
+            # repository, whose workflows may then write it. A cache that cannot be written fails
+            # nothing: the image is pushed by then, and a rerun stops at the tag check.
+            - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              with:
+                  context: server
+                  push: true
+                  provenance: false
+                  sbom: false
+                  tags: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+                  labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+                  cache-from: type=gha,scope=server
+                  cache-to: type=gha,scope=server,mode=max,ignore-error=true
+            # :latest only while this commit is still the head of main: a slower build of an older
+            # push, or a rerun of one, never moves it back. The same manifest, not an index.
+            - run: sh deployment/ci/move-latest.sh "$IMAGE" "$SHORT_SHA"
+
+    docker-build-web:
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        needs: [test-server, test-deployment, test-web]
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        permissions:
+            contents: read
+            packages: write
+        env:
+            IMAGE: ghcr.io/firstdorsal/queer-augsburg-web
+        # Every step as in docker-build-server.
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - run: echo "SHORT_SHA=${GITHUB_SHA::8}" >>"$GITHUB_ENV"
+            - run: sh deployment/ci/registry-tag-free.sh "$IMAGE" "$SHORT_SHA"
+              env:
+                  REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+            - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.repository_owner }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+            - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              with:
+                  context: web
+                  push: true
+                  provenance: false
+                  sbom: false
+                  tags: ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+                  labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+                  cache-from: type=gha,scope=web
+                  cache-to: type=gha,scope=web,mode=max,ignore-error=true
+            - run: sh deployment/ci/move-latest.sh "$IMAGE" "$SHORT_SHA"

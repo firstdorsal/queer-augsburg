@@ -357,7 +357,7 @@ docker image inspect $IMAGE >/dev/null 2>&1 || docker pull -q $IMAGE >/dev/null
 IMAGE_ID=$(docker image inspect --format '{{.Id}}' $IMAGE)
 # The old server's image by its digest, as P1 pins it; the new one by a tag, as from day step 3.
 PIN_IMAGE=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' $IMAGE | grep -m 1 -E '^postgres@sha256:[0-9a-f]{64}$' || true)
-[ -n "$PIN_IMAGE" ] || fail "$IMAGE has no repository digest here (not pulled from Docker Hub?); the old stand-in server is pinned by it"
+[ -n "$PIN_IMAGE" ] || fail "$IMAGE has no repository digest here (not pulled from a registry?); the old stand-in server is pinned by it"
 
 # --- Stand-ins -------------------------------------------------------------------------------
 

@@ -124,9 +124,9 @@ mkdir -p "$1"
 cp -R "$STUB_RENDER/." "$1/"
 STUB
 
-DIGEST="firstdorsal/queer-augsburg-web@sha256:$(printf 'a%.0s' $(seq 64))"
-TAG=firstdorsal/queer-augsburg-web:5a4b3c2d
-PLAIN=firstdorsal/queer-augsburg-web
+DIGEST="ghcr.io/firstdorsal/queer-augsburg-web@sha256:$(printf 'a%.0s' $(seq 64))"
+TAG=ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d
+PLAIN=ghcr.io/firstdorsal/queer-augsburg-web
 
 compose_file() { # <indent> <web image line> <qa-db 1|0> <own login 1|0>
     local i=$1
@@ -138,7 +138,7 @@ compose_file() { # <indent> <web image line> <qa-db 1|0> <own login 1|0>
         echo "${i}${i}${i}traefik.http.routers.qa-accounts-redirect.priority: \"1\""
     fi
     echo "${i}qa-server:"
-    echo "${i}${i}image: firstdorsal/queer-augsburg-server:\${QA_SERVER_IMAGE_TAG:?QA_SERVER_IMAGE_TAG is missing in .env}"
+    echo "${i}${i}image: ghcr.io/firstdorsal/queer-augsburg-server:\${QA_SERVER_IMAGE_TAG:?QA_SERVER_IMAGE_TAG is missing in .env}"
     if [ "$4" = 1 ]; then
         echo "${i}${i}labels:"
         echo "${i}${i}${i}traefik.http.routers.qa-accounts-server-legacy.priority: \"1\""
@@ -194,7 +194,7 @@ setup() {
     config_dir "$work/drill/render" 0 "$own_release"
     echo 'reverseProxy: {}' >"$work/drill/repo/deployment/config.yml"
     : >"$work/drill/log"
-    IND=$(sed -n -E 's/^( *)image: firstdorsal\/queer-augsburg-web.*$/\1/p' "$work/drill/results/docker-compose.yml")
+    IND=$(sed -n -E 's/^( *)image: ghcr\.io\/firstdorsal\/queer-augsburg-web.*$/\1/p' "$work/drill/results/docker-compose.yml")
     cp -R "$work/drill/results" "$work/drill/results-before"
 }
 drill() { # <block> [env…]: run in the drill's directories, fed to `bash -s` on stdin
@@ -280,20 +280,20 @@ for MODE in "${modes[@]}"; do
 
     # The live compose file without one web line, the staged one without the plain line.
     setup '  ' "$PLAIN" none 0
-    sed -i 's#image: firstdorsal/queer-augsburg-web$#image: firstdorsal/queer-augsburg-web:latest#' "$work/drill/results/docker-compose.yml"
+    sed -i 's#image: ghcr.io/firstdorsal/queer-augsburg-web$#image: ghcr.io/firstdorsal/queer-augsburg-web:latest#' "$work/drill/results/docker-compose.yml"
     rm -rf "$work/drill/results-before" && cp -R "$work/drill/results" "$work/drill/results-before"
     refused "render without a known web line live" "$work/render.sh" "^STOP: docker-compose.yml has 0 image lines of qa-web, not 1; nothing was changed$"
     [ ! -e "$work/drill/A" ] || fail "render without a web line live checked something out ($MODE)"
     setup '  ' "$PLAIN" none 0
-    sed -i 's#image: firstdorsal/queer-augsburg-web$#build: ../../web/#' "$work/drill/render/docker-compose.yml"
-    refused "render without the plain web line staged" "$work/render.sh" "^STOP: the staged compose file has 0 image lines 'firstdorsal/queer-augsburg-web', not 1; nothing was changed$"
+    sed -i 's#image: ghcr.io/firstdorsal/queer-augsburg-web$#build: ../../web/#' "$work/drill/render/docker-compose.yml"
+    refused "render without the plain web line staged" "$work/render.sh" "^STOP: the staged compose file has 0 image lines 'ghcr.io/firstdorsal/queer-augsburg-web', not 1; nothing was changed$"
     # The one web line live is another service's: compose's answer for qa-web decides.
     setup '  ' "$PLAIN" none 0
-    sed -i -e 's#image: firstdorsal/queer-augsburg-web$#image: firstdorsal/queer-augsburg-web:latest#' \
+    sed -i -e 's#image: ghcr.io/firstdorsal/queer-augsburg-web$#image: ghcr.io/firstdorsal/queer-augsburg-web:latest#' \
         -e "s#^services:\$#services:\n  qa-web-preview:\n    image: $TAG#" "$work/drill/results/docker-compose.yml"
     rm -rf "$work/drill/results-before" && cp -R "$work/drill/results" "$work/drill/results-before"
     refused "render whose web line is another service's" "$work/render.sh" \
-        "^STOP: compose names qa-web 'firstdorsal/queer-augsburg-web:latest' live and '$TAG' staged, not '$TAG'; nothing was changed$"
+        "^STOP: compose names qa-web 'ghcr.io/firstdorsal/queer-augsburg-web:latest' live and '$TAG' staged, not '$TAG'; nothing was changed$"
     pass "render ($MODE): stops without one known web line live or one plain line staged, and when compose names another qa-web"
 
     # A file changed since the compare; then a web update between render and copy, compared
@@ -303,11 +303,11 @@ for MODE in "${modes[@]}"; do
     echo "# by hand" >>"$work/drill/results/config/qa-web.yml"
     rm -rf "$work/drill/results-before" && cp -R "$work/drill/results" "$work/drill/results-before"
     refused "copy over a file changed since the compare" "$work/copy.sh" '^STOP: the live or the staged files are not the ones the compare compared'
-    sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web:5a4b3c2d\$#\\1firstdorsal/queer-augsburg-web:6b5c4d3e#" "$work/drill/results/docker-compose.yml"
+    sed -i -E "s#^( *image: )ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d\$#\\1ghcr.io/firstdorsal/queer-augsburg-web:6b5c4d3e#" "$work/drill/results/docker-compose.yml"
     rm -rf "$work/drill/results-before" && cp -R "$work/drill/results" "$work/drill/results-before"
     drill "$work/compare.sh" || fail "compare after a web update ($MODE): $(cat "$work/drill/out")"
     refused "copy that would change qa-web's image" "$work/copy.sh" \
-        "^STOP: the staged compose file would change qa-web's image from 'firstdorsal/queer-augsburg-web:6b5c4d3e' to 'firstdorsal/queer-augsburg-web:5a4b3c2d'; nothing was changed$"
+        "^STOP: the staged compose file would change qa-web's image from 'ghcr.io/firstdorsal/queer-augsburg-web:6b5c4d3e' to 'ghcr.io/firstdorsal/queer-augsburg-web:5a4b3c2d'; nothing was changed$"
     pass "copy ($MODE): refuses files changed since the compare and a staged compose file that changes qa-web's image"
 done
 
@@ -331,16 +331,16 @@ if command -v "$mpm" >/dev/null && "$mpm" template --help >/dev/null 2>&1; then
         cp -R "$work/rendered" "$work/drill/render"
         cp "$work/rendered/docker-compose.yml" "$work/drill/results/docker-compose.yml"
         cp -R "$work/rendered/config" "$work/drill/results/config"
-        sed -i -E "s#^( *image: )firstdorsal/queer-augsburg-web\$#\\1$web#" "$work/drill/results/docker-compose.yml"
-        IND=$(sed -n -E 's/^( *)image: firstdorsal\/queer-augsburg-web.*$/\1/p' "$work/drill/results/docker-compose.yml")
+        sed -i -E "s#^( *image: )ghcr.io/firstdorsal/queer-augsburg-web\$#\\1$web#" "$work/drill/results/docker-compose.yml"
+        IND=$(sed -n -E 's/^( *)image: ghcr\.io\/firstdorsal\/queer-augsburg-web.*$/\1/p' "$work/drill/results/docker-compose.yml")
         [ -n "$IND" ] || fail "the rendered compose file has no web image line"
         drill "$work/render.sh" || fail "render ($MODE, rendered): $(cat "$work/drill/out")"
         drill "$work/compare.sh" || fail "compare ($MODE, rendered): $(cat "$work/drill/out")"
         drill "$work/copy.sh" || fail "copy ($MODE, rendered): $(cat "$work/drill/out")"
         ends_with "AFTER THE WINDOW FILES IN PLACE, QA-WEB ON $web" || fail "copy did not end on its line ($MODE, rendered): $(cat "$work/drill/out")"
         web_is "$web" || fail "copy did not keep qa-web on $web ($MODE, rendered)"
-        diff <(grep -v 'image: firstdorsal/queer-augsburg-web' "$work/rendered/docker-compose.yml") \
-            <(grep -v 'image: firstdorsal/queer-augsburg-web' "$work/drill/results/docker-compose.yml") >/dev/null ||
+        diff <(grep -v 'image: ghcr.io/firstdorsal/queer-augsburg-web' "$work/rendered/docker-compose.yml") \
+            <(grep -v 'image: ghcr.io/firstdorsal/queer-augsburg-web' "$work/drill/results/docker-compose.yml") >/dev/null ||
             fail "copy changed the rendered compose file beyond the web line ($MODE, rendered)"
     done
     pass "render, compare, copy on the compose file render.sh renders from a production-like config: qa-web stays on $web"
