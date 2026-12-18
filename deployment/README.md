@@ -26,15 +26,10 @@ last commit and only when all three passed: `docker-build-server` and `docker-bu
     image jobs log in with the workflow's own token; in the committed workflow they alone have
     `packages: write`, and only a push to `main` runs them. The token is no secret of `main`
     alone: whoever can push a branch can push a workflow that writes the packages (today only
-    the owner). Both packages are public (package settings → "Change visibility"), so turing
-    pulls without a login. Until 2026-12 the images were on Docker Hub
-    under `firstdorsal/queer-augsburg-…`; "The move to GHCR" below renamed what turing runs.
--   **The first run on `main`** creates both packages, private and linked to this repository
-    (the source label). Then: make each public (package settings → "Change visibility") and
-    check from turing that `docker pull ghcr.io/firstdorsal/queer-augsburg-web:<short sha>`
-    works without a login. If the first tag check stops instead (the registry gave no token, or
-    answered something else than 404 for the package that does not exist yet), nothing was
-    pushed: read its line, fix the cause and rerun the failed job.
+    the owner). Both packages are public: the first run (`c394235e`, 2026-12-18) created them
+    with the visibility of this public repository and linked them to it (the source label), so
+    turing pulls without a login. Until 2026-12 the images were on Docker Hub under
+    `firstdorsal/queer-augsburg-…`; "The move to GHCR" below renamed what turing runs.
 -   **A red image job:** rerun only the failed job. A job that failed after it pushed its
     `:<short sha>` stops at the tag check on every rerun (`deployment/ci/registry-tag-free.sh`):
     that commit keeps its image but no green job, and a release takes a new commit.
@@ -50,9 +45,9 @@ last commit and only when all three passed: `docker-build-server` and `docker-bu
 
 ### The move to GHCR (once)
 
-Once, after the first push to `main` that GitHub built and after both packages were made public,
-before that push's release (`server-update`, then `web-update`). The release steps take the
-images under the new name; this block renames what turing runs to it, without a pull and
+Ran once, on 2026-12-18 (it printed `MOVED TO GHCR`), after the first push to `main` that
+GitHub built (`c394235e`) and before its release. The release steps take the
+images under the new name; this block renamed what turing ran to it, without a pull and
 without restarting anything. It first checks that the live compose file names `qa-server` by
 `QA_SERVER_IMAGE_TAG` and `qa-web` by a short-sha tag, and the release's rendered one (`$W/staged`)
 both by the plain names, all under the old names, and stops with nothing changed otherwise (also
@@ -102,11 +97,9 @@ echo "MOVED TO GHCR"
 EOF
 ```
 
-The list names `qa-server` and `qa-web` on `ghcr.io` with the tags they run, both found on
-turing; then `server-update <short sha>`, `web-update <short sha>` and `day9-upload` of that push
-as usual. Until both updates ran, `update-containers.sh` stops (the registry has no image of the
-running tags, they are only on turing), and an `up` without a service name recreates
-`qa-server` and `qa-web` (same images). Every build from before the move is on turing only:
+The list named `qa-server` and `qa-web` on `ghcr.io` with the tags they ran (`e55e1c69`), both
+found on turing; then `server-update c394235e`, `web-update c394235e` and `day9-upload` ran as
+usual. Every build from before the move is on turing only:
 `web-update` to one of them stops (it pulls), `server-back` finds the recorded build here. The
 web's way back to the bundle from before the own login (`$W/web-image`, a Docker Hub digest) is
 not moved: it is not needed any more (owner, 2026-12-17).
